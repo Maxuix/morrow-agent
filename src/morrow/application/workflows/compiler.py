@@ -25,6 +25,7 @@ from morrow.core.workflows.definitions import (
     WorkflowDefinitionSource,
     compiled_content_hash,
 )
+from morrow.core.workflows.topology import TopologyCycle, stable_topological_order
 
 if TYPE_CHECKING:
     from morrow.application.agent_definitions.publication import DefinitionCatalog
@@ -76,6 +77,7 @@ def compile_workflow(
     agent_versions: dict[str, AgentDefinitionVersion | None],
     catalog: DefinitionCatalog,
     active_model: ModelRef | None,
+    node_models: dict[str, ModelRef] | None = None,
     compiler_version: str = COMPILER_VERSION,
     submission_protocol_version: int = SUBMIT_SCHEMA_VERSION,
 ) -> CompilationResult:
@@ -102,7 +104,9 @@ def compile_workflow(
                 )
             )
             continue
-        model = _resolve_model(version, node.node_id, active_model, diagnostics)
+        model = (node_models or {}).get(node.node_id) or _resolve_model(
+            version, node.node_id, active_model, diagnostics
+        )
         tools = _merge_tool_requirements(version, node, catalog, diagnostics)
         if model is None or tools is None:
             continue
@@ -150,88 +154,40 @@ def compile_workflow(
     return CompilationResult(candidate, tuple(diagnostics))
 
 
-def _check_graph(source: WorkflowDefinitionSource, diagnostics: list[CompileDiagnostic]):
-    node_ids = {node.node_id for node in source.nodes}
-    edges = [(edge.from_node_id, edge.to_node_id) for edge in source.edges]
-    invoking = sorted(
-        node.node_id for node in source.nodes if node.conversation_scope == "invoking_session"
-    )
-    if invoking and (len(source.nodes) != 1 or edges):
+def _check_connected(node_ids, edges, diagnostics):
+    if len(node_ids) <= 1:
+        return
+    parent = {node_id: node_id for node_id in node_ids}
+
+    def find(node_id: str) -> str:
+        while parent[node_id] != node_id:
+            parent[node_id] = parent[parent[node_id]]
+            node_id = parent[node_id]
+        return node_id
+
+    for from_id, to_id in edges:
+        if from_id in node_ids and to_id in node_ids:
+            parent[find(from_id)] = find(to_id)
+    members: dict[str, list[str]] = {}
+    for node_id in sorted(node_ids):
+        members.setdefault(find(node_id), []).append(node_id)
+    # Largest component wins; ties break lexicographically so the named
+    # unattached set never depends on set iteration order.
+    components = sorted(members.values(), key=lambda group: (-len(group), group))
+    if len(components) > 1:
+        unattached = sorted(n for group in components[1:] for n in group)
         diagnostics.append(
             CompileDiagnostic(
                 DiagnosticSeverity.ERROR,
-                "invoking_session_shape_invalid",
-                "invoking_session is legal only for an entire graph with exactly one node and "
-                "no edges; use isolated scope for multi-node Workflows",
-                node_id=invoking[0],
+                "graph_disconnected",
+                f"nodes {', '.join(unattached)} are disconnected from the main component;"
+                " add an explicit control edge or remove them",
+                node_id=unattached[0],
             )
         )
-    for from_id, to_id in edges:
-        if from_id not in node_ids or to_id not in node_ids or from_id == to_id:
-            diagnostics.append(
-                CompileDiagnostic(
-                    DiagnosticSeverity.ERROR,
-                    "edge_endpoint_invalid",
-                    f"edge {from_id} -> {to_id} references an unknown or identical node",
-                    edge_id=f"{from_id}->{to_id}",
-                )
-            )
-    # Kahn's topological walk; any remainder is on a cycle.
-    incoming_count = {node_id: 0 for node_id in node_ids}
-    consumers: dict[str, list[str]] = {node_id: [] for node_id in node_ids}
-    for from_id, to_id in edges:
-        if from_id in node_ids and to_id in node_ids and from_id != to_id:
-            incoming_count[to_id] += 1
-            consumers[from_id].append(to_id)
-    ready = sorted(node_id for node_id, count in incoming_count.items() if count == 0)
-    visited = 0
-    while ready:
-        current = ready.pop(0)
-        visited += 1
-        for target in sorted(consumers[current]):
-            incoming_count[target] -= 1
-            if incoming_count[target] == 0:
-                ready.append(target)
-    if visited < len(node_ids):
-        cycle = sorted(node_id for node_id, count in incoming_count.items() if count > 0)
-        diagnostics.append(
-            CompileDiagnostic(
-                DiagnosticSeverity.ERROR,
-                "graph_cycle",
-                f"declared edges form a cycle involving {', '.join(cycle)}; remove one edge"
-                " so the graph is a DAG",
-                node_id=cycle[0],
-            )
-        )
-    if len(node_ids) > 1:
-        parent = {node_id: node_id for node_id in node_ids}
 
-        def find(node_id: str) -> str:
-            while parent[node_id] != node_id:
-                parent[node_id] = parent[parent[node_id]]
-                node_id = parent[node_id]
-            return node_id
 
-        for from_id, to_id in edges:
-            if from_id in node_ids and to_id in node_ids:
-                parent[find(from_id)] = find(to_id)
-        members: dict[str, list[str]] = {}
-        for node_id in sorted(node_ids):
-            members.setdefault(find(node_id), []).append(node_id)
-        # Largest component wins; ties break lexicographically so the named
-        # unattached set never depends on set iteration order.
-        components = sorted(members.values(), key=lambda group: (-len(group), group))
-        if len(components) > 1:
-            unattached = sorted(n for group in components[1:] for n in group)
-            diagnostics.append(
-                CompileDiagnostic(
-                    DiagnosticSeverity.ERROR,
-                    "graph_disconnected",
-                    f"nodes {', '.join(unattached)} are disconnected from the main component;"
-                    " add an explicit control edge or remove them",
-                    node_id=unattached[0],
-                )
-            )
+def _check_artifact_bindings(source, edges, diagnostics):
     outputs = {
         (node.node_id, slot.slot): slot for node in source.nodes for slot in node.output_contracts
     }
@@ -308,15 +264,84 @@ def _check_graph(source: WorkflowDefinitionSource, diagnostics: list[CompileDiag
                     node_id=node.node_id,
                 )
             )
+
+
+def _check_graph(source: WorkflowDefinitionSource, diagnostics: list[CompileDiagnostic]):
+    node_ids = {node.node_id for node in source.nodes}
+    edges = [(edge.from_node_id, edge.to_node_id) for edge in source.edges]
+    invoking = sorted(
+        node.node_id for node in source.nodes if node.conversation_scope == "invoking_session"
+    )
+    if invoking and (len(source.nodes) != 1 or edges):
+        diagnostics.append(
+            CompileDiagnostic(
+                DiagnosticSeverity.ERROR,
+                "invoking_session_shape_invalid",
+                "invoking_session is legal only for an entire graph with exactly one node and "
+                "no edges; use isolated scope for multi-node Workflows",
+                node_id=invoking[0],
+            )
+        )
+    valid_edges = []
+    for edge in source.edges:
+        from_id, to_id = edge.from_node_id, edge.to_node_id
+        if from_id not in node_ids or to_id not in node_ids or from_id == to_id:
+            diagnostics.append(
+                CompileDiagnostic(
+                    DiagnosticSeverity.ERROR,
+                    "edge_endpoint_invalid",
+                    f"edge {from_id} -> {to_id} references an unknown or identical node",
+                    edge_id=f"{from_id}->{to_id}",
+                )
+            )
+        else:
+            valid_edges.append(edge)
+    try:
+        stable_topological_order(node_ids, valid_edges)
+    except TopologyCycle as error:
+        diagnostics.append(
+            CompileDiagnostic(
+                DiagnosticSeverity.ERROR,
+                "graph_cycle",
+                f"declared edges form a cycle involving {', '.join(error.remaining)}; remove one edge"
+                " so the graph is a DAG",
+                node_id=error.remaining[0],
+            )
+        )
+    _check_connected(node_ids, edges, diagnostics)
+    _check_artifact_bindings(source, edges, diagnostics)
+    successors = {node_id: set() for node_id in node_ids}
+    for from_id, to_id in edges:
+        if from_id in successors and to_id in successors:
+            successors[from_id].add(to_id)
+
+    def reachable(node_id):
+        descendants = set()
+        frontier = list(successors[node_id])
+        while frontier:
+            successor = frontier.pop()
+            if successor not in descendants:
+                descendants.add(successor)
+                frontier.extend(successors[successor])
+        return descendants
+
     writers = sorted(node.node_id for node in source.nodes if node.access_mode == "write")
-    if len(writers) > 1:
+    downstream = {writer: reachable(writer) for writer in writers}
+    concurrent = {
+        writer
+        for index, left in enumerate(writers)
+        for right in writers[index + 1 :]
+        if right not in downstream[left] and left not in downstream[right]
+        for writer in (left, right)
+    }
+    if concurrent:
         diagnostics.append(
             CompileDiagnostic(
                 DiagnosticSeverity.WARNING,
                 "independent_writers",
-                f"nodes {', '.join(writers)} all hold write access; the Stage 7 Scheduler"
-                " serializes them, but consider splitting or ordering write work explicitly",
-                node_id=writers[0],
+                f"nodes {', '.join(sorted(concurrent))} have unordered write access;"
+                " consider splitting or ordering write work explicitly",
+                node_id=min(concurrent),
             )
         )
     entry_nodes = tuple(sorted(node_ids - {to_id for _, to_id in edges}))
@@ -479,7 +504,7 @@ def _merge_tool_requirements(
             )
     if patch_required and ok:
         frozen_names = {item.name for item in frozen if item.requirement != "forbidden"}
-        if "bash" in frozen_names and catalog.tool_access.get("bash") != "write":
+        if "bash" in frozen_names and not catalog.native_sandbox:
             diagnostics.append(
                 CompileDiagnostic(
                     DiagnosticSeverity.ERROR,

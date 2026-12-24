@@ -19,6 +19,7 @@ from morrow.core.capabilities import (
     PolicyVerdict,
     ProcessIsolation,
 )
+from morrow.core.command_observation import CommandObservation
 from morrow.core.computer_use import (
     COMPUTER_ACTION_TOOL,
     COMPUTER_OBSERVE_TOOL,
@@ -26,6 +27,7 @@ from morrow.core.computer_use import (
     SHELL_TOOL_NAMES,
     computer_use_intent,
 )
+from morrow.core.context_sources import ContextSource
 from morrow.core.domain import (
     AGENT_RUN_ID_PREFIX,
     AGENT_RUN_SNAPSHOT_MAX_BYTES,
@@ -58,6 +60,7 @@ from morrow.core.permissions import (
     PermissionSnapshot,
     assert_grant_snapshot_matches,
 )
+from morrow.core.project_context import InstructionTarget
 from morrow.core.runtime_policy import COMMAND_DURATION_MAX_MS
 
 TOOL_EXECUTION_ID_PREFIX = "tex"
@@ -188,10 +191,15 @@ def approval_risk_level(
     return ApprovalRiskLevel.LOW
 
 
-def session_scope_allowed(effect_class: EffectClass, isolation: IsolationLabel | None) -> bool:
+def session_scope_allowed(
+    effect_class: EffectClass, isolation: IsolationLabel | None, *, tool_name: str | None = None
+) -> bool:
     """High-risk operations always require an explicit per-occurrence decision."""
 
-    return approval_risk_level(effect_class, isolation) is not ApprovalRiskLevel.HIGH
+    return (
+        tool_name != "promote_sandbox_changes"
+        and approval_risk_level(effect_class, isolation) is not ApprovalRiskLevel.HIGH
+    )
 
 
 def session_granted_scope(requested_scope: str) -> str:
@@ -436,9 +444,19 @@ class ConfigMutationEvidence(ProtocolModel):
         return _valid_digest(value)
 
 
+class CommandValidation(ProtocolModel):
+    kind: str = Field(min_length=1, max_length=64)
+    scope: str = Field(min_length=1, max_length=512)
+    status: Literal["passed", "failed", "timeout", "cancelled", "inconclusive"]
+    historical: bool = False
+
+
 class DurableCommandFacts(ProtocolModel):
     """Safe command metadata retained independently from command output bytes."""
 
+    workspace_change_sequence: int | None = Field(default=None, ge=0)
+    observation: CommandObservation | None = None
+    validation: CommandValidation | None = None
     command_class: str = Field(min_length=1, max_length=64)
     status: str = Field(min_length=1, max_length=32)
     cwd: str = Field(min_length=1, max_length=_RELATIVE_PATH_LIMIT)
@@ -527,6 +545,13 @@ class PreparedIntent(ProtocolModel):
     file_evidence: tuple[FileMutationEvidence, ...] = ()
     config_evidence: ConfigMutationEvidence | None = None
     preview: tuple[str, ...] = ()
+    context_paths: tuple[str, ...] = Field(default=(), max_length=128)
+    context_unknown: bool = False
+
+    @field_validator("context_paths")
+    @classmethod
+    def valid_context_paths(cls, paths: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(path if path == "." else _clean_relative_path(path) for path in paths)
 
     @field_validator("tool_name")
     @classmethod
@@ -561,6 +586,10 @@ class PreparedIntent(ProtocolModel):
         # Preserve pre-profile intent hashes, including on supported Pydantic 2.9.
         if self.text_safety_profile is TextSafetyProfile.LEGACY_STRICT:
             payload.pop("text_safety_profile", None)
+        if not self.context_paths:
+            payload.pop("context_paths", None)
+        if not self.context_unknown:
+            payload.pop("context_unknown", None)
         return payload
 
     @model_validator(mode="after")
@@ -600,6 +629,50 @@ class ValidationDiagnostic(ProtocolModel):
         return self
 
 
+class ToolResultContext(ProtocolModel):
+    """Bounded trusted snippet paths, retained with the existing execution result."""
+
+    targets: tuple[InstructionTarget, ...] = Field(default=(), max_length=128)
+    unavailable: bool = False
+    sources: tuple[ContextSource, ...] = Field(default=(), max_length=128)
+    omitted_count: int = Field(default=0, ge=0)
+    result_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+    @model_serializer(mode="wrap")
+    def context_wire(self, handler):
+        payload = handler(self)
+        for name, absent in (
+            ("sources", not self.sources),
+            ("omitted_count", not self.omitted_count),
+            ("result_sha256", self.result_sha256 is None),
+        ):
+            if absent:
+                payload.pop(name, None)
+        return payload
+
+    @model_validator(mode="after")
+    def bounded(self) -> ToolResultContext:
+        if self.unavailable and self.targets:
+            raise ValueError("unavailable result context cannot contain targets")
+        if len({target.path for target in self.targets}) != len(self.targets):
+            raise ValueError("result context targets must be unique")
+        _budget_and_redact(
+            {
+                "targets": [target.model_dump(mode="json") for target in self.targets],
+                "unavailable": self.unavailable,
+            },
+            8 * 1024,
+            label="tool result paths",
+        )
+        _budget_and_redact(
+            {"sources": [source.model_dump(mode="json") for source in self.sources]},
+            4 * 1024,
+            label="tool result sources",
+        )
+        _budget_and_redact(self, 13 * 1024, label="tool result context")
+        return self
+
+
 class HandlerResultEnvelope(ProtocolModel):
     visual_refs: tuple[ToolVisualRef, ...] = Field(default=(), max_length=1)
     text_safety_profile: TextSafetyProfile = TextSafetyProfile.LEGACY_STRICT
@@ -612,6 +685,14 @@ class HandlerResultEnvelope(ProtocolModel):
     # ``empty_submission``); fixed source text, never raw argument content.
     error_reason: str | None = Field(default=None, max_length=64)
     validation_diagnostics: tuple[ValidationDiagnostic, ...] = ()
+    context_result: ToolResultContext | None = None
+
+    @model_serializer(mode="wrap")
+    def result_wire(self, handler):
+        payload = handler(self)
+        if self.context_result is None:
+            payload.pop("context_result", None)
+        return payload
 
     @field_validator("error_message")
     @classmethod
@@ -972,7 +1053,32 @@ PRODUCTION_TOOL_DECLARATIONS: tuple[ToolRecoveryDeclaration, ...] = (
     _declaration("read", EffectClass.BOUNDED_READ, MissingCompletionPolicy.SAFE_TO_RETRY),
     _declaration("find", EffectClass.BOUNDED_READ, MissingCompletionPolicy.SAFE_TO_RETRY),
     _declaration("grep", EffectClass.BOUNDED_READ, MissingCompletionPolicy.SAFE_TO_RETRY),
+    _declaration("code_symbols", EffectClass.BOUNDED_READ, MissingCompletionPolicy.SAFE_TO_RETRY),
+    _declaration(
+        "code_references", EffectClass.BOUNDED_READ, MissingCompletionPolicy.SAFE_TO_RETRY
+    ),
+    _declaration(
+        "code_related_tests", EffectClass.BOUNDED_READ, MissingCompletionPolicy.SAFE_TO_RETRY
+    ),
     _declaration("read_artifact", EffectClass.BOUNDED_READ, MissingCompletionPolicy.SAFE_TO_RETRY),
+    _declaration(
+        "workflow_draft",
+        EffectClass.RECONCILEABLE_STRUCTURED_STATE_WRITE,
+        MissingCompletionPolicy.SAFE_TO_RETRY,
+    ),
+    _declaration(
+        "workflow_inspect", EffectClass.BOUNDED_READ, MissingCompletionPolicy.SAFE_TO_RETRY
+    ),
+    _declaration(
+        "workflow_start",
+        EffectClass.RECONCILEABLE_STRUCTURED_STATE_WRITE,
+        MissingCompletionPolicy.SAFE_TO_RETRY,
+    ),
+    _declaration(
+        "workflow_control",
+        EffectClass.RECONCILEABLE_STRUCTURED_STATE_WRITE,
+        MissingCompletionPolicy.SAFE_TO_RETRY,
+    ),
     _declaration(
         "submit_node_result",
         EffectClass.BOUNDED_READ,
@@ -1375,7 +1481,15 @@ def assert_handler_may_enter(
                 agent_run_id=execution.agent_run_id,
             )
         elif permission_snapshot.grant_id is not None:
-            raise PermissionEvidenceError("handler dropped elevated grant evidence")
+            # A bounded external read (e.g. MCP) has its own approval. It cannot
+            # consume the run's unrelated shell or desktop capability.
+            if (
+                execution.tool_name in SHELL_TOOL_NAMES
+                or execution.tool_name in COMPUTER_TOOL_NAMES
+                or execution.intent.effect_class is not EffectClass.BOUNDED_EXTERNAL_READ
+                or execution.isolation is not None
+            ):
+                raise PermissionEvidenceError("handler dropped elevated grant evidence")
     if approval.consumed_at is None:
         raise ApprovalDecisionError("approval is not consumed")
     if approval.resolution is not ApprovalResolution.APPROVED:

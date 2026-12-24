@@ -15,11 +15,20 @@ from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from morrow.adapters.state.operational import OperationalStore
-from morrow.application.backup import OperationalBackupService
-from morrow.application.backup_service import _read_regular_file
+from morrow.application.backup import (
+    BackupCapacityBundleError,
+    BackupDurabilityBundleError,
+    OperationalBackupService,
+)
+from morrow.application.backup_service import (
+    _assert_safe_chain,
+    _fsync_directory,
+    _read_regular_file,
+)
 from morrow.application.cleanup import ArtifactCleanupService, CleanupPreviewChanged
 from morrow.application.doctor import OperationalDoctor
 from morrow.core.application import ApplicationError, ApplicationErrorCode
+from morrow.core.backup import BACKUP_MAX_MANIFEST_BYTES
 from morrow.core.domain import sha256_digest
 from morrow.core.models import ProtocolModel
 from morrow.server.protocol import CommandRequest
@@ -39,42 +48,88 @@ class StateAction(CommandRequest):
     confirmed: bool = False
 
 
+def _zip_info(member: str, mode: int) -> zipfile.ZipInfo:
+    info = zipfile.ZipInfo(member)
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.create_system = 3
+    info.external_attr = (stat.S_IFREG | mode) << 16
+    return info
+
+
+class _ArchiveDurabilityError(OSError):
+    """Archive ZIP replaced the target name, but parent directory sync failed."""
+
+    def __init__(self, target_name: str) -> None:
+        self.target_name = target_name
+        super().__init__("archive parent directory sync failed")
+
+
 def _archive_bundle(backup, root):
     verification = backup.verify(root)
     if not verification.ok:
         raise ValueError("backup verification failed")
-    # Only manifest-listed files enter the download, after the original service
-    # verified every digest and path. Never traverse arbitrary directory entries.
+    # Only manifest-listed files plus both manifest control files enter the
+    # download, after verifying manifest.sha256 against the exact bytes read.
     import json
 
-    raw = _read_regular_file(root / "manifest.json")
-    manifest = json.loads(raw)
+    raw = _read_regular_file(root / "manifest.json", max_bytes=BACKUP_MAX_MANIFEST_BYTES)
+    raw_digest = _read_regular_file(root / "manifest.sha256", max_bytes=256)
+    if raw_digest.decode("ascii").strip() != hashlib.sha256(raw).hexdigest():
+        raise ValueError("backup manifest digest mismatch")
+    manifest = json.loads(raw.decode("utf-8"))
     target = root.with_suffix(".zip")
     descriptor, temporary = tempfile.mkstemp(prefix=".download-", dir=root.parent)
     try:
         with (
-            os.fdopen(descriptor, "wb") as output,
-            zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive,
+            os.fdopen(descriptor, "wb") as raw_output,
+            zipfile.ZipFile(raw_output, "w", zipfile.ZIP_DEFLATED) as archive,
         ):
-            archive.writestr(root.name + "/manifest.json", raw)
+            archive.writestr(_zip_info(root.name + "/manifest.json", 0o600), raw)
+            archive.writestr(_zip_info(root.name + "/manifest.sha256", 0o600), raw_digest)
+            seen: set[str] = set()
             for entry in manifest["files"]:
-                descriptor = os.open(root / entry["path"], os.O_RDONLY | os.O_NOFOLLOW)
-                with os.fdopen(descriptor, "rb") as source:
+                relative = entry["path"]
+                if (
+                    relative in {"manifest.json", "manifest.sha256"}
+                    or relative in seen
+                    or relative.startswith("/")
+                    or "\\" in relative
+                    or any(part in {"", ".", ".."} for part in relative.split("/"))
+                ):
+                    raise ValueError("backup manifest path is invalid")
+                seen.add(relative)
+                member_path = root / relative
+                _assert_safe_chain(root, member_path)
+                file_fd = os.open(member_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                with os.fdopen(file_fd, "rb") as source:
                     info = os.fstat(source.fileno())
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                         raise ValueError("backup changed during archive")
+                    mode = (
+                        0o700
+                        if entry.get("kind") == "skill_package" and (info.st_mode & 0o111)
+                        else 0o600
+                    )
                     digest = hashlib.sha256()
                     count = 0
-                    with archive.open(root.name + "/" + entry["path"], "w") as output:
+                    with archive.open(_zip_info(root.name + "/" + relative, mode), "w") as out:
                         while chunk := source.read(65536):
                             count += len(chunk)
                             if count > entry["byte_size"]:
                                 raise ValueError("backup grew during archive")
                             digest.update(chunk)
-                            output.write(chunk)
+                            out.write(chunk)
                     if count != entry["byte_size"] or digest.hexdigest() != entry["sha256"]:
                         raise ValueError("backup changed during archive")
+            archive.close()
+            raw_output.flush()
+            os.fsync(raw_output.fileno())
+        os.chmod(temporary, 0o600)
         os.replace(temporary, target)
+        try:
+            _fsync_directory(target.parent)
+        except OSError as exc:
+            raise _ArchiveDurabilityError(target.name) from exc
     finally:
         Path(temporary).unlink(missing_ok=True)
     return target.name
@@ -88,6 +143,9 @@ def state_routes(host, parse):
             c = host.context
             registry = c.workspaces
             if request.path_params["kind"] == "events":
+                # The event projection is workspace-specific even on this global page.
+                if c.application.workspace_service.get(c.workspace_id) is None:
+                    return {"events": [], "next_cursor": None}
                 page = c.api.list_events(after_cursor=q.after, limit=q.limit)
                 return {
                     "events": [
@@ -135,14 +193,26 @@ def state_routes(host, parse):
             receipt = c.journal.get_application_command_receipt(c.workspace_id, cid)
             if receipt is None or not receipt.operation.startswith("state_"):
                 raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "维护请求不存在")
-            return c.workspaces.maintenance_jobs.get(
-                (c.workspace_id, cid),
-                {
-                    "status": "interrupted",
-                    "action": receipt.operation[6:],
-                    "message": "Core 已重启；检查备份或重新预览后发起新操作，原请求不会自动重放",
-                },
+            cached = c.workspaces.maintenance_jobs.get((c.workspace_id, cid))
+            if cached is not None:
+                return cached
+            action = receipt.operation[6:]
+            next_step = (
+                "检查原备份包及校验结果"
+                if action == "backup"
+                else "重新运行清理预览"
+                if action in {"cleanup", "cleanup_preview"}
+                else "重新发起只读检查"
             )
+            return {
+                "status": "interrupted",
+                "reason": "job_result_unavailable",
+                "action": action,
+                "message": (
+                    f"该维护请求已被接纳，但内存中的执行结果已不可用（可能已被淘汰或进程已重启）；"
+                    f"请{next_step}，原请求不会自动重放"
+                ),
+            }
 
         return JSONResponse(await host.execute_query(read))
 
@@ -217,24 +287,59 @@ def state_routes(host, parse):
 
                         def create():
                             report = backup.create(name)
-                            download = _archive_bundle(
-                                backup, store.layout.backups_dir / report.bundle_name
-                            )
-                            return {
+                            payload = {
                                 "bundle_name": report.bundle_name,
                                 "manifest_sha256": report.manifest_sha256,
                                 "schema_version": report.schema_version,
                                 "integrity_ok": report.integrity_ok,
                                 "artifact_count": len(report.artifacts),
                                 "skill_version_count": len(report.skill_versions),
-                                "download": download,
+                                "download": None,
+                                "download_status": "ready",
                             }
+                            try:
+                                payload["download"] = _archive_bundle(
+                                    backup, store.layout.backups_dir / report.bundle_name
+                                )
+                            except _ArchiveDurabilityError as exc:
+                                payload["download"] = exc.target_name
+                                payload["download_status"] = "unconfirmed"
+                                payload["download_error"] = "durability_unconfirmed"
+                            except Exception:
+                                payload["download_status"] = "failed"
+                                payload["download_error"] = "archive_failed"
+                            return payload
 
                         result = await asyncio.to_thread(create)
                     registry.maintenance_jobs[key] = {
                         "status": "completed",
                         "action": body.action,
                         "result": result,
+                    }
+                except BackupDurabilityBundleError as exc:
+                    registry.maintenance_jobs[key] = {
+                        "status": "failed",
+                        "action": body.action,
+                        "error": "durability_unconfirmed",
+                        "visibility": exc.visibility,
+                        "target_name": exc.target_name,
+                        "next_step": exc.next_step,
+                        "message": (
+                            f"备份 {exc.target_name} 已生成，但持久性未确认；"
+                            "请先校验该备份，不要同名重建"
+                        ),
+                    }
+                except BackupCapacityBundleError as exc:
+                    registry.maintenance_jobs[key] = {
+                        "status": "failed",
+                        "action": body.action,
+                        "error": "manifest_capacity_exceeded",
+                        "used_bytes": exc.used_bytes,
+                        "max_bytes": exc.max_bytes,
+                        "message": (
+                            f"备份清单超出容量上限（{exc.used_bytes} > {exc.max_bytes} 字节），"
+                            "未发布新备份"
+                        ),
                     }
                 except CleanupPreviewChanged:
                     registry.maintenance_jobs[key] = {

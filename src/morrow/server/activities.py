@@ -13,6 +13,7 @@ import json
 import time
 import weakref
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -60,6 +61,7 @@ class ActivityStreamState:
     entries: OrderedDict = field(default_factory=OrderedDict)
     preview_bytes: int = 0
     drops: dict = field(default_factory=dict)
+    on_ring_truncated: Callable[[int], None] | None = None
 
     def count_drop(self, reason: str) -> int:
         self.drops[reason] = self.drops.get(reason, 0) + 1
@@ -79,14 +81,24 @@ class ActivityStreamState:
             "payload": payload,
         }
         size = len(json.dumps(frame, ensure_ascii=False).encode())
-        self.frames.append((frame, size))
-        self.ring_bytes += size
-        while len(self.frames) > ACTIVITY_RING_FRAMES or self.ring_bytes > ACTIVITY_RING_BYTES:
-            _, removed = self.frames.popleft()
-            self.ring_bytes -= removed
-            self.count_drop("ring_evicted")
+        if size > ACTIVITY_DELIVERY_BYTES:
+            self.frames.clear()
+            self.ring_bytes = 0
+            self.count_drop("frame_oversize")
+        else:
+            self.frames.append((frame, size, time.monotonic_ns()))
+            self.ring_bytes += size
+            while len(self.frames) > ACTIVITY_RING_FRAMES or self.ring_bytes > ACTIVITY_RING_BYTES:
+                self.evict_frame("ring_evicted")
         self.peak_bytes = max(self.peak_bytes, self.ring_bytes)
+        enforce_host_budget()
         return frame
+
+    def evict_frame(self, reason: str) -> int:
+        _, size, _ = self.frames.popleft()
+        self.ring_bytes -= size
+        self.count_drop(reason)
+        return size
 
     def upsert(self, item: dict) -> bool:
         """Insert or update one activity item; returns False when rejected."""
@@ -121,6 +133,7 @@ class ActivityStreamState:
             _, evicted = self.entries.popitem(last=False)
             self.preview_bytes -= evicted.content_bytes
             self.count_drop("metadata_evicted")
+        enforce_host_budget()
         return True
 
     def append_delta(self, activity_id: str, delta: str) -> bool:
@@ -150,15 +163,20 @@ class ActivityStreamState:
         self.preview_bytes += len(encoded)
         # Wait-state fact (P3.4/UI 3.3): the last realtime activity instant.
         entry.item["last_activity_at"] = datetime.now(UTC).isoformat()
+        enforce_host_budget()
         return True
+
+    def evict_content(self, entry: ActivityEntry) -> None:
+        self.preview_bytes -= entry.content_bytes
+        entry.content = ""
+        entry.content_bytes = 0
+        entry.item["availability"] = "committed" if entry.item.get("content_ref") else "evicted"
+        entry.item["truncated"] = True
 
     def _evict_completed_content(self) -> None:
         for entry in self.entries.values():
             if entry.terminal and entry.content_bytes:
-                self.preview_bytes -= entry.content_bytes
-                entry.content = ""
-                entry.content_bytes = 0
-                entry.item["availability"] = "evicted"
+                self.evict_content(entry)
 
     def sweep_expired(self) -> None:
         """Drop completed items' transient content after the content TTL."""
@@ -170,10 +188,7 @@ class ActivityStreamState:
                 and entry.completed_monotonic is not None
                 and now - entry.completed_monotonic > ACTIVITY_COMPLETED_CONTENT_TTL_SECONDS
             ):
-                self.preview_bytes -= entry.content_bytes
-                entry.content = ""
-                entry.content_bytes = 0
-                entry.item["availability"] = "evicted"
+                self.evict_content(entry)
 
     def snapshot_items(self) -> list[dict]:
         return [entry.item for entry in self.entries.values()]
@@ -200,16 +215,42 @@ def host_activity_bytes() -> int:
 
 
 def enforce_host_budget() -> None:
-    """Prefer dropping completed previews host-wide, then oldest metadata."""
-    if host_activity_bytes() <= ACTIVITY_HOST_TOTAL_BYTES:
+    """Reclaim completed previews, then oldest frames and remaining previews."""
+    states = tuple(_host_states())
+    excess = (
+        sum(state.ring_bytes + state.preview_bytes for state in states) - ACTIVITY_HOST_TOTAL_BYTES
+    )
+    if excess <= 0:
         return
-    states = sorted(_host_states(), key=lambda state: state.sequence)
     for state in states:
+        before = state.preview_bytes
         state._evict_completed_content()
-        if host_activity_bytes() <= ACTIVITY_HOST_TOTAL_BYTES:
+        excess -= before - state.preview_bytes
+        if excess <= 0:
             return
+
+    truncated = set()
+    while excess > 0:
+        oldest = min(
+            (state for state in states if state.frames),
+            key=lambda state: state.frames[0][2],
+            default=None,
+        )
+        if oldest is None:
+            break
+        excess -= oldest.evict_frame("host_budget_evicted")
+        truncated.add(oldest)
+    for state in truncated:
+        if state.on_ring_truncated is not None:
+            state.on_ring_truncated(state.sequence)
+
     for state in states:
-        while state.entries and host_activity_bytes() > ACTIVITY_HOST_TOTAL_BYTES:
-            _, evicted = state.entries.popitem(last=False)
-            state.preview_bytes -= evicted.content_bytes
-            state.count_drop("host_budget_evicted")
+        if excess <= 0:
+            break
+        for entry in state.entries.values():
+            if entry.content_bytes:
+                excess -= entry.content_bytes
+                state.evict_content(entry)
+                state.count_drop("host_budget_evicted")
+                if excess <= 0:
+                    break

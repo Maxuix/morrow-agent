@@ -45,6 +45,13 @@ function resolutionCopy(state: ApprovalDecisionState): string {
   return approvalResultLabel(state)
 }
 
+export interface ApprovalAccess {
+  checking: boolean
+  error?: string | null
+  onRetryCheck?: () => void
+  canDecide: (approvalId: string) => boolean
+}
+
 /**
  * Inline approval surface shared by the transcript and activity region.
  * It exposes only the server-bounded preview and keeps all command/request
@@ -56,63 +63,76 @@ export function InlineApprovalCard({
   workspace,
   onSettled,
   onPermissionChanged,
+  approvalAccess,
 }: {
   approval: ApprovalWire
   client: ApiClient
   workspace: string
   onSettled?: (result: ApprovalResolveResultWire) => void
   onPermissionChanged?: () => void
+  approvalAccess?: ApprovalAccess
 }) {
   const controller = useApprovalDecision({approval, client, onSettled})
   const {state, busy, decide, reconcile, retry} = controller
   const [revokePhase, setRevokePhase] = useState<RevokePhase>('idle')
   const revokeCommand = useRef(commandId('revoke_session_scope'))
   const latest = currentApproval(state, approval)
-  const sessionGrant = (state.phase === 'approved' && state.decision === 'allow_session') || latest.granted_scope !== null
+  const sessionGrant = (state.phase === 'approved' && state.decision === 'allow_session') || latest.granted_scope?.startsWith('session:')
   const options = approvalDecisionOptions(approval)
   const pending = state.phase === 'pending' || state.phase === 'submitting'
   const expired = isApprovalExpired(approval)
+  const checking = approvalAccess?.checking ?? false
+  const canDecide = () => !checking && (approvalAccess?.canDecide(approval.approval_id) ?? true)
+  const submitIfVerified = (submit: () => Promise<void>) => {
+    if (canDecide()) void submit()
+    else void reconcile()
+  }
+  const checkError = approvalAccess?.error
+  const checkFeedback = checkError ? <>
+    <p role="alert" className="inline-approval-message">{checkError}</p>
+    <button type="button" className="editor-button" onClick={approvalAccess?.onRetryCheck}>
+      重新核对审批状态
+    </button>
+  </> : checking ? <p role="status" className="inline-approval-message">正在核对审批状态…</p> : null
+
+  const readAuthority = async () => {
+    const id = approval.approval_id
+    const view = await client.chatPermissions(workspace, approval.session_id, {scope_approval_id: id})
+    if (view.scope_authority?.approval_id === id) return view.scope_authority
+    // Older cores can only prove a match by the original approval ID.
+    const item = view.session_scopes.items.find(row => row.approval_id === id)
+    return item ? {...item, active: true} : null
+  }
 
   const revoke = async () => {
     if (revokePhase === 'loading' || revokePhase === 'revoked') return
     setRevokePhase('loading')
     try {
-      const view = await client.chatPermissions(workspace, approval.session_id)
-      const matching = view.session_scopes.items.find(item => item.approval_id === approval.approval_id)
-        ?? view.session_scopes.items.find(item => item.scope === latest.granted_scope)
-        ?? view.session_scopes.items.find(item => item.scope === approval.requested_scope)
-      if (!matching) {
-        setRevokePhase('revoked')
-        notifyPermissionChanged()
-        onPermissionChanged?.()
+      const authority = await readAuthority()
+      if (!authority) {
+        setRevokePhase('unknown')
         return
       }
-      await client.revokeChatPermission(workspace, approval.session_id, {
-        command_id: revokeCommand.current,
-        kind: 'session_scope',
-        subject_id: matching.approval_id,
-        expected_revision: matching.revision,
-      })
+      if (authority.active) {
+        try {
+          const receipt = await client.revokeChatPermission(workspace, approval.session_id, {
+            command_id: revokeCommand.current,
+            kind: 'session_scope',
+            subject_id: approval.approval_id,
+            expected_revision: authority.revision,
+          })
+          if (receipt.disposition !== 'accepted' && receipt.disposition !== 'replay') {
+            setRevokePhase('unknown')
+            return
+          }
+        } catch (error) {
+          if (!isApiConflict(error) || (await readAuthority())?.active !== false) throw error
+        }
+      }
       setRevokePhase('revoked')
       notifyPermissionChanged()
       onPermissionChanged?.()
-    } catch (error) {
-      if (isApiConflict(error)) {
-        try {
-          const fresh = await client.chatPermissions(workspace, approval.session_id)
-          const stillActive = fresh.session_scopes.items.some(item =>
-            item.approval_id === approval.approval_id || item.scope === latest.granted_scope,
-          )
-          setRevokePhase(stillActive ? 'unknown' : 'revoked')
-          if (!stillActive) {
-            notifyPermissionChanged()
-            onPermissionChanged?.()
-          }
-          return
-        } catch {
-          // Preserve the same command id for the explicit retry below.
-        }
-      }
+    } catch {
       setRevokePhase('unknown')
     }
   }
@@ -142,14 +162,15 @@ export function InlineApprovalCard({
           </details>}
           {expired && <p role="status" className="inline-approval-message">此请求已过期，工具不会执行。</p>}
           {state.message && !expired && <p role="status" className="inline-approval-message">{state.message}</p>}
+          {checkFeedback}
           <div className="inline-approval-actions">
             {options.map(decision => <button
               key={decision}
               type="button"
               className={decision === 'deny' ? 'editor-button' : 'editor-button approval-primary-action'}
-              disabled={busy || expired}
+              disabled={busy || expired || checking}
               title={APPROVAL_DECISION_HINTS[decision]}
-              onClick={() => void decide(decision)}
+              onClick={() => submitIfVerified(() => decide(decision))}
             >{decisionButtonLabel(decision)}</button>)}
           </div>
         </>
@@ -161,14 +182,15 @@ export function InlineApprovalCard({
           </div>
           <div className="inline-approval-result-actions">
             {(state.phase === 'outcome_unknown' || state.phase === 'conflict') && <>
-              <button type="button" className="editor-button" onClick={() => void reconcile()}>核对最新状态</button>
-              {state.phase === 'outcome_unknown' && state.decision !== null && <button type="button" className="editor-button" onClick={() => void retry()}>重试相同决定</button>}
+              {(state.phase === 'conflict' || !checkFeedback) && <button type="button" className="editor-button" onClick={() => void reconcile()}>核对最新状态</button>}
+              {state.phase === 'outcome_unknown' && state.decision !== null && <button type="button" className="editor-button" disabled={checking} onClick={() => submitIfVerified(retry)}>重试相同决定</button>}
             </>}
             {state.phase === 'already_resolved' && <button type="button" className="editor-button" onClick={() => void reconcile()}>核对最新状态</button>}
             {sessionGrant && <button type="button" className="editor-button" disabled={revokePhase === 'loading' || revokePhase === 'revoked'} onClick={() => void revoke()}>
               {revokePhase === 'revoked' ? '已撤销此授权' : revokePhase === 'loading' ? '正在撤销…' : revokePhase === 'unknown' ? '重试撤销此授权' : '撤销此授权'}
             </button>}
           </div>
+          {state.phase === 'outcome_unknown' && checkFeedback}
           {revokePhase === 'unknown' && <p role="alert" className="inline-approval-message">撤销结果暂时未知；未重复执行其他操作。</p>}
         </div>
       )}

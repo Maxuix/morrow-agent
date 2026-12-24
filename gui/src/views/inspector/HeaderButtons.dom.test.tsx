@@ -24,7 +24,7 @@ describe('InspectorHeaderButtons (chat header icon actions)', () => {
     document.body.appendChild(container)
     root = createRoot(container)
     act(() => {
-      root.render(<InspectorHeaderButtons store={store} toggleRef={toggleRef} layout={null} />)
+      root.render(<InspectorHeaderButtons store={store} toggleRef={toggleRef} />)
     })
   })
 

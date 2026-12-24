@@ -10,21 +10,18 @@ the prebuilt GUI asset mount plus a browser open.
 from __future__ import annotations
 
 import asyncio
+import errno
 import secrets
 import socket
 from collections.abc import Callable
 from pathlib import Path
 
 import typer
-import uvicorn
 
-from morrow.bootstrap import build_application
 from morrow.core.capabilities import PermissionPreset, PermissionProfile
+from morrow.interfaces.cli_support import build_cli_application
+from morrow.interfaces.cli_support import resolve_registered_workspace as _identity
 from morrow.interfaces.core_client import publish_connection
-from morrow.interfaces.workflow_cli import _identity
-from morrow.server.app import create_asgi_app
-from morrow.server.composition import make_context_builder
-from morrow.server.host import CoreHost
 from morrow.services.workspace import WorkspaceError
 
 _LOOPBACK_BINDS = {"127.0.0.1", "localhost", "::1"}
@@ -57,6 +54,11 @@ def _serve_core(
     ``announce`` receives the loopback base URL and the one-time session token
     once the socket is bound, before uvicorn starts serving.
     """
+    import uvicorn
+
+    from morrow.server.app import create_asgi_app
+    from morrow.server.composition import make_context_builder
+    from morrow.server.host import CoreHost
 
     token = secrets.token_urlsafe(32)
     host = CoreHost(
@@ -75,8 +77,12 @@ def _serve_core(
                 listener.bind((bind, port))
                 listener.listen(socket.SOMAXCONN)
                 bound_port = listener.getsockname()[1]
-            except OSError:
+            except OSError as exc:
                 listener.close()
+                if exc.errno == errno.EADDRINUSE:
+                    raise WorkspaceError(
+                        f"端口 {port} 已被占用；请选择其他 --port，或用 --port 0。"
+                    ) from None
                 raise
             asgi_app = create_asgi_app(
                 host, auth_token=token, gui_static_dir=gui_static_dir, listen_port=bound_port
@@ -127,7 +133,7 @@ def serve(
             err=True,
         )
         raise typer.Exit(code=2)
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     try:
         identity = _identity(application, workspace_id, directory)
     except WorkspaceError as exc:

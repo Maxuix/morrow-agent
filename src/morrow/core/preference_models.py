@@ -169,10 +169,6 @@ class PreferenceOperation(ProtocolModel):
                 raise ValueError("remove requires one target and no statement")
         return self
 
-    @property
-    def target_id(self) -> str | None:
-        return self.preference_id
-
 
 class PreferenceLifecycleOperation(ProtocolModel):
     """An explicit enable/disable command, separate from learned operations."""

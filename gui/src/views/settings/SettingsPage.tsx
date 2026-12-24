@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import type { ApiClient } from '../../api/client'
 import type { DirtyGuard, SettingsSection } from '../../state/navigation'
 import type { Theme } from '../../state/theme'
@@ -7,7 +8,7 @@ import { PageScaffold } from '../pages/PageScaffold'
 import { AppearanceSection } from './AppearanceSection'
 import { AgentSettingsSection } from './AgentSettingsSection'
 import { DiagnosticsSection } from './DiagnosticsSection'
-import { WorkspaceModelDefaults } from './WorkspaceModelDefaults'
+import { WorkspaceModelDefaults, type WorkspaceModelStatus } from './WorkspaceModelDefaults'
 
 const SECTION_LABELS: Record<SettingsSection, string> = {
   providers: 'Provider 与模型',
@@ -25,30 +26,53 @@ export function SettingsPage({
   section,
   onNavigate,
   onBack,
+  backLabel,
   workspaceId = null,
-  sessionId = null,
   connection = 'offline',
   theme,
   onThemeChange,
   registerGuard,
   onManageTools,
+  onManageWorkflows,
 }: {
   client: ApiClient
   section: SettingsSection
   onNavigate: (section: SettingsSection) => void
   onBack: () => void
+  backLabel?: string
   workspaceId?: string | null
-  sessionId?: string | null
   connection?: string
   theme: Theme
   onThemeChange: (theme: Theme) => void
   registerGuard?: (guard: DirtyGuard) => () => void
   onManageTools?: () => void
+  onManageWorkflows?: () => void
 }) {
   const workspaceName = useWorkspaceName(client, workspaceId)
+  const [workspaceStatus, setWorkspaceStatus] = useState<WorkspaceModelStatus | null>(null)
+  const scopeMeta: { label: string; kind: 'workspace' | 'global' | 'mixed' } = (() => {
+    switch (section) {
+      case 'providers':
+        return workspaceId
+          ? { label: `全局服务 · 项目默认：${workspaceName}`, kind: 'mixed' }
+          : { label: '全局服务', kind: 'global' }
+      case 'agents':
+        return workspaceId
+          ? { label: `当前项目 · ${workspaceName}`, kind: 'workspace' }
+          : { label: '需先选择项目', kind: 'workspace' }
+      case 'appearance':
+        return { label: '全局 · 浏览器本地', kind: 'global' }
+      case 'diagnostics':
+        return { label: '全局 · 当前 Core 数据根', kind: 'global' }
+    }
+  })()
+
   return (
     <PageScaffold
       title="设置"
+      scopeLabel={scopeMeta.label}
+      scopeKind={scopeMeta.kind}
+      backLabel={backLabel}
       onBack={onBack}
       tabs={(Object.keys(SECTION_LABELS) as SettingsSection[]).map(key => ({
         id: key,
@@ -61,16 +85,21 @@ export function SettingsPage({
         <ProviderSettings
           client={client}
           registerGuard={registerGuard}
-          workspaceDefaults={
+          hasWorkspace={Boolean(workspaceId)}
+          workspaceStatus={workspaceId ? workspaceStatus : null}
+          onNavigate={onNavigate}
+          onManageWorkflows={workspaceId ? onManageWorkflows : undefined}
+          workspaceDefaults={catalog => (
             workspaceId ? (
               <WorkspaceModelDefaults
                 client={client}
                 workspaceId={workspaceId}
-                sessionId={sessionId}
+                catalog={catalog}
                 workspaceName={workspaceName}
+                onStatusChange={setWorkspaceStatus}
               />
             ) : undefined
-          }
+          )}
         />
       )}
       {section === 'agents' && (

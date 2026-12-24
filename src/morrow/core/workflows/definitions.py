@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
@@ -36,6 +36,9 @@ from morrow.core.workflows.contracts import (
 WorkflowRevisionId = Annotated[str, Field(pattern=r"^wrev_[A-Za-z0-9_-]+$")]
 
 
+MAX_WORKFLOW_ADMISSION_TIMEOUT_SECONDS = 365 * 24 * 60 * 60
+
+
 class WorkflowBudget(ProtocolModel):
     """Optional user guardrails plus the scheduler's concurrency declaration.
 
@@ -46,7 +49,9 @@ class WorkflowBudget(ProtocolModel):
 
     max_agent_generation_requests: int | None = Field(default=None, gt=0, strict=True)
     default_node_max_agent_generation_requests: int | None = Field(default=None, gt=0, strict=True)
-    admission_timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    admission_timeout_seconds: float | None = Field(
+        default=None, gt=0, le=MAX_WORKFLOW_ADMISSION_TIMEOUT_SECONDS, allow_inf_nan=False
+    )
     max_concurrency: int = Field(default=1, gt=0, strict=True)
 
     @field_validator("admission_timeout_seconds", mode="before")
@@ -57,6 +62,12 @@ class WorkflowBudget(ProtocolModel):
         if type(value) not in {int, float}:
             raise ValueError("admission duration must be numeric")
         return value
+
+
+def workflow_admission_deadline(started_at: datetime, timeout: float | None) -> datetime | None:
+    if timeout is None:
+        return None
+    return started_at + timedelta(seconds=timeout)
 
 
 class WorkflowEdge(ProtocolModel):
@@ -193,10 +204,7 @@ class CompiledWorkflow(WorkflowMetadata):
     terminal_nodes: tuple[SlotName, ...] = Field(min_length=1, max_length=128)
     budget: WorkflowBudget
     compiler_version: str = Field(min_length=1, max_length=64)
-    #: Submission protocol of this frozen revision. Revisions stored before
-    #: the v2 protocol carry no value and therefore stay on v1, so recovery
-    #: rebuilds their frozen submit tool schema byte for byte.
-    submission_protocol_version: int = Field(default=1, ge=1, le=SUBMIT_SCHEMA_VERSION, strict=True)
+    submission_protocol_version: Literal[SUBMIT_SCHEMA_VERSION]
 
     @model_validator(mode="after")
     def graph_references(self):
@@ -247,21 +255,6 @@ def compiled_content_hash(candidate: CompiledWorkflow) -> str:
     return sha256_digest(canonical_json_bytes(normalized.model_dump(mode="json")))
 
 
-def legacy_compiled_content_hash(candidate: CompiledWorkflow) -> str:
-    """The pre-``submission_protocol_version`` digest of the same content.
-
-    Revisions were stored before the submission protocol became part of the
-    compiled model. Their recorded hash stays valid through this formula, so
-    old records load unchanged while a freshly compiled revision of the same
-    source carries the new identity.
-    """
-
-    body = {name: getattr(candidate, name) for name in CompiledWorkflow.model_fields}
-    normalized = CompiledWorkflow(**body)
-    payload = normalized.model_dump(mode="json", exclude={"submission_protocol_version"})
-    return sha256_digest(canonical_json_bytes(payload))
-
-
 class WorkflowRevision(CompiledWorkflow):
     workflow_revision_id: WorkflowRevisionId
     workspace_id: WorkspaceId
@@ -285,12 +278,9 @@ class WorkflowRevision(CompiledWorkflow):
 
     @model_validator(mode="after")
     def immutable_hash(self):
-        # A revision stored before the submission protocol joined the model
-        # keeps its recorded legacy hash; nothing rewrites stored evidence.
-        if self.content_hash not in (
-            compiled_content_hash(self),
-            legacy_compiled_content_hash(self),
-        ):
+        # Graph and redaction validators have already canonicalized this object.
+        payload = self.model_dump(mode="json", include=set(CompiledWorkflow.model_fields))
+        if self.content_hash != sha256_digest(canonical_json_bytes(payload)):
             raise ValueError("Workflow revision hash mismatch")
         if self.parent_workflow_revision_id == self.workflow_revision_id:
             raise ValueError("Workflow revision cannot parent itself")

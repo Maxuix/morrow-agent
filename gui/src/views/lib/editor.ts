@@ -11,7 +11,6 @@ import type {
   WorkflowDefinitionSourceWire,
   WorkflowRunWire,
 } from '../../api/types'
-import { shortId } from './labels'
 
 export interface DiffLine {
   path: string
@@ -55,6 +54,12 @@ export function preserveCanvasPositions<T extends { id: string; position: { x: n
     ...node,
     position: positions.get(node.id) ?? node.position,
   }))
+}
+
+/** A transport or server failure can leave a write's durable outcome unknown. */
+export function commandWasRejected(error: unknown): boolean {
+  return error instanceof ApiError && error.status >= 400 && error.status < 500
+    && error.status !== 408 && error.status !== 429
 }
 
 export function commandId(scope: string): string {
@@ -278,11 +283,9 @@ export function diffSummaryLines(diff: PatchDiffWire | null): DiffSummaryLine[] 
 
 /** Outcome copy for a successful patch apply. */
 export function patchResultMessage(result: PatchApplyResultWire): string {
-  const childLine =
-    result.child_run === null
-      ? '执行集为空，父运行已直接收尾'
-      : `子运行 ${shortId(result.child_run.workflow_run_id)} 已创建并从 running 继续`
-  return `${childLine}；父运行已终止为 superseded`
+  return result.child_run === null
+    ? '没有剩余步骤，原运行已收尾。'
+    : '原运行已被新计划接管，后续步骤继续执行。'
 }
 
 /**
@@ -293,7 +296,7 @@ export function patchResultMessage(result: PatchApplyResultWire): string {
 export function patchApplyErrorMessage(error: unknown): string {
   if (error instanceof ApiError) {
     if (error.status === 409) {
-      return `${error.message}；父运行 row version 已变化，请关闭并重新打开此流程。`
+      return '运行状态已更新，请重新读取基线。'
     }
     return error.message
   }

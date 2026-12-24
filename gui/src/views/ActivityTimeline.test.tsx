@@ -39,6 +39,34 @@ const region = (items: ActivityItem[], props: Partial<Parameters<typeof Activity
   stages={[]} busy={false} approvals={[]} nowOverride={NOW} {...props}/>
 
 describe('execution region overview', () => {
+  it('distinguishes a suspended workflow segment, provider interruption, and cancellation', () => {
+    const stopped = item({
+      kind: 'model',
+      state: 'cancelled',
+      identity: {workspace_id: 'ws', root_session_id: 's', source_session_id: 's',
+        workflow_run_id: 'wrun_one', node_run_id: 'nrun_one', node_id: 'draft'},
+      payload: {kind: 'model', stage: 'responding'},
+    })
+    const run = {key: 'wf:wrun_one', items: [stopped]}
+    const original = {state: 'paused' as const, reason: 'user_interrupt',
+      segment_id: 'seg_1', control_generation: 1, settled_at: null}
+    const paused = render(region([stopped], {
+      run, ownerStatus: 'paused', expandedOverride: true, nodeExecution: () => original,
+    }))
+    expect(paused).toContain('已暂停，可继续')
+    expect(paused).not.toContain('已停止')
+    expect(paused).toContain('<summary>执行段详情</summary><span>用户请求中断</span>')
+    const provider = render(region([stopped], {
+      run, ownerStatus: 'paused', expandedOverride: true,
+      nodeExecution: () => ({...original, reason: 'provider_failure'}),
+    }))
+    expect(provider).toContain('模型请求中断，工作流待恢复')
+    expect(provider).not.toContain('已暂停，可继续')
+    const cancelled = render(region([stopped], {run, ownerStatus: 'cancelled', expandedOverride: true}))
+    expect(cancelled).toContain('工作流已取消')
+    expect(cancelled).not.toContain('已停止')
+  })
+
   it('collapses to one status line with a single elapsed span', () => {
     const running = item({kind: 'model', state: 'running', payload: {kind: 'model', stage: 'thinking'}, ended_at: null, updated_at: at(0)})
     const html = render(region([running], {expandedOverride: false}))
@@ -84,6 +112,11 @@ describe('execution region overview', () => {
     expect(html).toContain('正在执行工具 · read（2/3）')
     expect(html).toContain('节点 gamma')
     expect(html).toContain('已进行 30 秒')
+  })
+
+  it('shows that the model is responding before buffered reply text is available', () => {
+    const stage: StageFrame = {workflow_run_id: 'w1', node_run_id: 'n1', stage: 'model_responding', ts: at(4)}
+    expect(render(region([], {stages: [stage], busy: true}))).toContain('正在生成回复')
   })
 
   it('reports a disconnect without inventing an outcome', () => {

@@ -36,6 +36,20 @@ def request_digest(operation: str, payload: dict[str, object]) -> str:
     return sha256_digest(canonical_json_bytes({"operation": operation, **payload}))
 
 
+def require_command_match(
+    receipt: ApplicationCommandReceipt,
+    digest: str,
+    *,
+    operation: str | None = None,
+    message: str = "command ID was reused with a different request",
+) -> None:
+    """Validate a loaded replay without altering the caller's digest or lookup order."""
+    if receipt.request_digest != digest or (
+        operation is not None and receipt.operation != operation
+    ):
+        raise ApplicationError(ApplicationErrorCode.CONFLICT, message)
+
+
 def _now(clock: Callable[[], datetime]) -> datetime:
     value = clock()
     if value.tzinfo is None:
@@ -68,11 +82,7 @@ class ApplicationCommandContext:
         except Exception as exc:
             raise self._translate_exception(exc) from exc
         if existing is not None:
-            if existing.request_digest != digest:
-                raise ApplicationError(
-                    ApplicationErrorCode.CONFLICT,
-                    "command ID was reused with a different request",
-                )
+            require_command_match(existing, digest)
             return (
                 command_id,
                 digest,
@@ -84,11 +94,7 @@ class ApplicationCommandContext:
         existing = txn.get_application_command_receipt(self.workspace_id, command_id)
         if existing is None:
             return None
-        if existing.request_digest != digest:
-            raise ApplicationError(
-                ApplicationErrorCode.CONFLICT,
-                "command ID was reused with a different request",
-            )
+        require_command_match(existing, digest)
         return existing.model_copy(update={"disposition": ApplicationCommandDisposition.REPLAY})
 
     def _receipt(

@@ -10,6 +10,7 @@ from starlette.routing import Route
 from morrow.core.application import ApplicationError, ApplicationErrorCode
 from morrow.core.attachments import AttachmentRef, AttachmentReservation, attachment_limits
 from morrow.core.models import ProtocolModel
+from morrow.server.workspaces import request_workspace
 
 
 class AttachmentMutation(ProtocolModel):
@@ -50,12 +51,7 @@ def attachment_routes(host, parse):
         return await asyncio.shield(task)
 
     def context(request):
-        wid = request.path_params["workspace_id"]
-        if host.context.workspaces is not None:
-            return host.context.workspaces.get(wid)
-        if wid != host.context.workspace_id:
-            raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Workspace is unavailable")
-        return host.context
+        return request_workspace(host, request)
 
     def service(request):
         return context(request).chat.attachments
@@ -253,6 +249,7 @@ def attachment_routes(host, parse):
                 ApplicationErrorCode.INVALID,
                 "Workspace path is unavailable or outside the allowed scope",
             ) from None
+        await host.execute_query(lambda: context(request))
         return JSONResponse(result)
 
     async def reference(request):
@@ -311,5 +308,4 @@ def attachment_routes(host, parse):
         Route(base + "/{attachment_id}/content", content),
         Route(base + "/{attachment_id}/clone", clone, methods=["POST"]),
         Route(base + "/{attachment_id}/release", release, methods=["POST"]),
-        Route(base + "/{attachment_id}/cancel", release, methods=["POST"]),
     ]

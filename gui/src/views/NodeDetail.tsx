@@ -2,13 +2,14 @@ import { useEffect, useState } from 'react'
 import type { ApiClient } from '../api/client'
 import type { AgentRunObservationWire, NodeViewWire } from '../api/types'
 import { ArtifactList } from '../components/ArtifactList'
-import { NodeExecutionBadge } from '../components/NodeExecutionBadge'
 import { StatusDot } from '../components/StatusDot'
+import { effectiveNodeDisplay } from './lib/execution'
 import type { RevisionNodeInfo } from './lib/graph'
 import { formatTimestamp, shortId } from './lib/labels'
 import { WorkflowOutput } from './WorkflowOutput'
 
 function usageLine(observation: AgentRunObservationWire): string | null {
+  if (observation.settlement_incomplete) return '本轮已结束，请求结算不完整，用量和成本未知'
   const metrics = observation.terminal_metrics
   if (metrics === null) return null
   const parts: string[] = []
@@ -41,17 +42,21 @@ export function NodeDetail({
   nodeView,
   revisionNode,
   client,
+  active = true,
 }: {
   nodeView: NodeViewWire
   revisionNode: RevisionNodeInfo | null
   client: ApiClient
+  active?: boolean
 }) {
   const { node } = nodeView
+  const execution = nodeView.execution
+  const display = effectiveNodeDisplay(node.status, execution)
   const [metrics, setMetrics] = useState<string | null>(null)
 
   useEffect(() => {
     setMetrics(null)
-    if (node.agent_run_id === null) return
+    if (!active || node.agent_run_id === null) return
     let cancelled = false
     client
       .getAgentRun(node.agent_run_id)
@@ -64,7 +69,7 @@ export function NodeDetail({
     return () => {
       cancelled = true
     }
-  }, [client, node.agent_run_id])
+  }, [active, client, node.agent_run_id])
 
   return (
     <section
@@ -72,8 +77,7 @@ export function NodeDetail({
       className="rounded-[10px] border border-subtle bg-raised p-4 text-sm"
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <StatusDot status={node.status} />
-        <NodeExecutionBadge execution={nodeView.execution} />
+        <StatusDot status={display.status} label={display.label} />
         <span className="font-mono text-xs text-secondary">{node.node_id}</span>
         {node.attempt > 1 && (
           <span className="rounded-[8px] border border-subtle px-1.5 py-0.5 font-mono text-xs text-secondary">
@@ -100,12 +104,6 @@ export function NodeDetail({
           </div>
         )}
         <div className="flex gap-2">
-          <dt className="w-24 shrink-0 text-secondary">agent_run</dt>
-          <dd className="font-mono">
-            {node.agent_run_id !== null ? shortId(node.agent_run_id) : '—'}
-          </dd>
-        </div>
-        <div className="flex gap-2">
           <dt className="w-24 shrink-0 text-secondary">请求使用</dt>
           <dd className="font-mono">
             {nodeView.agent_generation_request_count} / {node.effective_node_generation_request_cap ?? '无上限'}
@@ -117,38 +115,10 @@ export function NodeDetail({
             {formatTimestamp(node.started_at)} / {formatTimestamp(node.completed_at)}
           </dd>
         </div>
-        {nodeView.execution !== undefined && nodeView.execution !== null && (
-          <>
-            <div className="flex gap-2">
-              <dt className="w-24 shrink-0 text-secondary">执行状态</dt>
-              <dd className="font-mono">{nodeView.execution.state}</dd>
-            </div>
-            {nodeView.execution.segment_id !== null && (
-              <div className="flex gap-2">
-                <dt className="w-24 shrink-0 text-secondary">segment</dt>
-                <dd className="font-mono">{shortId(nodeView.execution.segment_id)}</dd>
-              </div>
-            )}
-            {nodeView.execution.control_generation !== null && (
-              <div className="flex gap-2">
-                <dt className="w-24 shrink-0 text-secondary">控制代次</dt>
-                <dd className="font-mono">{nodeView.execution.control_generation}</dd>
-              </div>
-            )}
-            {nodeView.execution.reason !== null && (
-              <div className="flex gap-2">
-                <dt className="w-24 shrink-0 text-secondary">暂停原因</dt>
-                <dd className="font-mono">{nodeView.execution.reason}</dd>
-              </div>
-            )}
-            {nodeView.execution.settled_at !== null && (
-              <div className="flex gap-2">
-                <dt className="w-24 shrink-0 text-secondary">落定时间</dt>
-                <dd className="font-mono">{formatTimestamp(nodeView.execution.settled_at)}</dd>
-              </div>
-            )}
-          </>
-        )}
+        {execution?.settled_at && <div className="flex gap-2">
+          <dt className="w-24 shrink-0 text-secondary">暂停时间</dt>
+          <dd>{formatTimestamp(execution.settled_at)}</dd>
+        </div>}
         {metrics !== null && (
           <div className="flex gap-2">
             <dt className="w-24 shrink-0 text-secondary">运行指标</dt>
@@ -156,6 +126,17 @@ export function NodeDetail({
           </div>
         )}
       </dl>
+
+      {(node.agent_run_id !== null || execution != null) && <details className="mt-2 break-all text-xs text-secondary">
+        <summary>技术诊断信息</summary>
+        {node.agent_run_id && <p>执行记录 · {node.agent_run_id}</p>}
+        {execution && <>
+          <p>节点记录 · {node.status} · 执行状态 · {execution.state}</p>
+          {execution.segment_id && <p>执行段 · {execution.segment_id}</p>}
+          {execution.control_generation !== null && <p>暂停轮次 · {execution.control_generation}</p>}
+          {execution.reason && <p>暂停原因 · {execution.reason}</p>}
+        </>}
+      </details>}
 
       {revisionNode?.objective != null && (
         <p className="mt-3 border-t border-subtle pt-3 font-serif text-sm leading-relaxed">
@@ -168,7 +149,7 @@ export function NodeDetail({
           <h4 className="text-xs font-medium tracking-wide text-secondary">输出绑定</h4>
           <ul className="mt-1 flex flex-col gap-0.5 font-mono text-xs">
             {nodeView.output_bindings.map((binding) => (
-              <li key={binding.name}>
+              <li key={[client.workspaceId, node.workflow_run_id, node.node_run_id, binding.name, binding.artifact_id].join(':')}>
                 {binding.name} → {shortId(binding.artifact_id)}
                 <WorkflowOutput client={client} runId={node.workflow_run_id} artifactId={binding.artifact_id} label={binding.name}/>
               </li>
@@ -179,7 +160,7 @@ export function NodeDetail({
 
       {nodeView.artifacts.length > 0 && (
         <div className="mt-3">
-          <h4 className="mb-2 text-xs font-medium tracking-wide text-secondary">Artifacts</h4>
+          <h4 className="mb-2 text-xs font-medium tracking-wide text-secondary">节点输出记录</h4>
           <ArtifactList artifacts={nodeView.artifacts} />
         </div>
       )}

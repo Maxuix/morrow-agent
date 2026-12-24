@@ -11,8 +11,12 @@ class ValidatorCommandSpec:
     actions: tuple[tuple[tuple[str, ...], str], ...]
     allowed_flags: frozenset[str] = frozenset()
     option_prefixes: tuple[str, ...] = ()
-    forwards_args_after_separator: bool = False
+    forwarded_flags: frozenset[str] | None = None
 
+
+# Only known execution-mode flags can contribute validation evidence. Unknown
+# forwarded modes (help/list/collect/dry-run/report merge) remain command results.
+_TEST_RUN_FLAGS = frozenset({"--run", "--runInBand", "--ci", "--watch=false", "--watchAll=false"})
 
 VALIDATOR_COMMAND_SPECS: tuple[ValidatorCommandSpec, ...] = (
     ValidatorCommandSpec(
@@ -66,17 +70,17 @@ VALIDATOR_COMMAND_SPECS: tuple[ValidatorCommandSpec, ...] = (
     ValidatorCommandSpec(
         executable="npm",
         actions=((("test",), "npm_test"),),
-        forwards_args_after_separator=True,
+        forwarded_flags=_TEST_RUN_FLAGS,
     ),
     ValidatorCommandSpec(
         executable="pnpm",
         actions=((("test",), "pnpm_test"),),
-        forwards_args_after_separator=True,
+        forwarded_flags=_TEST_RUN_FLAGS,
     ),
     ValidatorCommandSpec(
         executable="yarn",
         actions=((("test",), "yarn_test"),),
-        forwards_args_after_separator=True,
+        forwarded_flags=_TEST_RUN_FLAGS,
     ),
     ValidatorCommandSpec(
         executable="cargo",
@@ -101,9 +105,11 @@ VALIDATION_OPTION_PREFIXES = {
     for item in VALIDATOR_COMMAND_SPECS
     if item.option_prefixes
 }
-VALIDATION_FORWARDED_ARG_FAMILIES = frozenset(
-    item.executable for item in VALIDATOR_COMMAND_SPECS if item.forwards_args_after_separator
-)
+VALIDATION_FORWARDED_FLAGS = {
+    item.executable: item.forwarded_flags
+    for item in VALIDATOR_COMMAND_SPECS
+    if item.forwarded_flags is not None
+}
 
 
 def match_validator_action(
@@ -122,7 +128,7 @@ def match_validator_action(
 
 __all__ = [
     "VALIDATION_FLAGS",
-    "VALIDATION_FORWARDED_ARG_FAMILIES",
+    "VALIDATION_FORWARDED_FLAGS",
     "VALIDATION_OPTION_PREFIXES",
     "VALIDATOR_COMMAND_SPECS",
     "VALIDATOR_KINDS",

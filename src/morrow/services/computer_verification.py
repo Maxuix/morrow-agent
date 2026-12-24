@@ -4,11 +4,11 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Literal
 
+from morrow.core.computer_actions import Postcondition
 from morrow.core.computer_use import (
     ComputerUseContractError,
     Observation,
     ObservedWindow,
-    Postcondition,
 )
 from morrow.core.ports import Clock
 

@@ -26,7 +26,7 @@ from morrow.core.models import INTERRUPT_STOP_CODES, AgentStopCode, ProtocolMode
 #: Contract version; must match .agent/parallel/contracts/wire-fixtures.json.
 CONTRACT_VERSION = "1.1.0"
 
-SegmentStatus = Literal["active", "interrupted", "completed"]
+SegmentStatus = Literal["active", "interrupted", "completed", "failed", "cancelled"]
 
 #: Spec 3.2: user interrupts and internal plan-handoff boundaries are distinct facts.
 PauseReason = Literal["user_interrupt", "node_boundary", "provider_failure", "process_interrupt"]
@@ -60,7 +60,6 @@ MODEL_REQUEST_OUTCOMES: tuple[str, ...] = (
 CANDIDATE_VALIDATION_OUTCOMES: tuple[str, ...] = ("valid", "invalid", "not_produced")
 PLANNING_OPERATION_OUTCOMES: tuple[str, ...] = (
     "running",
-    "paused",
     "succeeded",
     "failed",
     "cancelled",
@@ -106,7 +105,7 @@ class PauseIntentFact(ProtocolModel):
 
     control_generation: int = Field(ge=1)
     command_id: str = Field(min_length=1, max_length=128)
-    owner: Literal["workflow_run", "planning_operation", "chat_turn"]
+    owner: Literal["workflow_run", "chat_turn"]
     owner_id: str = Field(min_length=1, max_length=128)
     reason: PauseReason
     lifecycle: PauseLifecycle = "requested"

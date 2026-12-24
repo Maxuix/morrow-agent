@@ -41,6 +41,7 @@ class AgentFactory:
         invoking_session_id,
         conversation_scope="isolated",
         resolved_tool_requirements=None,
+        node_access_mode=None,
         parallel_read_candidate=False,
         preset_preference: LoadedPresetPreference | None = None,
     ):
@@ -52,6 +53,7 @@ class AgentFactory:
         self.invoking_session_id = invoking_session_id
         self.conversation_scope = conversation_scope
         self.resolved_tool_requirements = resolved_tool_requirements
+        self.node_access_mode = node_access_mode
         self.parallel_read_candidate = parallel_read_candidate
         self.parallel_read_proven = parallel_read_candidate
         self.preset_preference = preset_preference
@@ -151,7 +153,7 @@ class AgentFactory:
                     continue
                 tool = available.get(name)
                 safe = tool is not None
-                if safe and version.source.access_mode_ceiling == "read":
+                if safe and "read" in {self.node_access_mode, version.source.access_mode_ceiling}:
                     contract = tool.runtime_contract
                     safe = (
                         contract is not None
@@ -264,6 +266,7 @@ class AgentFactory:
         settings_sources=None,
         allow_history: bool = False,
         computer_request=None,
+        _resolved=None,
     ):
         """Prepare one new AgentRun for this factory's caller-owned leaf.
 
@@ -302,6 +305,7 @@ class AgentFactory:
                 {"generation": generation_source} if generation_source is not None else None
             )
         runtime = self.preparation.prepare_new(
+            _resolved=_resolved,
             agent_run_id=agent_run_id,
             model=model,
             prompt_assembler=self._assembler(version),
@@ -329,7 +333,7 @@ class AgentFactory:
         )
         return replace(runtime, spec=spec)
 
-    def rehydrate(self, snapshot, *, agent_run_id=None, mechanism_transform=None):
+    def _recovery_definition(self, snapshot):
         self._scope(fresh=False)
         version = self.publication.require_unrevoked(
             self.publication.journal.agent_definitions.get_version(
@@ -346,6 +350,14 @@ class AgentFactory:
             or snapshot.conversation_session_id != self.session.session_id
         ):
             raise AgentDefinitionAdmissionError(DefinitionFailure.EVIDENCE)
+        return version
+
+    def bind_recovery_prompt(self, snapshot):
+        """Check the frozen definition and bind the prompt for Session restore."""
+        self._assembler(self._recovery_definition(snapshot))
+
+    def rehydrate(self, snapshot, *, agent_run_id=None, mechanism_transform=None, _resolved=None):
+        version = self._recovery_definition(snapshot)
         transform = self._tools(version)
 
         def tools(executor):
@@ -355,6 +367,7 @@ class AgentFactory:
         # Ordinary disable must not block recovery of an admitted run.
         return self.preparation.rehydrate(
             snapshot,
+            _resolved=_resolved,
             agent_run_id=agent_run_id,
             prompt_assembler=self._assembler(version),
             tool_transform=tools,

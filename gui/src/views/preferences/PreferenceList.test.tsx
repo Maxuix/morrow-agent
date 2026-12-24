@@ -52,11 +52,28 @@ describe('PreferenceList contract', () => {
     expect(html).toContain('role="switch"')
   })
 
-  it('keeps deleted records out of the list and never offers enable', () => {
+  it('keeps deleted records out of the list and shows zero-state with an example instead of empty-filter noise', () => {
     const html = list(documents([entry({ preference_id: 'pref_d', statement: '已删除的规则', status: 'deleted' })], []))
     expect(html).not.toContain('已删除的规则')
-    expect(html).toContain('没有匹配的规则。')
+    expect(html).toContain('还没有行为偏好规则')
+    expect(html).toContain('示例：')
+    expect(html).toContain('添加偏好')
+    expect(html).not.toContain('新增偏好')
+    expect(html).not.toContain('没有匹配项')
+    expect(html).not.toContain('aria-label="搜索规则"')
     expect(html).not.toContain('role="switch"')
+  })
+
+  it('explains override relationships when workspace and global rules conflict', () => {
+    const html = list(
+      documents(
+        [entry({ preference_id: 'pref_w', statement: '先给结论，再说明理由。' })],
+        [entry({ preference_id: 'pref_g', scope: 'global', statement: '先给结论，再说明理由。' })],
+      ),
+    )
+    expect(html).toContain('当前工作区规则会覆盖全局规则')
+    expect(html).toContain('已被工作区规则覆盖')
+    expect(html).toContain('覆盖同名全局规则')
   })
 
   it('counts loaded and enabled records and says what the count means', () => {
@@ -81,6 +98,7 @@ describe('PreferenceList contract', () => {
     expect(html).toContain('aria-label="状态"')
     expect(html).toContain('aria-pressed="true">全部')
     expect(html).toContain('＋ 新增偏好')
+    expect(html).not.toContain('添加偏好')
   })
 
   it('reports one failed scope without hiding the loaded one', () => {
@@ -116,9 +134,8 @@ describe('PreferenceEditorDialog contract', () => {
     expect(html).toContain('新增偏好')
     expect(html).toContain('当前工作区')
     expect(html).toContain('所有工作区（全局）')
-    expect(html).toContain('所有工作区（全局）')
-    expect(html).toContain('例如：先给结论，再说明理由。')
-    expect(html).not.toContain('value="例如：先给结论，再说明理由。"')
+    expect(html).toContain('全局规则会影响所有工作区')
+    expect(html).toContain('添加到全局')
   })
 
   it('edits without offering a scope move and shows the counter', () => {

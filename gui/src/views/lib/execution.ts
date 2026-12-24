@@ -1,7 +1,8 @@
 import type { ExecutionItem, ExecutionView } from '../../api/chat'
-import type { GuiControlRequest, GuiPauseRequest } from '../../api/contracts'
+import type { GuiPauseRequest } from '../../api/contracts'
 import type { NodeExecutionWire } from '../../api/types'
-import { NODE_EXECUTION_LABELS } from './labels'
+import type { NodeDisplayStatus } from './graph'
+import { displayStatusLabel, NODE_EXECUTION_LABELS } from './labels'
 import { chatPath } from '../../api/chat'
 
 /**
@@ -13,19 +14,33 @@ import { chatPath } from '../../api/chat'
  * own endpoint against durable facts.
  */
 
-export function executionBusy(execution: ExecutionView | null | undefined): boolean {
+export function executionBusy(execution: ExecutionItem | null | undefined): boolean {
   return !!execution && execution.state !== 'idle'
 }
 
 /** True while the user's stop intent is recorded but not yet settled. */
-export function executionStopping(execution: ExecutionView | null | undefined): boolean {
-  return !!execution && (execution.state === 'stopping' || execution.state === 'pausing')
+export function executionStopping(execution: ExecutionItem | null | undefined): boolean {
+  return execution?.state === 'stopping'
+}
+
+export function workflowPhaseLabel(status: string | null | undefined, providerInterrupted = false): string | null {
+  if (status === 'draining' || status === 'pausing') return '正在暂停…'
+  if (status === 'paused') return providerInterrupted ? '模型请求中断，工作流待恢复' : '已暂停，可继续'
+  if (status === 'needs_recovery' || status === 'blocked') return '工作流待恢复'
+  if (status === 'stopping') return '正在取消工作流…'
+  if (status === 'cancelled') return '工作流已取消'
+  return null
 }
 
 /** Header/status text for the current execution, or null when idle. */
 export function executionLabel(execution: ExecutionView | null | undefined): string | null {
   if (!executionBusy(execution) || execution === null || execution === undefined) return null
+  if (execution.owner === 'workflow') {
+    const phase = workflowPhaseLabel(execution.state)
+    if (phase) return phase
+  }
   if (execution.state === 'needs_recovery') return '执行待恢复'
+  if (execution.state === 'waiting_for_provider') return '工作流等待 Provider 配置'
   if (execution.state === 'waiting_approval') return '等待工具审批'
   if (execution.state === 'stopping') return '正在停止…'
   if (execution.state === 'pausing') return '正在暂停…'
@@ -40,11 +55,10 @@ export function executionLabel(execution: ExecutionView | null | undefined): str
   return who + (execution.node_run_ids.length > 1 ? ` · ${execution.node_run_ids.length} 个并行节点` : '')
 }
 
-export interface ExecutionStopTarget {
-  kind: 'chat' | 'workflow' | 'planning' | 'planning_generation'
-  workflowRunId?: string
-  operationId?: string
-}
+export type ExecutionStopTarget =
+  | { kind: 'chat' }
+  | { kind: 'workflow'; workflowRunId: string }
+  | { kind: 'planning'; operationId: string }
 
 /**
  * Where the composer stop button must route for the current primary
@@ -53,17 +67,9 @@ export interface ExecutionStopTarget {
  * nothing is running or the backend advertises no stop action.
  */
 export function executionStopTarget(
-  execution: ExecutionView | null | undefined,
+  execution: ExecutionItem | null | undefined,
 ): ExecutionStopTarget | null {
-  if (!executionBusy(execution) || execution === null || execution === undefined) return null
-  if (!execution.allowed_actions.includes('stop')) return null
-  if (execution.owner === 'workflow' && execution.workflow_run_id !== null) {
-    return { kind: 'workflow', workflowRunId: execution.workflow_run_id }
-  }
-  if (execution.owner === 'planning' && execution.planning_operation_id !== null) {
-    return { kind: 'planning', operationId: execution.planning_operation_id }
-  }
-  return { kind: 'chat' }
+  return executionControlTarget(execution, 'stop')
 }
 
 /**
@@ -95,27 +101,9 @@ export function executionOfOwner(
 
 export type ExecutionControlKind = 'pause' | 'resume'
 
-/**
- * Control scope (B-line coordination, A09): the planning owner exposes two
- * disjoint action pairs — run-scoped `pause`/`resume` (a workflow run exists)
- * and generation-scoped `pause_generation`/`resume_generation` (only the
- * planning operation exists). They never co-occur; the scope decides which
- * store path runs, so a generation press can never hit the run endpoints.
- */
-export type ExecutionControlScope = 'run' | 'generation'
-
-const PAUSE_ACTIONS: ReadonlyArray<{action: string; scope: ExecutionControlScope}> = [
-  {action: 'pause', scope: 'run'},
-  {action: 'pause_generation', scope: 'generation'},
-]
-const RESUME_ACTIONS: ReadonlyArray<{action: string; scope: ExecutionControlScope}> = [
-  {action: 'resume', scope: 'run'},
-  {action: 'resume_generation', scope: 'generation'},
-]
-
 export interface ExecutionPrimaryControl {
   kind: ExecutionControlKind
-  scope: ExecutionControlScope
+  scope: 'run'
   /** Visible label; settling states announce the pending transition. */
   label: string
   /** Intent accepted but not settled; the button waits, disabled. */
@@ -134,32 +122,30 @@ const IDLE_CONTROLS: ExecutionControlView = {
 }
 
 export function executionControls(
-  execution: ExecutionView | null | undefined,
+  execution: ExecutionItem | null | undefined,
 ): ExecutionControlView {
   if (!execution || execution.state === 'idle') return IDLE_CONTROLS
   const allowed = new Set(execution.allowed_actions)
   let primary: ExecutionPrimaryControl | null = null
-  if (execution.state === 'pausing') {
-    primary = {kind: 'pause', scope: 'run', label: '正在暂停…', settling: true}
-  } else if (execution.state === 'stopping') {
+  if (execution.owner === 'planning' || execution.state === 'stopping') {
     primary = null
-  } else if (execution.state === 'paused') {
-    const resume = RESUME_ACTIONS.find(candidate => allowed.has(candidate.action))
-    primary = resume
+  } else if (execution.state === 'pausing' && !allowed.has('resume')) {
+    primary = {kind: 'pause', scope: 'run', label: '正在暂停…', settling: true}
+  } else if (execution.state === 'paused' || execution.state === 'pausing') {
+    primary = allowed.has('resume')
       ? {
           kind: 'resume',
-          scope: resume.scope,
-          label: resume.scope === 'generation' ? '继续生成' : '继续',
+          scope: 'run',
+          label: execution.owner === 'workflow' ? '继续执行' : '继续',
           settling: false,
         }
       : null
   } else {
-    const pause = PAUSE_ACTIONS.find(candidate => allowed.has(candidate.action))
-    primary = pause
+    primary = allowed.has('pause')
       ? {
           kind: 'pause',
-          scope: pause.scope,
-          label: pause.scope === 'generation' ? '暂停生成' : '暂停',
+          scope: 'run',
+          label: execution.owner === 'workflow' ? '暂停工作流' : '暂停',
           settling: false,
         }
       : null
@@ -174,101 +160,32 @@ export function executionControls(
 }
 
 /**
- * Route a pause/resume press by execution ownership. Workflow runs go through
- * the run pause/resume endpoints, planning through its own control channel
- * (run scope) or the planning-operation endpoints (generation scope), and the
- * ordinary chat owner through the session control channel. Null when the
- * projection did not offer the action or the owner carries no identity.
+ * Route execution controls by owner. Planning supports cancellation only.
  */
 export function executionControlTarget(
-  execution: ExecutionView | null | undefined,
-  kind: ExecutionControlKind,
+  execution: ExecutionItem | null | undefined,
+  kind: ExecutionControlKind | 'stop',
 ): ExecutionStopTarget | null {
   if (!execution || execution.state === 'idle') return null
-  const allowed = new Set(execution.allowed_actions)
-  const candidates = kind === 'pause' ? PAUSE_ACTIONS : RESUME_ACTIONS
-  const matched = candidates.find(candidate => allowed.has(candidate.action))
-  if (!matched) return null
-  if (execution.owner === 'workflow' && execution.workflow_run_id !== null) {
-    return { kind: 'workflow', workflowRunId: execution.workflow_run_id }
+  if (!execution.allowed_actions.includes(kind)) return null
+  if (execution.owner === 'workflow') {
+    return execution.workflow_run_id ? { kind: 'workflow', workflowRunId: execution.workflow_run_id } : null
   }
-  if (execution.owner === 'planning' && execution.planning_operation_id !== null) {
-    return matched.scope === 'generation'
-      ? { kind: 'planning_generation', operationId: execution.planning_operation_id }
-      : { kind: 'planning', operationId: execution.planning_operation_id }
+  if (execution.owner === 'planning') {
+    return kind === 'stop' && execution.planning_operation_id
+      ? { kind: 'planning', operationId: execution.planning_operation_id } : null
   }
-  if (execution.owner === 'chat') return { kind: 'chat' }
-  return null
+  return execution.owner === 'chat' || kind === 'stop' ? { kind: 'chat' } : null
 }
 
-/**
- * How a plain "send" routes while the execution is paused (D07): the paused
- * task owns the continuation, independent of the workflowOn toggle. Pure
- * continue text on a paused chat queue takes the durable queue continuation;
- * any other text on a paused planning/workflow execution goes through the
- * server-side control classification (continue / correction / question).
- * Null means ordinary send routing applies.
- */
-export function pausedSendRoute(
-  execution: ExecutionView | null | undefined,
-  text: string,
-  queuePaused: boolean | undefined,
-  isPureContinue: (value: string) => boolean,
-): 'queue_continue' | 'control' | null {
-  if (!execution || execution.state !== 'paused') return null
-  if (execution.owner === 'chat') {
-    return queuePaused && isPureContinue(text) ? 'queue_continue' : null
-  }
-  if (execution.owner === 'planning' || execution.owner === 'workflow') {
-    return text.trim() ? 'control' : null
-  }
-  return null
+export function executionControlKey(item: ExecutionItem): string {
+  return item.workflow_run_id ?? item.planning_operation_id ?? 'chat'
 }
 
-/**
- * BUG-GUI-001: an explicit pause word typed while a planning/workflow
- * execution is live routes to the same server-side control channel as the
- * pause button, instead of being queued as an ordinary message. 'pausing'
- * covers an idempotent repeat pause; the chat owner is never rerouted here.
- * Null means ordinary send routing applies.
- */
-export function runningControlRoute(
-  execution: ExecutionView | null | undefined,
-  text: string,
-  isExplicitPause: (value: string) => boolean,
-): 'control' | null {
-  if (!execution) return null
-  if (execution.owner !== 'planning' && execution.owner !== 'workflow') return null
-  if (
-    execution.state !== 'running' &&
-    execution.state !== 'pausing' &&
-    execution.state !== 'waiting_approval'
-  ) {
-    return null
-  }
-  if (!text.trim()) return null
-  return isExplicitPause(text) ? 'control' : null
-}
-
-// ---------------------------------------------------------------------------
-// Frozen wire request builders (contract §7). The bodies match the frozen
-// `GuiControlRequest` / `GuiPauseRequest` shapes from the contracts module
-// exactly; the server-side acceptance of the text/pause shapes is wired by the
-// coordinator, so until then the endpoints may reject these bodies.
-// ---------------------------------------------------------------------------
-
-export function guiControlRequestBody(input: {
-  commandId: string
-  sessionId: string
-  text: string
-  clientMessageId?: string | null
-}): GuiControlRequest {
-  return {
-    command_id: input.commandId,
-    session_id: input.sessionId,
-    text: input.text,
-    client_message_id: input.clientMessageId ?? null,
-  }
+export function executionControlLabel(item: ExecutionItem): string {
+  if (item.owner === 'chat') return '主聊天'
+  if (item.owner === 'planning') return '计划生成'
+  return item.workflow_run_id ? `工作流 #${item.workflow_run_id.slice(-6)}` : '工作流'
 }
 
 export function guiPauseRequestBody(input: {
@@ -294,16 +211,40 @@ export function nodeExecutionBadge(
 ): string | null {
   if (execution === undefined || execution === null) return null
   if (execution.state === 'running') return null
+  if (execution.state === 'paused' && execution.reason === 'provider_failure') return '模型请求中断，待恢复'
   return NODE_EXECUTION_LABELS[execution.state]
 }
 
-/** "运行中 · 已暂停" — business label plus execution badge when projected. */
+/** A suspended execution segment takes precedence over the node's running row. */
 export function nodeStatusText(
   businessStatus: string,
   execution: NodeExecutionWire | null | undefined,
 ): string {
   const badge = nodeExecutionBadge(execution)
-  return badge === null ? businessStatus : `${businessStatus} · ${badge}`
+  return badge ?? businessStatus
+}
+
+/**
+ * Primary node display status derived from effective execution state when
+ * paused/pausing/needs_recovery, falling back to persisted node status.
+ */
+export function effectiveNodeDisplay(
+  status: NodeDisplayStatus,
+  execution: NodeExecutionWire | null | undefined,
+): { status: NodeDisplayStatus; label: string; overridden: boolean } {
+  const badge = nodeExecutionBadge(execution)
+  if (badge === null || execution === undefined || execution === null) {
+    return { status, label: displayStatusLabel(status), overridden: false }
+  }
+  const effectiveStatus: NodeDisplayStatus =
+    execution.state === 'needs_recovery'
+      ? 'blocked'
+      : execution.state === 'pausing'
+        ? 'draining'
+        : execution.state === 'resuming'
+          ? 'running'
+          : 'paused'
+  return { status: effectiveStatus, label: badge, overridden: true }
 }
 
 /**

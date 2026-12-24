@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 
 from morrow.adapters.state.journal import SqliteOperationalJournal
@@ -158,15 +159,7 @@ class SessionPersistence:
         self._session: Session | None = None
 
     def workspace_restore_context(self) -> str | None:
-        rows = self.journal._backend.read_all(
-            "SELECT operation_id,payload_json FROM workspace_restore_operations "
-            "WHERE workspace_id=? ORDER BY rowid DESC LIMIT 5",
-            (self.workspace_id,),
-        )
-        from morrow.core.workspace_changes import RestoreOperation
-
-        operations = [RestoreOperation.model_validate_json(r[1]) for r in rows]
-        affected = [op for op in operations if op.state != "previewed"]
+        affected = self.journal.workspace_changes.recent_restore_effects(self.workspace_id)
         if not affected:
             return None
         ids = ", ".join(op.operation_id for op in affected)
@@ -344,7 +337,7 @@ class SessionPersistence:
         """Record bounded Provider admission without exposing the SQLite journal to AgentLoop."""
 
         if self.workflow_leaf is not None:
-            self.workflow_leaf.check_request_admission()
+            self.workflow_leaf.admission.check_request_admission()
         kwargs.setdefault("agent_run_id", self.current_agent_run_id)
         if kwargs["agent_run_id"] is None:
             raise RuntimeError("model request admission requires an open AgentRun")
@@ -383,7 +376,7 @@ class SessionPersistence:
             try:
                 self.skill_usage.record_terminal(terminal)
             except SkillUsageServiceError:
-                pass
+                logging.getLogger(__name__).warning("Skill usage recording failed")
         return terminal
 
     def get_agent_run_observation(self, agent_run_id: str | None = None):
@@ -425,8 +418,19 @@ class SessionPersistence:
         if self._session is not None and entry.session_id != self._session.session_id:
             raise ValueError("compaction entry belongs to another Session")
         records = self.journal.load_effective_records(self.workspace_id, entry.session_id)
+        if hasattr(entry, "evidence"):
+            from morrow.application.compaction_evidence import validate_saved_evidence
+
+            validate_saved_evidence(entry.evidence, self.journal, self.workspace_id)
         checkpoint = checkpoint_for_compaction(self.workspace_id, entry, records)
         self.journal.put_context_checkpoint(self.workspace_id, checkpoint)
+
+    def collect_compaction_evidence(self, session: Session, through_sequence: int):
+        from morrow.application.compaction_evidence import collect_evidence
+
+        return collect_evidence(
+            session, through_sequence, journal=self.journal, workspace_id=self.workspace_id
+        )
 
     def synchronize_recovery_projection(
         self, report: RecoveryReport, *, resumed_agent_run_id: str | None = None
@@ -499,6 +503,7 @@ class SessionPersistence:
         now: datetime | None = None,
         command_id: str | None = None,
         granted_scope: str | None = None,
+        defer_execution: bool = False,
     ) -> tuple[DurableToolExecution, DurableApproval, bool]:
         return self.tool_executions.consume_and_mark_executing(
             execution,
@@ -507,6 +512,7 @@ class SessionPersistence:
             now=now,
             command_id=command_id,
             granted_scope=granted_scope,
+            defer_execution=defer_execution,
         )
 
     def mark_executing(
@@ -526,9 +532,15 @@ class SessionPersistence:
         return self.tool_executions.deny_execution_before_handler(execution, now=now)
 
     def cancel_execution_before_handler(
-        self, execution: DurableToolExecution, *, now: datetime | None = None
+        self,
+        execution: DurableToolExecution,
+        *,
+        now: datetime | None = None,
+        preserve_approval: bool = False,
     ) -> DurableToolExecution:
-        return self.tool_executions.cancel_execution_before_handler(execution, now=now)
+        return self.tool_executions.cancel_execution_before_handler(
+            execution, now=now, preserve_approval=preserve_approval
+        )
 
     def assert_handler_may_enter(
         self, execution: DurableToolExecution, *, now: datetime | None = None
@@ -536,6 +548,11 @@ class SessionPersistence:
         """Re-read immutable evidence immediately before a side-effecting handler."""
 
         return self.permissions.assert_handler_may_enter(execution, now=now or self._now())
+
+    def fail_execution_before_handler(
+        self, execution: DurableToolExecution, result, *, now: datetime | None = None
+    ) -> DurableToolExecution:
+        return self.tool_executions.fail_execution_before_handler(execution, result, now=now)
 
     def record_handler_completed(
         self,

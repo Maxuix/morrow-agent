@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AgentDefinitionViewWire,
   AgentNodeSourceWire,
@@ -8,7 +8,7 @@ import type {
 } from '../../api/types'
 import { nodeIsLocked } from '../lib/editor'
 import { buildStepDisplayModels, UNNAMED_AGENT_TITLE } from './display'
-import { presentDiagnostic, uniqueDiagnostics } from './diagnostics'
+import { presentDiagnostic, uniqueDiagnostics, type DiagnosticFieldTarget } from './diagnostics'
 import { NullableNumberField } from './RunSettings'
 
 function Field({ label, children, className = '' }: { label: string; children: React.ReactNode; className?: string }) {
@@ -22,12 +22,48 @@ function agentAvailabilityLabel(agent: AgentDefinitionViewWire | undefined): str
   return '使用当前目录中的已发布助手版本。'
 }
 
-function normalizedList(value: string): string[] {
-  return value.split(/\r?\n|\r/u).map(item => item.trim()).filter(Boolean)
+function TaskListField({ label, value, disabled, onChange }: {
+  label: string
+  value: string[]
+  disabled: boolean
+  onChange: (value: string[]) => void
+}) {
+  const [composition, setComposition] = useState<string | null>(null)
+  function edit(text: string) {
+    onChange(text === '' ? [] : text.split('\n'))
+  }
+  return <Field label={`${label}（每行一项）`}>
+    <textarea aria-label={label} className="editor-input" value={composition ?? value.join('\n')}
+      disabled={disabled}
+      onCompositionStart={event => setComposition(event.currentTarget.value)}
+      onCompositionEnd={event => {
+        const text = event.currentTarget.value
+        setComposition(null)
+        if (text !== value.join('\n')) edit(text)
+      }}
+      onChange={event => {
+        const text = event.target.value
+        if (composition !== null) setComposition(text)
+        edit(text)
+      }} />
+  </Field>
 }
 
-function listText(values: string[]): string {
-  return values.join('\n')
+function OutputNameField({ slot, disabled, onRename }: {
+  slot: string
+  disabled: boolean
+  onRename: (slot: string) => void
+}) {
+  const [buffer, setBuffer] = useState({ slot, text: slot })
+  if (buffer.slot !== slot) setBuffer({ slot, text: slot })
+  return <Field label="结果名称">
+    <input aria-label={`结果名称 ${slot}`} className="editor-input"
+      value={buffer.slot === slot ? buffer.text : slot} disabled={disabled} onChange={event => {
+        const text = event.target.value
+        setBuffer({ slot, text })
+        onRename(text)
+      }} />
+  </Field>
 }
 
 function customCount(node: AgentNodeSourceWire): number {
@@ -48,7 +84,10 @@ export function StepInspector({
   diagnostics,
   disabled,
   nodeStatuses,
+  focusRequest,
+  onBackToSteps,
   onUpdate,
+  onRenameOutput,
   onOpenConnection,
   onDelete,
 }: {
@@ -59,7 +98,10 @@ export function StepInspector({
   diagnostics: WorkflowDraftDiagnosticWire[]
   disabled: boolean
   nodeStatuses: Record<string, import('../../api/types').WorkflowStatus>
+  focusRequest?: { seq: number; field: DiagnosticFieldTarget; toolName: string | null } | null
+  onBackToSteps?: () => void
   onUpdate: (node: AgentNodeSourceWire) => void
+  onRenameOutput: (oldSlot: string, newSlot: string) => boolean
   onOpenConnection: (fromNodeId: string | null, toNodeId: string) => void
   onDelete: () => void
 }) {
@@ -79,6 +121,51 @@ export function StepInspector({
   const currentAgentLabel = display?.agentName ?? definition?.name ?? UNNAMED_AGENT_TITLE
   const exactRef = node.agent_definition_ref
   const localDiagnostics = uniqueDiagnostics(diagnostics)
+  const [advancedOpen, setAdvancedOpen] = useState(() => customCount(node) > 0)
+
+  const objectiveRef = useRef<HTMLTextAreaElement>(null)
+  const agentSelectRef = useRef<HTMLSelectElement>(null)
+  const accessSelectRef = useRef<HTMLSelectElement>(null)
+  const scopeSelectRef = useRef<HTMLSelectElement>(null)
+  const addPredecessorBtnRef = useRef<HTMLButtonElement>(null)
+  const toolSelectRefs = useRef(new Map<string, HTMLSelectElement>())
+
+  useEffect(() => {
+    if (!focusRequest) return
+    let target: HTMLElement | null = null
+    if (focusRequest.field === 'agent') {
+      target = agentSelectRef.current
+    } else if (focusRequest.field === 'access_mode') {
+      target = accessSelectRef.current
+    } else if (focusRequest.field === 'conversation_scope') {
+      setAdvancedOpen(true)
+      target = scopeSelectRef.current
+    } else if (focusRequest.field === 'add_predecessor') {
+      target = addPredecessorBtnRef.current
+    } else if (focusRequest.field === 'tool') {
+      target = (focusRequest.toolName ? toolSelectRefs.current.get(focusRequest.toolName) : undefined)
+        ?? toolSelectRefs.current.values().next().value
+        ?? accessSelectRef.current
+    } else {
+      target = objectiveRef.current
+    }
+    if (target) {
+      target.scrollIntoView?.({ block: 'nearest' })
+      target.focus()
+    }
+  }, [focusRequest?.seq])
+
+  const outputKeys = useRef(new Map<string, number>())
+  const nextOutputKey = useRef(0)
+  for (const output of node.output_contracts) {
+    if (!outputKeys.current.has(output.slot)) outputKeys.current.set(output.slot, nextOutputKey.current++)
+  }
+
+  function renameOutput(oldSlot: string, newSlot: string) {
+    if (locked || oldSlot === newSlot || !onRenameOutput(oldSlot, newSlot)) return
+    outputKeys.current.set(newSlot, outputKeys.current.get(oldSlot)!)
+    outputKeys.current.delete(oldSlot)
+  }
 
   function update(patch: Partial<AgentNodeSourceWire>) {
     if (locked) return
@@ -95,11 +182,13 @@ export function StepInspector({
 
   return (
     <section id="workflow-step-inspector" className="workflow-step-inspector" aria-label="步骤详情">
+      {onBackToSteps && (
+        <button type="button" className="editor-button justify-self-start" onClick={onBackToSteps}>
+          ← 返回步骤列表（已选：{display?.cardTitle ?? node.node_id}）
+        </button>
+      )}
       <div className="workflow-inspector-heading">
-        <div>
-          <span className="workflow-kicker">步骤 {display?.ordinal ?? '—'}</span>
-          <h2>{display?.cardTitle ?? node.node_id}</h2>
-        </div>
+        <h2>{display?.cardTitle ?? node.node_id}</h2>
         <span className="workflow-inspector-state">{locked ? '只读' : '草稿'}</span>
       </div>
 
@@ -107,6 +196,7 @@ export function StepInspector({
         <h3>这一步要做什么</h3>
         <Field label="任务目标">
           <textarea
+            ref={objectiveRef}
             aria-label="任务目标"
             className="editor-input workflow-objective-input"
             value={node.task_contract.objective}
@@ -122,6 +212,7 @@ export function StepInspector({
         <h3>由谁完成</h3>
         <Field label="助手定义">
           <select
+            ref={agentSelectRef}
             aria-label="助手定义"
             className="editor-input"
             value={node.agent_definition_ref.definition_id}
@@ -144,7 +235,7 @@ export function StepInspector({
             {!agents.some(agent => agent.definition_id === node.agent_definition_ref.definition_id) && <option value={node.agent_definition_ref.definition_id}>{UNNAMED_AGENT_TITLE} · 当前引用</option>}
           </select>
         </Field>
-        <p className={`workflow-field-help ${display?.agentAvailability === 'available' ? '' : 'workflow-field-warning'}`}>{agentAvailabilityLabel(selectedAgent)}</p>
+        <p className={`workflow-field-help break-words whitespace-normal ${display?.agentAvailability === 'available' ? '' : 'workflow-field-warning'}`}>{agentAvailabilityLabel(selectedAgent)}</p>
         <details className="workflow-technical-details">
           <summary>精确版本与技术标识</summary>
           <dl>
@@ -168,16 +259,14 @@ export function StepInspector({
           </li>)}
         </ul>
 
-        {!locked && <button type="button" className="editor-button" onClick={() => onOpenConnection(null, node.node_id)}>添加前序步骤</button>}
+        {!locked && <button ref={addPredecessorBtnRef} type="button" className="editor-button" onClick={() => onOpenConnection(null, node.node_id)}>添加前序步骤</button>}
       </section>
 
       <section className="workflow-inspector-section">
         <h3>产生的结果</h3>
         <div className="workflow-output-list">
-          {node.output_contracts.map(output => <div key={output.slot} className="workflow-output-row">
-            <Field label="结果名称">
-              <input aria-label={`结果名称 ${output.slot}`} className="editor-input" value={output.slot} disabled={locked} onChange={event => updateOutput(output.slot, { slot: event.target.value })} />
-            </Field>
+          {node.output_contracts.map(output => <div key={outputKeys.current.get(output.slot)} className="workflow-output-row">
+            <OutputNameField slot={output.slot} disabled={locked} onRename={slot => renameOutput(output.slot, slot)} />
             <Field label="结果类型">
               <select aria-label={`结果类型 ${output.slot}`} className="editor-input" value={output.kind} disabled={locked} onChange={event => updateOutput(output.slot, { kind: event.target.value })}>
                 {contractKinds.map(kind => <option key={kind} value={kind}>{kind}</option>)}
@@ -195,7 +284,7 @@ export function StepInspector({
       <section className="workflow-inspector-section">
         <h3>文件操作权限</h3>
         <Field label="此步骤可写入">
-          <select aria-label="文件操作权限" className="editor-input" value={node.access_mode} disabled={locked} onChange={event => update({ access_mode: event.target.value as 'read' | 'write' })}>
+          <select ref={accessSelectRef} aria-label="文件操作权限" className="editor-input" value={node.access_mode} disabled={locked} onChange={event => update({ access_mode: event.target.value as 'read' | 'write' })}>
             <option value="read">只读</option>
             <option value="write" disabled={definition?.access_mode_ceiling === 'read'}>读写（仍受助手上限约束）</option>
           </select>
@@ -205,22 +294,36 @@ export function StepInspector({
           <h4>工具策略（来自助手定义）</h4>
           {definition.tool_requirements.map(tool => <label key={tool.name} className="workflow-tool-policy-row">
             <span>{tool.name}<small>默认 {tool.requirement}</small></span>
-            <select aria-label={`工具策略 ${tool.name}`} className="editor-input" value={overlays.get(tool.name) ?? 'inherit'} disabled={locked} onChange={event => {
-              const next = (node.tool_requirements ?? []).filter(item => item.name !== tool.name)
-              if (event.target.value !== 'inherit') next.push({ name: tool.name, requirement: event.target.value as 'required' | 'optional' | 'forbidden' })
-              update({ tool_requirements: next.length === 0 ? null : next })
-            }}>
+            <select
+              ref={element => {
+                if (element) toolSelectRefs.current.set(tool.name, element)
+                else toolSelectRefs.current.delete(tool.name)
+              }}
+              aria-label={`工具策略 ${tool.name}`}
+              className="editor-input"
+              value={overlays.get(tool.name) ?? 'inherit'}
+              disabled={locked}
+              onChange={event => {
+                const next = (node.tool_requirements ?? []).filter(item => item.name !== tool.name)
+                if (event.target.value !== 'inherit') next.push({ name: tool.name, requirement: event.target.value as 'required' | 'optional' | 'forbidden' })
+                update({ tool_requirements: next.length === 0 ? null : next })
+              }}
+            >
               <option value="inherit">继承</option><option value="required">必须</option><option value="optional">可选</option><option value="forbidden">禁止</option>
             </select>
           </label>)}
         </div>}
       </section>
 
-      <details className="workflow-inspector-section workflow-advanced-section" open={customCount(node) > 0}>
+      <details
+        className="workflow-inspector-section workflow-advanced-section"
+        open={advancedOpen}
+        onToggle={event => setAdvancedOpen(event.currentTarget.open)}
+      >
         <summary><span>高级设置</span><span className="workflow-summary-hint">{customCount(node) === 0 ? '使用默认设置' : `已自定义 ${customCount(node)} 项`}</span></summary>
         <div className="workflow-advanced-grid">
           <Field label="会话范围">
-            <select aria-label="会话范围" className="editor-input" value={node.conversation_scope} disabled={locked} onChange={event => update({ conversation_scope: event.target.value as AgentNodeSourceWire['conversation_scope'] })}>
+            <select ref={scopeSelectRef} aria-label="会话范围" className="editor-input" value={node.conversation_scope} disabled={locked} onChange={event => update({ conversation_scope: event.target.value as AgentNodeSourceWire['conversation_scope'] })}>
               <option value="isolated">独立对话</option>
               <option value="invoking_session">发起任务的对话（仅单节点）</option>
             </select>
@@ -233,12 +336,10 @@ export function StepInspector({
             disabled={locked}
             onChange={value => update({ max_agent_generation_requests: value })}
           />
-          <Field label="任务范围（每行一项）">
-            <textarea aria-label="任务范围" className="editor-input" value={listText(node.task_contract.scope)} disabled={locked} onChange={event => updateTask({ scope: normalizedList(event.target.value) })} />
-          </Field>
-          <Field label="显式限制（每行一项）">
-            <textarea aria-label="显式限制" className="editor-input" value={listText(node.task_contract.constraints)} disabled={locked} onChange={event => updateTask({ constraints: normalizedList(event.target.value) })} />
-          </Field>
+          <TaskListField label="任务范围" value={node.task_contract.scope} disabled={locked}
+            onChange={scope => updateTask({ scope })} />
+          <TaskListField label="显式限制" value={node.task_contract.constraints} disabled={locked}
+            onChange={constraints => updateTask({ constraints })} />
         </div>
         <details className="workflow-technical-details">
           <summary>保留的技术字段</summary>
@@ -252,9 +353,9 @@ export function StepInspector({
         <ul>{localDiagnostics.map(item => {
           const view = presentDiagnostic(item)
           return <li key={`${item.code}:${item.edge_id ?? ''}`}>
-            <strong>{view.severityLabel} · {view.title}</strong>
-            <p className="workflow-field-help">{view.guidance}</p>
-            <details className="workflow-technical-details"><summary>Core 说明</summary><p>{view.detail}</p></details>
+            <strong className="break-words whitespace-normal">{view.severityLabel} · {view.title}</strong>
+            <p className="workflow-field-help break-words whitespace-normal">{view.guidance}</p>
+            <details className="workflow-technical-details"><summary>执行说明</summary><p className="break-words whitespace-normal">{view.detail}</p></details>
           </li>
         })}</ul>
       </section>}

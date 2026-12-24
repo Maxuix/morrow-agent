@@ -8,12 +8,14 @@ import {
   type ActivityState as WireActivityState,
 } from '../api/activity'
 import type { ActivitySnapshot, TimelineItem } from '../api/chat'
-import type { ApiClient } from '../api/client'
+import { ApiError, type ApiClient } from '../api/client'
+import { closeSocketBounded } from './workspaceSubscriptions'
 
 /** One scope (workspace:session), one activity socket, bounded memory (P2.5). */
 
 const RECONNECT_BASE_MS = 300
 const RECONNECT_MAX_MS = 5000
+const MAX_RECONNECT_ATTEMPTS = 5
 
 export interface ActivityContentState { text: string; truncated: boolean }
 
@@ -208,8 +210,8 @@ export function settleRunFacts(
 ): RunFacts {
   const facts = runFacts(items)
   if (ownerStatus === null || !OWNER_TERMINAL.has(ownerStatus)) return facts
-  const interrupted = items.some(
-    item => !TERMINAL_STATES.has(item.state) || item.ended_at === null,
+  const interrupted = ownerStatus === 'interrupted' || items.some(
+    item => item.state !== 'unknown' && (!TERMINAL_STATES.has(item.state) || item.ended_at === null),
   )
   let endMs = facts.endMs
   for (const item of items) {
@@ -223,11 +225,11 @@ export function settleRunFacts(
     endMs,
     interrupted,
     cancelled: facts.cancelled || ownerStatus === 'cancelled' || ownerStatus === 'superseded',
-    failed: facts.failed || ownerStatus === 'failed',
+    failed: ownerStatus !== 'interrupted' && (facts.failed || ownerStatus === 'failed'),
   }
 }
 
-const OWNER_TERMINAL = new Set(['completed', 'failed', 'cancelled', 'superseded'])
+const OWNER_TERMINAL = new Set(['completed', 'failed', 'cancelled', 'interrupted', 'superseded'])
 
 // ---------------------------------------------------------------------------
 // Run attribution: one execution region per request (chat turn) or workflow
@@ -256,7 +258,7 @@ export function chatRunOwnerStatus(run: ActivityRun, timeline: TimelineItem[]): 
   const last = endings.at(-1)
   if (!last || !last.content || typeof last.content === 'string') return null
   const finish = last.content.finish_reason
-  if (finish === 'cancelled' || finish === 'interrupted') return 'cancelled'
+  if (finish === 'cancelled' || finish === 'interrupted') return finish
   if (finish === 'error') return 'failed'
   if (finish === 'stop') return 'completed'
   return null
@@ -616,14 +618,20 @@ export function buildRunNodes(
 
 export interface ActivitySocket {
   onopen: (() => void) | null; onmessage: ((event: {data: string}) => void) | null
-  onclose: (() => void) | null; send(text: string): void; close(): void
+  onclose: (() => void) | null
+  readyState?: number
+  addEventListener?: (type: 'close', listener: () => void) => void
+  removeEventListener?: (type: 'close', listener: () => void) => void
+  send(text: string): void; close(): void
 }
 
-/** Transport frames on the activity socket: the three activity kinds plus the
- * shared control frames every stream carries. */
-type ActivityStreamFrame =
-  | ActivityFrame
-  | {type: 'resync_required' | 'heartbeat'; stream_epoch: string; sequence: number}
+const ACTIVITY_FRAME_TYPES = new Set<string>([
+  'activity_upsert', 'activity_rekey', 'activity_delta', 'activity_content_reset',
+])
+
+type StreamEnvelope = {
+  type?: unknown; stream_epoch?: unknown; sequence?: number; workspace_id?: unknown; session_id?: unknown
+}
 
 export class ActivityStore {
   private state: ActivityState = {
@@ -634,7 +642,10 @@ export class ActivityStore {
   private socket: ActivitySocket | null = null
   private timer: ReturnType<typeof setTimeout> | null = null
   private attempts = 0
+  private started = false
   private stopped = false
+  private pausedForManagement = false
+  private wasActiveBeforePause = false
 
   constructor(
     private client: ApiClient, readonly workspace: string, readonly session: string,
@@ -651,36 +662,88 @@ export class ActivityStore {
     for (const listener of this.listeners) listener()
   }
 
-  async start(): Promise<void> {
+  async start(initialSnapshot?: Promise<ActivitySnapshot | null>): Promise<void> {
+    if (this.pausedForManagement) {
+      this.stopped = false
+      this.wasActiveBeforePause = true
+      return
+    }
     this.stopped = false
+    this.started = true
+    if (this.timer) { clearTimeout(this.timer); this.timer = null }
     const generation = ++this.generation
     this.closeSocket()
-    this.patch({status: this.state.items.length ? 'reconnecting' : 'connecting'})
+    this.patch({status: this.attempts || this.state.items.length ? 'reconnecting' : 'connecting'})
     try {
-      const snapshot: ActivitySnapshot = await this.client.chatActivitySnapshot(this.workspace, this.session)
-      if (generation !== this.generation) return
+      const snapshot = await (initialSnapshot ?? this.client.chatActivitySnapshot(this.workspace, this.session))
+      if (generation !== this.generation || this.stopped || this.pausedForManagement) return
+      if (typeof snapshot?.activity_epoch !== 'string' || !snapshot.activity_epoch || !Number.isSafeInteger(snapshot.activity_sequence) ||
+        snapshot.activity_sequence < 0 || (snapshot.session && snapshot.session.session_id !== this.session)) {
+        this.patch({status: 'offline'})
+        return
+      }
       let items = snapshot.activities ?? []
       try {
         const recovery = await this.client.chatActivities(this.workspace, this.session)
-        if (generation !== this.generation) return
         items = mergeDurable(items, recovery)
       } catch { /* Recovery fetch failed: retain the live items. */ }
+      if (generation !== this.generation || this.stopped || this.pausedForManagement) return
       this.patch({
         items, content: {}, activity_epoch: snapshot.activity_epoch, activity_sequence: snapshot.activity_sequence,
       })
       this.connect(generation, snapshot.activity_epoch, snapshot.activity_sequence)
-    } catch {
-      // Like the sync engine's retry loop: a transient snapshot failure backs
-      // off and recovers instead of parking on offline forever.
-      if (generation === this.generation && !this.stopped) this.reconnect()
+    } catch (error) {
+      if (generation !== this.generation || this.stopped || this.pausedForManagement) return
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403 ||
+        error.status === 400 || error.status === 404)) {
+        this.patch({status: 'offline'})
+      } else {
+        this.reconnect()
+      }
     }
   }
 
+  retry(): void {
+    if (this.pausedForManagement) {
+      this.stopped = false
+      this.wasActiveBeforePause = true
+      return
+    }
+    if (this.stopped || this.state.status !== 'offline') return
+    this.attempts = 0
+    void this.start()
+  }
+
   stop(): void {
+    this.attempts = 0
     this.stopped = true
+    this.started = false
+    this.wasActiveBeforePause = false
     this.generation++
     if (this.timer) { clearTimeout(this.timer); this.timer = null }
     this.closeSocket()
+  }
+
+  pauseForManagement(timeoutMs = 500): Promise<{ timedOut: boolean }> {
+    if (!this.pausedForManagement) {
+      this.wasActiveBeforePause = this.started && !this.stopped
+    }
+    this.pausedForManagement = true
+    this.started = false
+    this.generation++
+    if (this.timer) { clearTimeout(this.timer); this.timer = null }
+    const socket = this.socket
+    this.socket = null
+    return closeSocketBounded(socket, timeoutMs)
+  }
+
+  resumeAfterManagement(): void {
+    this.pausedForManagement = false
+    if (this.wasActiveBeforePause && !this.stopped) {
+      this.wasActiveBeforePause = false
+      this.attempts = 0
+      void this.start()
+    }
   }
 
   private closeSocket(): void {
@@ -696,43 +759,70 @@ export class ActivityStore {
   }
 
   private connect(generation: number, epoch: string, after: number): void {
-    if (this.stopped || generation !== this.generation || !epoch) return
+    if (this.stopped || this.pausedForManagement || generation !== this.generation || !epoch) return
     const socket = this.factory(this.client.chatSocketUrl(this.workspace, this.session))
     this.socket = socket
     socket.onopen = () => {
-      if (generation !== this.generation) return
-      this.attempts = 0
+      if (this.stopped || this.pausedForManagement || generation !== this.generation) return
       socket.send(JSON.stringify({type: 'subscribe', stream_epoch: epoch, after_sequence: after, activity_schema: 1}))
     }
     socket.onmessage = event => {
-      if (generation !== this.generation) return
-      let frame: ActivityStreamFrame | null = null
-      try { frame = JSON.parse(event.data) as ActivityStreamFrame } catch { return }
-      if (!frame) return
-      if (frame.type === 'resync_required' || frame.stream_epoch !== this.state.activity_epoch
-        || frame.sequence > this.state.activity_sequence + 1) { this.reconnect(); return }
-      if (frame.type === 'heartbeat') return
-      if (frame.sequence <= this.state.activity_sequence) return
-      this.applyFrame(frame as ActivityFrame)
+      if (this.stopped || this.pausedForManagement || generation !== this.generation) return
+      let frame: StreamEnvelope
+      try { frame = JSON.parse(event.data) as StreamEnvelope } catch { return }
+      if (!frame || typeof frame.type !== 'string' || typeof frame.stream_epoch !== 'string' ||
+        !frame.stream_epoch || frame.sequence === undefined || !Number.isSafeInteger(frame.sequence) ||
+        frame.sequence < 0) return
+      const sequence = this.state.activity_sequence
+      const isActivity = ACTIVITY_FRAME_TYPES.has(frame.type)
+      if (isActivity && (frame.workspace_id !== this.workspace || frame.session_id !== this.session)) return
+      if (frame.type === 'resync_required' || frame.stream_epoch !== this.state.activity_epoch) {
+        this.reconnect()
+        return
+      }
+      if (frame.type === 'heartbeat') {
+        if (frame.sequence > sequence) this.reconnect()
+        else if (frame.sequence === sequence) {
+          this.attempts = 0
+          if (this.state.status !== 'live') this.patch({status: 'live'})
+        }
+        return
+      }
+      if (frame.sequence <= sequence) return
+      if (frame.sequence !== sequence + 1) {
+        this.reconnect()
+        return
+      }
+      if (isActivity) {
+        this.attempts = 0
+        this.applyFrame(frame as ActivityFrame)
+      } else {
+        // Future frame kinds still own their sequence number.
+        this.attempts = 0
+        this.patch({activity_sequence: frame.sequence, status: 'live'})
+      }
     }
     socket.onclose = () => {
-      if (generation === this.generation && !this.stopped) this.reconnect()
+      if (generation === this.generation && !this.stopped && !this.pausedForManagement) this.reconnect()
     }
   }
 
   private reconnect(): void {
-    const generation = this.generation
-    this.patch({status: 'reconnecting'})
-    // Gap detection runs while the old socket is still open; close it (and
-    // detach its handlers) so a retry can never leave a ghost connection.
+    if (this.stopped || this.pausedForManagement) return
+    const generation = ++this.generation
+    // Gap detection can run while the old socket is still open.
     this.closeSocket()
-    if (this.timer) clearTimeout(this.timer)
+    if (this.timer) { clearTimeout(this.timer); this.timer = null }
     const delay = Math.min(RECONNECT_BASE_MS * 2 ** this.attempts, RECONNECT_MAX_MS)
-    this.attempts++
+    if (++this.attempts >= MAX_RECONNECT_ATTEMPTS) {
+      this.patch({status: 'offline'})
+      return
+    }
     this.timer = setTimeout(() => {
       this.timer = null
-      if (generation === this.generation && !this.stopped) void this.start()
+      if (generation === this.generation && !this.stopped && !this.pausedForManagement) void this.start()
     }, delay)
+    this.patch({status: 'reconnecting'})
   }
 
   private applyFrame(frame: ActivityFrame): void {

@@ -26,12 +26,14 @@ from morrow.core.domain import (
     TaskOutcomeEvidenceKind,
     TaskOutcomeEvidenceRef,
     TaskOutcomeTrigger,
+    TaskRunPurpose,
     TaskRunStatus,
 )
 from morrow.core.execution import ToolExecutionDisposition, ToolExecutionState
 from morrow.core.models import utc_now
 from morrow.core.workflows.contracts import (
     RESULT_DRIVING_KIND,
+    NodeOutputRef,
     ReviewReport,
     parse_workflow_payload,
 )
@@ -58,6 +60,27 @@ def compute_workflow_result(
     drives the result; a ReviewReport that is not exported is evidence only.
     """
 
+    blocking = blocking_workflow_review(
+        revision,
+        nodes,
+        bindings,
+        artifacts=artifacts,
+        resolver=resolver,
+        workflow_run_id=workflow_run_id,
+    )
+    return RESULT_NEEDS_REVISION if blocking is not None else RESULT_SUCCEEDED
+
+
+def blocking_workflow_review(
+    revision: WorkflowRevision,
+    nodes: tuple[NodeRun, ...],
+    bindings,
+    *,
+    artifacts,
+    resolver: EffectiveOutputResolver | None,
+    workflow_run_id: str | None,
+) -> NodeOutputRef | None:
+    """Find the exported review that determines the Workflow result."""
     outputs = {
         (node.node_id, slot.slot): slot for node in revision.nodes for slot in node.output_contracts
     }
@@ -98,8 +121,8 @@ def compute_workflow_result(
                 "output_contract_unsatisfied: required exported ReviewReport is unreadable",
             ) from None
         if isinstance(payload, ReviewReport) and payload.blocking:
-            return RESULT_NEEDS_REVISION
-    return RESULT_SUCCEEDED
+            return ref
+    return None
 
 
 class WorkflowOutcomeFinalizer:
@@ -132,6 +155,12 @@ class WorkflowOutcomeFinalizer:
             run = txn.workflows.get_run(self.workspace_id, workflow_run_id)
             if run.status.terminal:
                 return run
+            if run.pending_terminal_intent == "user_cancel":
+                if run.status is WorkflowStatus.BLOCKED:
+                    return run
+                return self._finalize_non_success_in_txn(
+                    txn, run, run_target=WorkflowStatus.CANCELLED, reason="user_cancelled"
+                )
             revision = txn.workflows.get_revision(self.workspace_id, run.workflow_revision_id)
             nodes = txn.workflows.list_nodes(self.workspace_id, workflow_run_id)
             for node in nodes:
@@ -197,15 +226,47 @@ class WorkflowOutcomeFinalizer:
                         ApplicationErrorCode.NEEDS_RECOVERY,
                         "Direct Workflow root terminal is missing after its committed Turn",
                     )
-                agent_run = txn.get_agent_run(self.workspace_id, nodes[0].agent_run_id)
-                transitions = tuple(
-                    item
-                    for item in txn.list_task_transitions(self.workspace_id, root.task_run_id)
-                    if item.to_status is TaskRunStatus.READY_FOR_ACCEPTANCE
-                    and agent_run is not None
-                    and item.turn_id == agent_run.turn_id
+                if (
+                    run.invoking_root_row_version is not None
+                    and root.row_version != run.invoking_root_row_version + 1
+                ):
+                    raise ApplicationError(
+                        ApplicationErrorCode.NEEDS_RECOVERY,
+                        "Direct Workflow root version does not match its completing Turn",
+                    )
+                segments = txn.workflows.segments_for_node(self.workspace_id, nodes[0].node_run_id)
+                if segments:
+                    completing = segments[-1]
+                    if completing.status != "completed" or completing.agent_run_id is None:
+                        raise ApplicationError(
+                            ApplicationErrorCode.NEEDS_RECOVERY,
+                            "Direct Workflow completing execution segment is missing",
+                        )
+                    completing_agent_run_id = completing.agent_run_id
+                    expected_turn_id = completing.turn_id
+                else:
+                    completing_agent_run_id = nodes[0].agent_run_id
+                    expected_turn_id = None
+                agent_run = (
+                    txn.get_agent_run(self.workspace_id, completing_agent_run_id)
+                    if completing_agent_run_id is not None
+                    else None
                 )
-                if not transitions:
+                if agent_run is None or (
+                    expected_turn_id is not None and agent_run.turn_id != expected_turn_id
+                ):
+                    raise ApplicationError(
+                        ApplicationErrorCode.NEEDS_RECOVERY,
+                        "Direct Workflow completing AgentRun or Turn is inconsistent",
+                    )
+                all_transitions = txn.list_task_transitions(self.workspace_id, root.task_run_id)
+                latest_transition = all_transitions[-1] if all_transitions else None
+                if (
+                    latest_transition is None
+                    or latest_transition.to_status is not TaskRunStatus.READY_FOR_ACCEPTANCE
+                    or latest_transition.turn_id != agent_run.turn_id
+                    or latest_transition.attempt != root.attempt
+                ):
                     raise ApplicationError(
                         ApplicationErrorCode.NEEDS_RECOVERY,
                         "Direct Workflow ready transition is missing",
@@ -220,7 +281,7 @@ class WorkflowOutcomeFinalizer:
                     trigger=TaskOutcomeTrigger.SNAPSHOT,
                     summary=f"Workflow '{revision.name}' completed with result {result}.",
                     basis_extra=(f"workflow_result={result}", f"node_count={len(nodes)}"),
-                    markers=(transitions[-1],),
+                    markers=(latest_transition,),
                 )
                 txn.put_task_outcome(self.workspace_id, outcome)
                 return run
@@ -259,8 +320,6 @@ class WorkflowOutcomeFinalizer:
         return self._finalize_non_success(
             workflow_run_id,
             run_target=WorkflowStatus.FAILED,
-            root_target=TaskRunStatus.FAILED,
-            node_active_target=WorkflowStatus.FAILED,
             reason=reason,
         )
 
@@ -270,8 +329,6 @@ class WorkflowOutcomeFinalizer:
         return self._finalize_non_success(
             workflow_run_id,
             run_target=WorkflowStatus.CANCELLED,
-            root_target=TaskRunStatus.CANCELLED,
-            node_active_target=WorkflowStatus.CANCELLED,
             reason=reason,
         )
 
@@ -303,6 +360,7 @@ class WorkflowOutcomeFinalizer:
             for node in nodes:
                 if node.status is WorkflowStatus.QUEUED:
                     self.transitions.cancel_node(node.node_run_id)
+                    self.close_unadmitted_leaf(txn, node)
             root = txn.get_task_run(self.workspace_id, run.root_task_run_id)
             if not root.status.is_terminal:
                 transition = self._transition_record(
@@ -337,8 +395,6 @@ class WorkflowOutcomeFinalizer:
         workflow_run_id: str,
         *,
         run_target: WorkflowStatus,
-        root_target: TaskRunStatus,
-        node_active_target: WorkflowStatus,
         reason: str,
     ) -> WorkflowRun:
         current = self.transitions.get_run(workflow_run_id)
@@ -349,78 +405,121 @@ class WorkflowOutcomeFinalizer:
             run = txn.workflows.get_run(self.workspace_id, workflow_run_id)
             if run.status.terminal:
                 return run
-            revision = txn.workflows.get_revision(self.workspace_id, run.workflow_revision_id)
-            nodes = txn.workflows.list_nodes(self.workspace_id, workflow_run_id)
-            for node in nodes:
-                if node.status is WorkflowStatus.RUNNING or node.status is WorkflowStatus.BLOCKED:
-                    if node_active_target is WorkflowStatus.FAILED:
-                        self.transitions.fail_node(node.node_run_id)
-                    else:
-                        self.transitions.cancel_node(node.node_run_id)
-                elif node.status is WorkflowStatus.QUEUED:
-                    self.transitions.cancel_node(node.node_run_id)
-            # The root closes while the Run is still nonterminal; the Run's own
-            # terminal fact lands in the same transaction afterwards.
-            root = txn.get_task_run(self.workspace_id, run.root_task_run_id)
-            direct_admitted = revision.nodes[0].conversation_scope == "invoking_session" and any(
-                node.agent_run_id is not None for node in nodes
-            )
-            if (
-                revision.nodes[0].conversation_scope == "invoking_session"
-                and not direct_admitted
-                and reason in {"preparation_failed", "node_failed"}
-            ):
-                # No Direct Turn exists, so TurnLifecycle has not taken root
-                # ownership. Close only the Workflow facts and leave the user's
-                # still-open root available for ordinary Direct work.
-                if run_target is WorkflowStatus.FAILED:
-                    return self.transitions.fail_run(workflow_run_id)
-                return self.transitions.cancel_run(workflow_run_id)
-            if direct_admitted and root.status is root_target:
-                if run_target is WorkflowStatus.FAILED:
-                    return self.transitions.fail_run(workflow_run_id)
-                return self.transitions.cancel_run(workflow_run_id)
-            if not root.status.is_terminal and root.status is not root_target:
-                transition = self._transition_record(root, root_target, reason=f"workflow_{reason}")
-                closed_root = txn.transition_workflow_task(
-                    self.workspace_id,
-                    workflow_run_id,
-                    root.task_run_id,
-                    target=root_target,
-                    transition=transition,
-                    expected_row_version=root.row_version,
-                )
-                outcome = self._build_outcome(
-                    txn,
-                    run,
-                    revision,
-                    nodes,
-                    closed_root,
-                    trigger=TaskOutcomeTrigger.TERMINAL_CLOSE,
-                    summary=f"Workflow '{revision.name}' closed: {reason}.",
-                    basis_extra=(f"workflow_terminal={reason}",),
-                    markers=None,
-                )
-                txn.put_task_outcome(self.workspace_id, outcome)
-            if run_target is WorkflowStatus.FAILED:
-                run = self.transitions.fail_run(workflow_run_id)
-            else:
-                run = self.transitions.cancel_run(workflow_run_id)
-            return run
+            return self._finalize_non_success_in_txn(txn, run, run_target=run_target, reason=reason)
 
         return self.journal.transact(work)
+
+    def _finalize_non_success_in_txn(
+        self, txn, run: WorkflowRun, *, run_target: WorkflowStatus, reason: str
+    ) -> WorkflowRun:
+        workflow_run_id = run.workflow_run_id
+        if run.pending_terminal_intent == "user_cancel":
+            if run_target is WorkflowStatus.FAILED and run.status is WorkflowStatus.BLOCKED:
+                return run
+            run_target = WorkflowStatus.CANCELLED
+            reason = "user_cancelled"
+        failed = run_target is WorkflowStatus.FAILED
+        root_target = TaskRunStatus.FAILED if failed else TaskRunStatus.CANCELLED
+        finish_run = self.transitions.fail_run if failed else self.transitions.cancel_run
+        revision = txn.workflows.get_revision(self.workspace_id, run.workflow_revision_id)
+        nodes = txn.workflows.list_nodes(self.workspace_id, workflow_run_id)
+        for node in nodes:
+            if node.status is WorkflowStatus.RUNNING or node.status is WorkflowStatus.BLOCKED:
+                if failed:
+                    self.transitions.fail_node(node.node_run_id)
+                else:
+                    self.transitions.cancel_node(node.node_run_id)
+            elif node.status is WorkflowStatus.QUEUED:
+                self.transitions.cancel_node(node.node_run_id)
+                self.close_unadmitted_leaf(txn, node)
+        # The root closes while the Run is still nonterminal; the Run's own
+        # terminal fact lands in the same transaction afterwards.
+        root = txn.get_task_run(self.workspace_id, run.root_task_run_id)
+        direct_admitted = revision.nodes[0].conversation_scope == "invoking_session" and any(
+            node.agent_run_id is not None for node in nodes
+        )
+        if (
+            revision.nodes[0].conversation_scope == "invoking_session"
+            and not direct_admitted
+            and reason in {"preparation_failed", "node_failed"}
+        ):
+            # No Direct Turn exists, so TurnLifecycle has not taken root
+            # ownership. Close only the Workflow facts and leave the user's
+            # still-open root available for ordinary Direct work.
+            return finish_run(workflow_run_id)
+        if direct_admitted and root.status is root_target:
+            return finish_run(workflow_run_id)
+        if not root.status.is_terminal and root.status is not root_target:
+            transition = self._transition_record(root, root_target, reason=f"workflow_{reason}")
+            closed_root = txn.transition_workflow_task(
+                self.workspace_id,
+                workflow_run_id,
+                root.task_run_id,
+                target=root_target,
+                transition=transition,
+                expected_row_version=root.row_version,
+            )
+            outcome = self._build_outcome(
+                txn,
+                run,
+                revision,
+                nodes,
+                closed_root,
+                trigger=TaskOutcomeTrigger.TERMINAL_CLOSE,
+                summary=f"Workflow '{revision.name}' closed: {reason}.",
+                basis_extra=(f"workflow_terminal={reason}",),
+                markers=None,
+            )
+            txn.put_task_outcome(self.workspace_id, outcome)
+        return finish_run(workflow_run_id)
 
     def mark_blocked(self, workflow_run_id: str, *, user_cancel: bool) -> WorkflowRun:
         """Commit blocked only for the affected Workflow; the root stays OPEN."""
 
-        if user_cancel:
-            self.transitions.set_pending_user_cancel(workflow_run_id)
-        if self.transitions.get_run(workflow_run_id) is None:
-            raise ValueError("WorkflowRun is missing")
-        for node in self.journal.workflows.list_nodes(self.workspace_id, workflow_run_id):
-            if node.status is WorkflowStatus.RUNNING:
-                self.transitions.block_node(node.node_run_id)
-        return self.transitions.block_run(workflow_run_id)
+        def work(txn) -> WorkflowRun:
+            if txn.workflows.get_run(self.workspace_id, workflow_run_id) is None:
+                raise ValueError("WorkflowRun is missing")
+            if user_cancel:
+                self.transitions.set_pending_user_cancel(workflow_run_id)
+            for node in txn.workflows.list_nodes(self.workspace_id, workflow_run_id):
+                if node.status is WorkflowStatus.RUNNING:
+                    self.transitions.block_node(node.node_run_id)
+            return self.transitions.block_run(workflow_run_id)
+
+        return self.journal.transact(work)
+
+    def close_unadmitted_leaf(self, txn, node: NodeRun) -> None:
+        """Close a reserved leaf when its never-admitted node is retired."""
+        if node.status is not WorkflowStatus.QUEUED or node.agent_run_id is not None:
+            return
+        owner = txn.workflows.get_leaf_ownership(self.workspace_id, node.node_run_id)
+        if owner is None:
+            return
+        session_id, task_run_id = owner
+        task = txn.get_task_run(self.workspace_id, task_run_id)
+        if (
+            task is None
+            or task.purpose is not TaskRunPurpose.WORKFLOW_NODE
+            or task.session_id != session_id
+            or task.status is not TaskRunStatus.OPEN
+            or txn.has_open_turn_submission(self.workspace_id, session_id)
+        ):
+            return
+        report = txn.get_open_report(self.workspace_id, session_id)
+        if report is not None and any(
+            item.blocking and item.resolution is None for item in report.items
+        ):
+            return
+        txn.transition_workflow_task(
+            self.workspace_id,
+            node.workflow_run_id,
+            task_run_id,
+            target=TaskRunStatus.CANCELLED,
+            transition=self._transition_record(
+                task, TaskRunStatus.CANCELLED, reason="workflow_node_retired_before_admission"
+            ),
+            expected_row_version=task.row_version,
+        )
 
     # Evidence projection --------------------------------------------------------
 
@@ -478,16 +577,24 @@ class WorkflowOutcomeFinalizer:
                 )
             )
         executions = []
+        seen_execution_ids: set[str] = set()
         for node in sorted(nodes, key=lambda item: item.node_id):
-            if node.agent_run_id is not None:
+            segments = txn.workflows.segments_for_node(self.workspace_id, node.node_run_id)
+            agent_run_ids: list[str] = []
+            for seg in segments:
+                if seg.agent_run_id is not None and seg.agent_run_id not in agent_run_ids:
+                    agent_run_ids.append(seg.agent_run_id)
+            if not agent_run_ids and node.agent_run_id is not None:
+                agent_run_ids.append(node.agent_run_id)
+            for agent_run_id in agent_run_ids:
                 evidence_refs.append(
                     TaskOutcomeEvidenceRef(
                         kind=TaskOutcomeEvidenceKind.AGENT_RUN,
-                        reference_id=node.agent_run_id,
+                        reference_id=agent_run_id,
                         role="workflow_node_agent_run",
                     )
                 )
-                agent_run = txn.get_agent_run(self.workspace_id, node.agent_run_id)
+                agent_run = txn.get_agent_run(self.workspace_id, agent_run_id)
                 if agent_run is None:
                     raise ApplicationError(
                         ApplicationErrorCode.INVALID,
@@ -506,12 +613,11 @@ class WorkflowOutcomeFinalizer:
                         role="workflow_leaf_turn",
                     )
                 )
-                executions.extend(
-                    txn.list_executions(
-                        self.workspace_id,
-                        agent_run_id=node.agent_run_id,
-                    )
-                )
+                for execution in txn.list_executions(self.workspace_id, agent_run_id=agent_run_id):
+                    if execution.tool_execution_id in seen_execution_ids:
+                        continue
+                    seen_execution_ids.add(execution.tool_execution_id)
+                    executions.append(execution)
         for execution in executions:
             evidence_refs.append(
                 TaskOutcomeEvidenceRef(

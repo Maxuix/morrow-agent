@@ -7,11 +7,23 @@ no store handle; credentials never enter responses, receipts or event payloads.
 from dataclasses import dataclass, field
 from typing import Literal
 
+from morrow.adapters.credentials.environment import environment_credential
 from morrow.adapters.registry import PRESETS
 from morrow.core.agent_runs import exact_model_capabilities
 from morrow.core.application import ApplicationError, ApplicationErrorCode
-from morrow.core.models import LastTestResult, ModelErrorCode, ModelRef, provider_error_message
+from morrow.core.credentials import CredentialAccessError
+from morrow.core.models import CredentialRef, ModelRef
 from morrow.core.preference_documents import GlobalConfig
+
+
+@dataclass(frozen=True, repr=False)
+class ProviderProbeInput:
+    provider_id: str
+    operation: Literal["test", "discover"]
+    current: GlobalConfig
+    registry: object = field(repr=False)
+    credential_ref: CredentialRef | None = field(repr=False)
+    credentials: object = field(repr=False)
 
 
 @dataclass(frozen=True, repr=False)
@@ -30,11 +42,9 @@ def require_revision(service, revision):
     return current
 
 
-def settings_view(service):
-    snapshot = service.catalog_snapshot()
-    current = snapshot.config
-    available = dict(snapshot.credential_availability)
-    return {
+def settings_view(service, *, credential_store: dict[str, object] | None = None):
+    current = service.list()
+    view = {
         "revision": current.revision,
         "active_model": current.active_model.model_dump() if current.active_model else None,
         "adapters": list(service.registry.catalog()),
@@ -44,7 +54,7 @@ def settings_view(service):
                 "provider_id": pid,
                 "adapter": config.adapter,
                 "base_url": config.base_url,
-                "credential_configured": available[pid],
+                "credential_status": service.credential_status(pid, config),
                 "models": [
                     {
                         "model_id": mid,
@@ -66,51 +76,75 @@ def settings_view(service):
             for pid, config in sorted(current.providers.items())
         ],
     }
+    if credential_store is not None:
+        view["credential_store"] = credential_store
+    return view
 
 
-def prepare_probe(service, provider_id, operation, expected_revision):
+def prepare_probe_input(service, provider_id, operation, expected_revision) -> ProviderProbeInput:
     current = require_revision(service, expected_revision)
     config = current.providers.get(provider_id)
     if config is None:
         raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Provider 不存在")
-    credential = service._read_credential(provider_id, config.credential_ref)
-    if not credential:
-        raise ApplicationError(ApplicationErrorCode.INVALID, "请先配置 Provider 凭据")
     if operation == "test" and not config.models:
         raise ApplicationError(ApplicationErrorCode.INVALID, "请先添加模型")
-    return ProviderProbe(provider_id, operation, current, service.registry, credential)
+    return ProviderProbeInput(
+        provider_id,
+        operation,
+        current,
+        service.registry,
+        config.credential_ref,
+        service.credentials,
+    )
+
+
+def read_probe_credential(spec: ProviderProbeInput) -> str:
+    """Pure credential I/O safe to run on a blocking executor thread."""
+
+    configured = environment_credential(spec.provider_id)
+    if configured:
+        return configured
+    if spec.credential_ref is None:
+        raise ApplicationError(ApplicationErrorCode.INVALID, "请先配置 Provider 凭据")
+    try:
+        credential = spec.credentials.get(spec.credential_ref.ref)
+    except CredentialAccessError as exc:
+        status = (
+            ApplicationErrorCode.BUSY if exc.code == "locked" else ApplicationErrorCode.UNAVAILABLE
+        )
+        raise ApplicationError(status, exc.message) from None
+    if not credential:
+        raise ApplicationError(ApplicationErrorCode.INVALID, "请先配置 Provider 凭据")
+    return credential
+
+
+def prepare_probe(service, provider_id, operation, expected_revision):
+    spec = prepare_probe_input(service, provider_id, operation, expected_revision)
+    credential = read_probe_credential(spec)
+    return ProviderProbe(spec.provider_id, spec.operation, spec.current, spec.registry, credential)
 
 
 async def execute_probe(probe):
     import asyncio
 
-    config = probe.current.providers[probe.provider_id]
+    if probe.operation == "test":
+        from morrow.services.provider import test_connection
+
+        return await test_connection(
+            probe.registry, probe.current, probe.provider_id, probe.credential
+        )
     try:
         async with asyncio.timeout(30):
-            if probe.operation == "discover":
-                return await probe.registry.discover_models(config, probe.credential)
-            from morrow.services.provider import ProviderService
-
-            model = ModelRef(provider_id=probe.provider_id, model_id=next(iter(config.models)))
-            await probe.registry.create(config, probe.credential).complete(
-                model, ProviderService._probe_messages()
+            return await probe.registry.discover_models(
+                probe.current.providers[probe.provider_id], probe.credential
             )
-            return LastTestResult(ok=True)
     except Exception:
-        # External adapter exceptions can carry a key, URL or hidden reasoning.
-        if probe.operation == "test":
-            return LastTestResult(
-                ok=False,
-                error_code=ModelErrorCode.INTERNAL,
-                message=provider_error_message(ModelErrorCode.INTERNAL),
-            )
         raise ApplicationError(
             ApplicationErrorCode.INVALID, "模型发现失败，请检查连接后重试"
         ) from None
 
 
-def finish_probe(service, probe, result):
-    from morrow.core.models import ProviderModelConfig
+def finish_probe(service, probe, result, *, credential_store: dict[str, object] | None = None):
 
     current = require_revision(service, probe.current.revision)
     config = current.providers[probe.provider_id]
@@ -119,16 +153,12 @@ def finish_probe(service, probe, result):
     else:
         if not result:
             raise ApplicationError(ApplicationErrorCode.INVALID, "未发现可用模型，配置未修改")
-        # Reuse manual-add capability validation and preserve exact configured mappings.
-        models = dict(config.models)
-        for item in result:
-            service._require_capability_override(
-                service.registry, config.adapter, item.capabilities
-            )
-            if item.model_id not in models:
-                models[item.model_id] = ProviderModelConfig(
-                    api_model_id=item.api_model_id, capabilities=item.capabilities
-                )
+        try:
+            models = service.merge_discovered_models(config, result)
+        except ValueError:
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID, "发现的模型能力与适配器不兼容"
+            ) from None
         updated = config.model_copy(update={"models": models})
     service._commit(
         current,
@@ -136,4 +166,4 @@ def finish_probe(service, probe, result):
             update={"providers": {**value.providers, probe.provider_id: updated}}
         ),
     )
-    return settings_view(service)
+    return settings_view(service, credential_store=credential_store)

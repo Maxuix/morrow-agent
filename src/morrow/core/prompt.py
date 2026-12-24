@@ -17,6 +17,7 @@ from re import Pattern
 from pydantic import Field, field_validator, model_validator
 
 from morrow.core.models import ProtocolModel
+from morrow.core.project_context import InstructionBinding, InstructionDiagnostic, InstructionTarget
 
 PROMPT_DIGEST_PATTERN = re.compile(r"^[a-f0-9]{64}$")
 PROMPT_TOKEN_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}$")
@@ -249,6 +250,14 @@ class PromptProjection:
     project_instructions: tuple[ProjectInstructionContent, ...] = ()
     # Opaque process-local provenance; never serialized or used as durable evidence.
     provenance: object | None = None
+    project_instruction_bindings: tuple[InstructionBinding, ...] = ()
+    project_instruction_diagnostics: tuple[InstructionDiagnostic, ...] = ()
+    project_instruction_targets: tuple[InstructionTarget, ...] = ()
+    previous_evidence: PromptProfileEvidence | None = None
+
+    @property
+    def project_instructions_complete(self) -> bool:
+        return all(item.scope_complete for item in self.project_instruction_diagnostics)
 
     @property
     def project_instruction_sources(self) -> tuple[ProjectInstructionSourceRef, ...]:

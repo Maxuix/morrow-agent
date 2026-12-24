@@ -1,0 +1,76 @@
+{
+  "features": {
+    "workflow_ordinary_send": {
+      "available": true
+    },
+    "workflow_chat_routing": {
+      "available": false
+    }
+  },
+  "execution": {
+    "protocol_version": 1,
+    "owner": "chat",
+    "state": "running",
+    "phase": null,
+    "agent_run_id": "arun__lLj2dIGaQyfsOHr",
+    "workflow_run_id": null,
+    "root_task_run_id": null,
+    "root_session_id": null,
+    "leaf": false,
+    "node_run_ids": [],
+    "planning_operation_id": null,
+    "allowed_actions": [
+      "pause",
+      "stop"
+    ],
+    "accepts_chat_input": true,
+    "executions": [
+      {
+        "protocol_version": 1,
+        "owner": "chat",
+        "state": "running",
+        "phase": null,
+        "agent_run_id": "arun__lLj2dIGaQyfsOHr",
+        "workflow_run_id": null,
+        "root_task_run_id": null,
+        "root_session_id": null,
+        "leaf": false,
+        "node_run_ids": [],
+        "planning_operation_id": null,
+        "allowed_actions": [
+          "pause",
+          "stop"
+        ],
+        "accepts_chat_input": true
+      },
+      {
+        "protocol_version": 1,
+        "owner": "workflow",
+        "state": "running",
+        "phase": "node_execution",
+        "agent_run_id": null,
+        "workflow_run_id": "wrun_4V92Fzxzm6dbHeaQ",
+        "row_version": 2,
+        "control_channel": "workflow_operation",
+        "unavailable_actions": {
+          "resume": "Workflow cannot resume while running"
+        },
+        "root_task_run_id": "task_workflow_403486d5e63860553864a2cb7420ab04d796980e18e700d5367eaded8a3e0ca2",
+        "root_session_id": "ses_31cS0flyTeMD3dId",
+        "execution_session_id": "ses_workflow_403486d5e63860553864a2cb7420ab04d796980e18e700d5367eaded8a3e0ca2",
+        "leaf": false,
+        "node_run_ids": [
+          "nrun_WNtCJM1YR0cnTY_h"
+        ],
+        "planning_operation_id": null,
+        "allowed_actions": [
+          "pause",
+          "stop"
+        ],
+        "accepts_chat_input": true
+      }
+    ],
+    "revision": 3,
+    "updated_at": "2026-11-28T03:42:48.161011+00:00"
+  }
+}

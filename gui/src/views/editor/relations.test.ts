@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { fixtureSource, MULTI_OUTPUT_SOURCE, THREE_STEP_SOURCE } from './fixtures'
+import { fixtureSource, MULTI_OUTPUT_SOURCE, THREE_STEP_SOURCE } from '../../test/fixtures/workflowEditor'
 import {
   applyConnectionEdit,
   completionOutputs,

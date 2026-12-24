@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import os
 import re
 import shlex
+import shutil
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -21,6 +23,7 @@ from morrow.core.capabilities import (
     OperationKind,
     ToolRunContext,
 )
+from morrow.core.command_observation import CommandObservation, ObservedFile
 from morrow.core.domain import canonical_json_bytes, sha256_digest
 from morrow.core.local_tools import (
     CommandRequest,
@@ -29,14 +32,14 @@ from morrow.core.local_tools import (
     TrackedCommandView,
     TrackedLifecycle,
 )
-from morrow.core.models import ToolEffect
+from morrow.core.models import ToolEffect, utc_now
 from morrow.core.runtime_policy import (
     FOREGROUND_COMMAND_MAX_SECONDS,
     FOREGROUND_COMMAND_MIN_SECONDS,
 )
 from morrow.core.validation import (
     VALIDATION_FLAGS,
-    VALIDATION_FORWARDED_ARG_FAMILIES,
+    VALIDATION_FORWARDED_FLAGS,
     VALIDATION_OPTION_PREFIXES,
     match_validator_action,
 )
@@ -45,6 +48,7 @@ from morrow.runtime.truncation import (
     PI_DEFAULT_MAX_LINES,
     truncate_tail,
 )
+from morrow.services.command_observation import scan
 from morrow.services.files import LocalFileError, WorkspaceFileService
 from morrow.services.tracked_process import TrackedProcessError, TrackedProcessRegistry
 
@@ -77,6 +81,7 @@ class CommandPlan:
     command_class: str
     validation_kind: str | None = None
     validation_scope: str | None = None
+    read_only_observation: bool = False
 
 
 @dataclass(frozen=True)
@@ -263,6 +268,16 @@ class ProcessExecutionService:
             command_class=command_class,
             validation_kind=validation_kind,
             validation_scope=validation_scope,
+            read_only_observation=(
+                type(self.adapter) is HostProcessAdapter
+                and _read_only_observation(
+                    tokens,
+                    cwd=resolved.target,
+                    path=self._minimal_environment().get("PATH"),
+                    shell_source=request.shell,
+                    shell=self.shell,
+                )
+            ),
         )
 
     def _admit_argv(self, request: CommandRequest) -> tuple[str, tuple[str, ...], str | None]:
@@ -408,6 +423,19 @@ class ProcessExecutionService:
         output_limit = min(
             max_bytes if pi_truncation else MAX_COMMAND_OUTPUT_BYTES, max(1, result_limit)
         )
+        paths = plan.request.observe_paths
+        started_at = utc_now()
+        before = (
+            await asyncio.to_thread(
+                scan,
+                self.files,
+                paths,
+                secrets=self.redactor.secret_bytes,
+                sandbox=self.requires_sandbox,
+            )
+            if paths
+            else ()
+        )
         try:
             if hasattr(self.adapter, "run_identity"):
                 self.adapter.run_identity = (run.run_id, call_id)
@@ -427,6 +455,29 @@ class ProcessExecutionService:
             )
         except ProcessAdapterError as exc:
             raise ProcessServiceError(exc.code, exc.message) from exc
+        after = (
+            await asyncio.to_thread(
+                scan,
+                self.files,
+                paths,
+                secrets=self.redactor.secret_bytes,
+                sandbox=self.requires_sandbox,
+            )
+            if paths
+            else ()
+        )
+        observation = (
+            CommandObservation(
+                started_at=started_at,
+                finished_at=utc_now(),
+                files=tuple(
+                    ObservedFile(path=p, before=a, after=b)
+                    for p, a, b in zip(paths, before, after, strict=True)
+                ),
+            )
+            if paths
+            else None
+        )
         stdout, stdout_flags, stdout_redactions = self.redactor.redact(output.stdout_tail)
         stderr, stderr_flags, stderr_redactions = self.redactor.redact(output.stderr_tail)
         sandbox_change_set = getattr(self.adapter, "last_change_set", None)
@@ -481,6 +532,7 @@ class ProcessExecutionService:
         from morrow.core.capabilities import CommandToolFact
 
         fact = CommandToolFact(
+            observation=observation,
             call_id=call_id,
             tool_name=tool_name,
             ordinal=ordinal,
@@ -494,6 +546,12 @@ class ProcessExecutionService:
             output_truncated=result.output_truncated,
             redaction_flags=result.redaction_flags,
             redaction_count=result.redaction_count,
+            read_only_observation=(
+                plan.read_only_observation
+                and result.status is CommandStatus.EXITED
+                and before == after
+                and sandbox_change_set is None
+            ),
         )
         return result, fact, self._command_artifact(output)
 
@@ -666,8 +724,100 @@ def _command_class(executable: str, *, shell: bool) -> str:
 
 
 _SHELL_CONTROL = re.compile(r"[;&|<>$`(){}\[\]\n\r]")
+_OBSERVATION_SHELL_EXPANSION = re.compile(r"[*?~\\!]")
+_SYSTEM_COMMAND_DIRS = frozenset({Path("/bin"), Path("/usr/bin")})
+# Restrict evidence to standard utilities and options with no delegates.
+_OBSERVATION_OPTIONS = {
+    "pwd": frozenset({"-L", "-P"}),
+    "ls": frozenset(),
+    "cat": frozenset({"-n", "-b", "-s"}),
+    "wc": frozenset({"-c", "-l", "-m", "-w"}),
+    "stat": frozenset(),
+    "head": frozenset(),
+    "tail": frozenset(),
+}
+_OBSERVATION_LS_FLAGS = frozenset("1alhdFtrS")
+
+
+def _read_only_observation(tokens, *, cwd, path, shell_source, shell):
+    if not tokens:
+        return False
+    executable, *arguments = tokens
+    name = Path(executable).name
+    options = _OBSERVATION_OPTIONS.get(name)
+    if options is None:
+        return False
+    if shell_source is not None and (
+        Path(shell.path).parent not in _SYSTEM_COMMAND_DIRS
+        or _OBSERVATION_SHELL_EXPANSION.search(shell_source)
+    ):
+        return False
+    # Shell preflight already rejected control syntax and substitutions.
+    # For pwd the pinned shell builtin cannot resolve to a workspace program.
+    if name == "pwd":
+        if any(arg not in options for arg in arguments):
+            return False
+        if shell_source is not None and executable == "pwd":
+            return True
+    if not _observation_arguments(name, arguments, options):
+        return False
+    if "/" in executable:
+        candidate = Path(executable)
+    else:
+        # Relative PATH entries resolve in the child's actual working directory.
+        search = os.pathsep.join(
+            str(cwd / part) for part in (path if path is not None else os.defpath).split(os.pathsep)
+        )
+        found = shutil.which(executable, path=search)
+        if found is None:
+            return False
+        candidate = Path(found)
+    if candidate.parent not in _SYSTEM_COMMAND_DIRS:
+        return False
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False
+    return resolved.parent in _SYSTEM_COMMAND_DIRS and resolved.name == name
+
+
+def _observation_arguments(name, arguments, options):
+    # Avoid git here: repository configuration can install external diff
+    # helpers or fsmonitor, and status can refresh the index. Workspace
+    # searches can use the built-in grep tool without trusting a PATH binary.
+    if name in {"head", "tail"} and arguments:
+        first = arguments[0]
+        if first in {"-n", "-c"}:
+            if len(arguments) < 2 or re.fullmatch(r"[0-9]{1,8}", arguments[1]) is None:
+                return False
+            arguments = arguments[2:]
+        elif re.fullmatch(r"-(?:n|c)?[0-9]{1,8}", first):
+            arguments = arguments[1:]
+    elif name == "stat" and sys.platform == "darwin" and arguments[:1] == ["-f"]:
+        if len(arguments) < 3 or arguments[1] not in {"%z", "%m", "%Sp"}:
+            return False
+        arguments = arguments[2:]
+
+    for value in arguments:
+        if value == "--":
+            return True
+        if not value.startswith("-") or value in options or value == "-":
+            continue
+        if name == "ls" and set(value[1:]) <= _OBSERVATION_LS_FLAGS:
+            continue
+        return False
+    return True
+
+
 _ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _PYTHON_NAMES = frozenset({"python", "python3", "python3.12", "python3.13"})
+# Only presentation overrides with known values are transparent to evidence.
+# Other variables can select help, collection, plugins or different executables.
+_VALIDATION_ENVIRONMENT = {
+    "NO_COLOR": frozenset({"", "1"}),
+    "FORCE_COLOR": frozenset({"0", "1"}),
+    "CLICOLOR": frozenset({"0", "1"}),
+}
 
 
 def _recognized_validation(
@@ -697,7 +847,10 @@ def _recognized_validation(
         if Path(tokens[0]).name.casefold() in _SHELL_INTERPRETERS:
             return None, None
     command_tokens = tokens
-    while command_tokens and _ENV_ASSIGNMENT.fullmatch(command_tokens[0]):
+    while shell and command_tokens and _ENV_ASSIGNMENT.fullmatch(command_tokens[0]):
+        name, value = command_tokens[0].split("=", 1)
+        if value not in _VALIDATION_ENVIRONMENT.get(name, ()):
+            return None, None
         command_tokens = command_tokens[1:]
     normalized = _unwrap_validation_tokens(command_tokens)
     if normalized is None:
@@ -769,7 +922,13 @@ def _safe_validation_options(operands: list[str], option_family: str) -> list[st
     after_separator = False
     for token in operands:
         if after_separator:
-            if option_family not in VALIDATION_FORWARDED_ARG_FAMILIES:
+            forwarded = VALIDATION_FORWARDED_FLAGS.get(option_family)
+            if forwarded is None:
+                paths.append(token)
+            elif token.startswith("-"):
+                if token not in forwarded:
+                    return None
+            else:
                 paths.append(token)
             continue
         if token == "--":

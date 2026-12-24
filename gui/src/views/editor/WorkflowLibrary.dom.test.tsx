@@ -47,4 +47,42 @@ describe('WorkflowLibrary semantic DOM', () => {
     expect(screen.getByText(/自定义 · 已停用/)).toBeTruthy()
     expect(screen.getByText(/自定义 · 已撤销 · 只读/)).toBeTruthy()
   })
+
+  it('localizes built-in workflows while preserving custom workflow names', () => {
+    render(
+      <WorkflowLibrary
+        open
+        drafts={[]}
+        workflows={[
+          workflow({
+            workflow_definition_id: 'builtin_direct_workflow',
+            origin: 'builtin',
+            source: { ...workflow().source!, workflow_definition_id: 'builtin_direct_workflow', name: 'Direct', origin: 'builtin' },
+          }),
+          workflow({
+            workflow_definition_id: 'builtin_explore_implement_verify',
+            origin: 'builtin',
+            source: { ...workflow().source!, workflow_definition_id: 'builtin_explore_implement_verify', name: 'Explore Implement Verify', origin: 'builtin' },
+          }),
+          workflow({
+            workflow_definition_id: 'custom_ship',
+            origin: 'user',
+            source: { ...workflow().source!, workflow_definition_id: 'custom_ship', name: 'Ship Custom' },
+          }),
+        ]}
+        selectedDraftId={null}
+        selectedWorkflowId={null}
+        more={{ agents: false, workflows: false, drafts: false }}
+        onToggle={vi.fn()}
+        onNew={vi.fn()}
+        onDraft={vi.fn()}
+        onWorkflow={vi.fn()}
+        onLoadMore={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByText('直接执行')).toBeTruthy()
+    expect(screen.getByText('探索、实现与验证')).toBeTruthy()
+    expect(screen.getByText('Ship Custom')).toBeTruthy()
+  })
 })

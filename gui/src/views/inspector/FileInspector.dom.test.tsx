@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { createRoot, type Root } from 'react-dom/client'
-import { act, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { EditorView } from '@codemirror/view'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -164,19 +164,25 @@ describe('FileInspector', () => {
     await waitFor(() => expect(container.querySelector('.cm-editor')).not.toBeNull())
   }
 
-  it('shows one path row and read-only source with target line, without a toolbar', async () => {
+  it('shows source bar and read-only source with target line, without an edit toolbar', async () => {
     client = makeClient(textHandler({ info: { path: 'docs/code.py' }, content: { path: 'docs/code.py' } }))
     await render({ path: 'docs/code.py', line: 3 })
     await waitForEditor()
-    expect(container.querySelector('header')?.textContent).toBe('docs/code.py')
+    const header = container.querySelector('header')!
+    expect(header.textContent).toContain('当前文件 · docs/code.py')
+    expect(header.textContent).toContain('当前文件 · 只读')
+    expect(header.textContent).toContain('第 3 行')
+    expect(screen.getByRole('button', { name: '复制路径' })).toBeTruthy()
     expect(editorText()).toBe('first\nsecond\nthird')
     expect(editorView()?.state.selection.main.head).toBe('first\nsecond\n'.length)
     expect(container.querySelector('[contenteditable="true"]')).toBeNull()
-    expect(screen.queryByRole('button')).toBeNull()
+    await userEvent.setup().click(screen.getByRole('button', { name: '来源详情' }))
+    expect(screen.getByRole('button', { name: '刷新' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /保存|编辑|放弃|预览/ })).toBeNull()
     expect(calls.some(call => call.method !== 'GET')).toBe(false)
   })
 
-  it('keeps the real file first and only then reads a line suffix', async () => {
+  it('keeps the real file first and only falls back on explicit 404 not_found', async () => {
     client = makeClient(call => {
       if (call.path.includes('/files/info')) {
         if (decodeURIComponent(call.path).includes('notes:12')) {
@@ -200,8 +206,105 @@ describe('FileInspector', () => {
     await settle()
     await waitForEditor()
     expect(decodeURIComponent(calls[0].path)).toContain('notes:12')
-    expect(container.textContent).not.toContain('已按“文件:行号”解释为 notes')
+    expect(container.querySelector('header')?.textContent).toContain('notes')
+    expect(container.querySelector('header')?.textContent).toContain('第 12 行')
     expect(editorText()).toBe('a\nb\nc')
+  })
+
+  it('reads notes:12 directly when it exists without trying fallback', async () => {
+    client = makeClient(textHandler({ info: { path: 'notes:12' }, content: { path: 'notes:12', text: 'real\nline2' } }))
+    await render({ path: 'notes:12', line: 12, fallbackPath: 'notes' })
+    await waitForEditor()
+    expect(calls.every(c => decodeURIComponent(c.path).includes('notes%3A12') || decodeURIComponent(c.path).includes('notes:12'))).toBe(true)
+    expect(calls.some(c => c.path.includes('path=notes&') || c.path.endsWith('path=notes'))).toBe(false)
+    expect(container.querySelector('header')?.textContent).toContain('notes:12')
+    expect(container.querySelector('header')?.textContent).toContain('第 12 行')
+  })
+
+  it.each([
+    ['403 forbidden', () => jsonResponse({ error: { code: 'forbidden', message: '拒绝访问' } }, 403)],
+    ['503 unavailable', () => jsonResponse({ error: { code: 'unavailable', message: '服务忙' } }, 503)],
+    ['network error', () => Promise.reject(new TypeError('Failed to fetch'))],
+    ['timeout', () => Promise.reject(new DOMException('timed out', 'TimeoutError'))],
+  ])('does not fall back when info fails with %s', async (_label, reply) => {
+    client = makeClient(call => {
+      if (call.path.includes('/files/info')) return reply()
+      return jsonResponse({})
+    })
+    await render({ path: 'notes:12', line: 12, fallbackPath: 'notes' })
+    await settle()
+    expect(calls).toHaveLength(1)
+    expect(decodeURIComponent(calls[0].path)).toContain('notes:12')
+    expect(container.querySelector('header')?.textContent).toContain('notes:12')
+    expect(screen.getByRole('button', { name: '重试' })).toBeTruthy()
+  })
+
+  it('keeps original path and retry when info succeeds but content fails', async () => {
+    client = makeClient(call => {
+      if (call.path.includes('/files/info')) {
+        return jsonResponse({ schema_version: 1, workspace_id: 'ws_1', file: { ...FILE, path: 'notes:12' } })
+      }
+      return jsonResponse({ error: { code: 'not_found', message: '正文不可读' } }, 404)
+    })
+    await render({ path: 'notes:12', line: 12, fallbackPath: 'notes' })
+    await settle()
+    expect(calls.filter(c => decodeURIComponent(c.path).endsWith('path=notes'))).toHaveLength(0)
+    expect(container.querySelector('header')?.textContent).toContain('notes:12')
+    expect(container.textContent).toContain('路径已存在，正文读取失败')
+    expect(screen.getByRole('button', { name: '重试' })).toBeTruthy()
+  })
+
+  it('explains both candidates when both notes:12 and notes are missing', async () => {
+    client = makeClient(() => jsonResponse({ error: { code: 'not_found', message: '路径不存在' } }, 404))
+    await render({ path: 'notes:12', line: 12, fallbackPath: 'notes' })
+    await settle()
+    expect(container.textContent).toContain('notes:12')
+    expect(container.textContent).toContain('notes')
+    expect(screen.getByRole('button', { name: '重试' })).toBeTruthy()
+  })
+
+  it('ignores stale 404 from previous target after switching target', async () => {
+    let releaseOld!: () => void
+    const oldGate = new Promise<void>(resolve => { releaseOld = resolve })
+    client = makeClient(async call => {
+      if (decodeURIComponent(call.path).includes('notes:12')) {
+        await oldGate
+        return jsonResponse({ error: { code: 'not_found', message: '路径不存在' } }, 404)
+      }
+      if (call.path.includes('/files/info')) {
+        return jsonResponse({ schema_version: 1, workspace_id: 'ws_1', file: { ...FILE, path: 'other.py' } })
+      }
+      return jsonResponse({ schema_version: 1, workspace_id: 'ws_1', file: content({ path: 'other.py', text: 'print(1)' }) })
+    })
+    await act(async () => {
+      buffers = new FileBufferStore(client)
+      root.render(<FileInspector active target={{ path: 'notes:12', line: 12, fallbackPath: 'notes' }} client={client} workspaceId='ws_1' sessionId='ses_root' fileBuffers={buffers} inspectorStore={inspector} />)
+      await Promise.resolve()
+    })
+    await act(async () => {
+      root.render(<FileInspector active target={{ path: 'other.py' }} client={client} workspaceId='ws_1' sessionId='ses_root' fileBuffers={buffers} inspectorStore={inspector} />)
+      await Promise.resolve()
+    })
+    await settle()
+    await act(async () => { releaseOld(); await Promise.resolve() })
+    await settle()
+    expect(calls.some(c => decodeURIComponent(c.path).endsWith('path=notes'))).toBe(false)
+    expect(container.querySelector('header')?.textContent).toContain('other.py')
+  })
+
+  it('keeps keyboard search and line numbers in the read-only source view', async () => {
+    client = makeClient(textHandler({ info: {path: 'docs/code.py'}, content: {path: 'docs/code.py'} }))
+    await render({path: 'docs/code.py'})
+    await waitForEditor()
+    const content = editorView()!.contentDOM
+    expect(editor().querySelector('.cm-lineNumbers')).toBeTruthy()
+    const mod = /Mac/.test(navigator.platform) ? {metaKey: true} : {ctrlKey: true}
+    fireEvent.keyDown(content, {key: 'a', code: 'KeyA', ...mod})
+    expect(editorView()?.state.selection.main.to).toBe(editorText().length)
+    fireEvent.keyDown(content, {key: 'f', code: 'KeyF', ...mod})
+    const search = await screen.findByRole('textbox', {name: /find/i})
+    expect(search).toBeTruthy()
+    expect(content.getAttribute('contenteditable')).toBe('false')
   })
 
   it('reports an unreadable path instead of pretending to have content', async () => {
@@ -222,12 +325,12 @@ describe('FileInspector', () => {
         : jsonResponse({ schema_version: 1, workspace_id: 'ws_1', file: content() }),
     )
     await render({ path: 'logo.png' })
-    expect(screen.queryByRole('button')).toBeNull()
+    expect(screen.queryByRole('button', { name: /保存|编辑|放弃|预览/ })).toBeNull()
     expect(container.querySelector('[data-file-preview="image"]')).toBeTruthy()
     expect(container.querySelector('[data-source-editor]')).toBeNull()
   })
 
-  it('shows the historical source without reading the current file', async () => {
+  it('shows the historical source as delivery snapshot without reading the current file or triggering fallback', async () => {
     const opened: FileTarget[] = []
     onOpenFile = target => opened.push(target)
     client = makeClient(call => {
@@ -246,11 +349,12 @@ describe('FileInspector', () => {
       }
       return jsonResponse({}, 404)
     })
-    await render({ artifactId: 'art_1', label: 'src/app.py', path: 'src/app.py', taskRunId: 'task_1' })
+    await render({ artifactId: 'art_1', label: 'src/app.py', path: 'src/app.py', taskRunId: 'task_1', fallbackPath: 'should_not_use' })
     await settle()
     await waitFor(() => expect(container.textContent).toContain('@@ -1 +1 @@'))
+    expect(container.querySelector('header')?.textContent).toContain('历史差异 · src/app.py')
     expect(container.querySelector('[data-source-editor]')).toBeNull()
-    expect(screen.queryByRole('button')).toBeNull()
+    expect(screen.queryByRole('button', { name: /保存|编辑|放弃|预览/ })).toBeNull()
     expect(opened).toEqual([])
     expect(calls.every(call => call.path.includes('/task-artifacts/'))).toBe(true)
   })
@@ -298,18 +402,65 @@ describe('FileInspector', () => {
     await waitFor(() => expect(container.textContent).toContain('<div id="root"></div>'))
   })
 
-  it('explains that nothing is selected yet', async () => {
-    client = makeClient(() => jsonResponse({}, 404))
+  it('explains that nothing is selected yet and offers return/pick actions', async () => {
+    client = makeClient(call => {
+      if (call.path.includes('/files/tree')) {
+        return jsonResponse({
+          schema_version: 1,
+          workspace_id: 'ws_1',
+          path: '.',
+          entries: [{ name: 'README.md', path: 'README.md', kind: 'file', size: 12 }],
+        })
+      }
+      return jsonResponse({}, 404)
+    })
+    const opened: FileTarget[] = []
+    onOpenFile = target => opened.push(target)
     await render(undefined)
     expect(container.textContent).toContain('未选择文件')
+    expect(screen.getByRole('button', { name: '返回代码变更' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '查看任务产物' })).toBeTruthy()
+
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: '浏览工作区文件' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'README.md' })).toBeTruthy())
+    await user.click(screen.getByRole('button', { name: 'README.md' }))
+    expect(opened).toEqual([{ kind: 'workspace', path: 'README.md' }])
   })
 
-  it('renders Markdown directly without controls or explanatory chrome', async () => {
+  it('gives distinct titles for current content vs historical diff and explains forbidden/too_large errors with return actions', async () => {
+    client = makeClient(textHandler({ info: { path: 'src/app.py' }, content: { path: 'src/app.py', text: 'print(1)' } }))
+    await render({ path: 'src/app.py' })
+    expect(container.querySelector('h2')?.textContent).toBe('当前文件 · src/app.py')
+    expect(container.textContent).not.toContain('当前会话 · 当前文件')
+    await userEvent.setup().click(screen.getByRole('button', { name: '来源详情' }))
+    expect(container.textContent).toContain('当前工作区')
+
+    client = makeClient(call =>
+      call.path.includes('/files/info')
+        ? jsonResponse({ error: { code: 'forbidden', message: '策略禁止访问' } }, 403)
+        : jsonResponse({}, 404),
+    )
+    await render({ path: '.env.secret' })
+    expect(container.textContent).toContain('权限受限')
+    expect(screen.getByRole('button', { name: '返回代码变更' })).toBeTruthy()
+
+    client = makeClient(call =>
+      call.path.includes('/files/info')
+        ? jsonResponse({ schema_version: 1, workspace_id: 'ws_1', file: { ...FILE, path: 'huge.log' } })
+        : jsonResponse({ error: { code: 'too_large', message: '超过 2 MiB 上限' } }, 413),
+    )
+    await render({ path: 'huge.log' })
+    expect(container.textContent).toContain('超出只读预览上限')
+    expect(screen.getByRole('button', { name: '重选文件' })).toBeTruthy()
+  })
+
+  it('renders Markdown directly without edit controls or draft chrome', async () => {
     client = makeClient(textHandler({ content: { text: '# 标题\n\n正文' } }))
     await render({ path: FILE.path })
     expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('标题')
     expect(container.querySelector('[data-source-view]')).toBeNull()
-    expect(screen.queryByRole('button')).toBeNull()
+    expect(screen.queryByRole('button', { name: /保存|编辑|放弃|预览/ })).toBeNull()
     expect(container.textContent).not.toContain('草稿')
   })
 
@@ -381,7 +532,7 @@ describe('FileInspector', () => {
     expect(container.querySelector('.cm-line span')).not.toBeNull()
     expect(container.querySelector('iframe')).toBeNull()
     expect(calls.some(call => call.path.includes('/previews'))).toBe(false)
-    expect(screen.queryByRole('button')).toBeNull()
+    expect(screen.queryByRole('button', { name: /保存|编辑|放弃|预览/ })).toBeNull()
     expect(container.querySelector('[contenteditable="true"]')).toBeNull()
   })
 

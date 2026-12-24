@@ -20,6 +20,7 @@ from morrow.core.application import ApplicationCommandReceipt
 from morrow.core.domain import (
     TASK_TRANSITION_ID_PREFIX,
     DurableTaskRunTransition,
+    TaskRunPurpose,
     TaskRunStatus,
     canonical_json_bytes,
     sha256_digest,
@@ -84,26 +85,44 @@ class WorkflowConsistencyService:
     # Scan --------------------------------------------------------------------
 
     def scan(self, *, session_id: str | None = None) -> ConsistencyReport:
+        return self._scan_with(self.journal, session_id=session_id)
+
+    def _scan_with(self, journal, *, session_id: str | None = None) -> ConsistencyReport:
         report = ConsistencyReport()
-        for run in self._runs(session_id):
+        for run in self._runs(journal, session_id):
             report.runs_scanned += 1
             if not run.status.terminal:
                 continue
-            report.findings.extend(self._run_findings(run))
+            report.findings.extend(self._run_findings(journal, run))
         return report
 
-    def _runs(self, session_id):
-        if session_id is not None:
-            return self.journal.workflows.runs_for_root_session(self.workspace_id, session_id)[
-                -MAX_RUNS:
-            ]
-        return self.journal.workflows.list_runs(self.workspace_id)[-MAX_RUNS:]
+    def _runs(self, journal, session_id):
+        return journal.workflows.list_runs(
+            self.workspace_id, session_id=session_id, limit=MAX_RUNS, newest_first=True
+        )
 
-    def _run_findings(self, run) -> list[ConsistencyFinding]:
+    def _has_blocking_recovery(self, journal, session_id: str | None) -> bool:
+        if session_id is None:
+            return False
+        open_report = journal.get_open_report(self.workspace_id, session_id)
+        return open_report is not None and any(
+            item.blocking and item.resolution is None for item in open_report.items
+        )
+
+    def _run_findings(self, journal, run) -> list[ConsistencyFinding]:
         findings: list[ConsistencyFinding] = []
-        root = self.journal.get_task_run(self.workspace_id, run.root_task_run_id)
-        session_id = root.session_id if root is not None else None
-        if root is not None and not root.status.is_terminal:
+        root = journal.get_task_run(self.workspace_id, run.root_task_run_id)
+        session_id = run.origin_session_id or (root.session_id if root is not None else None)
+        if (
+            root is not None
+            and not root.status.is_terminal
+            and (run.status, root.status)
+            not in {
+                (WorkflowStatus.COMPLETED, TaskRunStatus.READY_FOR_ACCEPTANCE),
+                (WorkflowStatus.FAILED, TaskRunStatus.FAILED),
+            }
+            and journal.workflows.successor_after(run) is None
+        ):
             findings.append(
                 ConsistencyFinding(
                     "root_task_open",
@@ -113,7 +132,8 @@ class WorkflowConsistencyService:
                     detail=f"root TaskRun is {root.status.value}",
                 )
             )
-        for node in self.journal.workflows.list_nodes(self.workspace_id, run.workflow_run_id):
+        checked_recovery_sessions: set[str] = set()
+        for node in journal.workflows.list_nodes(self.workspace_id, run.workflow_run_id):
             if node.status in NODE_OPEN_STATUSES:
                 findings.append(
                     ConsistencyFinding(
@@ -124,12 +144,17 @@ class WorkflowConsistencyService:
                         detail=f"NodeRun is {node.status.value}",
                     )
                 )
-            leaf = (
-                self.journal.get_task_run(self.workspace_id, node.leaf_task_run_id)
-                if node.leaf_task_run_id
-                else None
-            )
-            if leaf is not None and not leaf.status.is_terminal:
+            owner = journal.workflows.get_leaf_ownership(self.workspace_id, node.node_run_id)
+            leaf_session_id = owner[0] if owner else None
+            leaf = journal.get_task_run(self.workspace_id, owner[1]) if owner else None
+            if (
+                leaf is not None
+                and not leaf.status.is_terminal
+                and not (
+                    node.status is WorkflowStatus.COMPLETED
+                    and leaf.status is TaskRunStatus.READY_FOR_ACCEPTANCE
+                )
+            ):
                 findings.append(
                     ConsistencyFinding(
                         "open_leaf_task",
@@ -140,8 +165,8 @@ class WorkflowConsistencyService:
                         detail=f"leaf TaskRun is {leaf.status.value}",
                     )
                 )
-            if node.conversation_session_id and self.journal.has_open_turn_submission(
-                self.workspace_id, node.conversation_session_id
+            if leaf_session_id and journal.has_open_turn_submission(
+                self.workspace_id, leaf_session_id
             ):
                 findings.append(
                     ConsistencyFinding(
@@ -153,30 +178,50 @@ class WorkflowConsistencyService:
                         detail="leaf session still holds an open turn submission",
                     )
                 )
-            if node.agent_run_id and (
-                self.journal.get_agent_run_terminal_metrics(self.workspace_id, node.agent_run_id)
-                is None
-            ):
+            agent_run_ids = {
+                segment.agent_run_id
+                for segment in journal.workflows.segments_for_node(
+                    self.workspace_id, node.node_run_id
+                )
+                if segment.agent_run_id is not None
+            }
+            if node.agent_run_id:
+                agent_run_ids.add(node.agent_run_id)
+            for agent_run_id in sorted(agent_run_ids):
+                if journal.get_agent_run_terminal_metrics(self.workspace_id, agent_run_id):
+                    continue
                 findings.append(
                     ConsistencyFinding(
                         "missing_terminal_metrics",
                         run.workflow_run_id,
                         session_id,
                         node_run_id=node.node_run_id,
-                        agent_run_id=node.agent_run_id,
+                        agent_run_id=agent_run_id,
                         detail="AgentRun has no terminal metrics",
                     )
                 )
-        if session_id is not None:
-            open_report = self.journal.get_open_report(self.workspace_id, session_id)
-            if open_report is not None and any(
-                item.blocking and item.resolution is None for item in open_report.items
-            ):
+            if leaf_session_id and leaf_session_id not in checked_recovery_sessions:
+                checked_recovery_sessions.add(leaf_session_id)
+                if self._has_blocking_recovery(journal, leaf_session_id):
+                    findings.append(
+                        ConsistencyFinding(
+                            "blocking_recovery",
+                            run.workflow_run_id,
+                            leaf_session_id,
+                            node_run_id=node.node_run_id,
+                            detail="unresolved blocking recovery item; resolve it explicitly",
+                        )
+                    )
+        for candidate in (run.origin_session_id, root.session_id if root is not None else None):
+            if candidate is None or candidate in checked_recovery_sessions:
+                continue
+            checked_recovery_sessions.add(candidate)
+            if self._has_blocking_recovery(journal, candidate):
                 findings.append(
                     ConsistencyFinding(
                         "blocking_recovery",
                         run.workflow_run_id,
-                        session_id,
+                        candidate,
                         detail="unresolved blocking recovery item; resolve it explicitly",
                     )
                 )
@@ -187,57 +232,105 @@ class WorkflowConsistencyService:
     def settle(self, *, session_id: str | None = None, command_id: str) -> ConsistencyReport:
         """Close only what is provably safe; everything else stays reported."""
 
-        report = self.scan(session_id=session_id)
         # The request identity is the target scope, not the current finding
         # list: a retry after a successful settle must replay, not conflict
         # because the residue is already gone.
         digest = sha256_digest(
             canonical_json_bytes({"operation": CONSISTENCY_OPERATION, "session_id": session_id})
         )
-        existing = self.journal.get_application_command_receipt(self.workspace_id, command_id)
-        if existing is not None:
-            if existing.operation != CONSISTENCY_OPERATION or existing.request_digest != digest:
-                raise ValueError("consistency command ID was reused with a different request")
-            report.replayed = True
+
+        def work(txn) -> ConsistencyReport:
+            existing = txn.get_application_command_receipt(self.workspace_id, command_id)
+            if existing is not None:
+                if existing.operation != CONSISTENCY_OPERATION or existing.request_digest != digest:
+                    raise ValueError("consistency command ID was reused with a different request")
+                report = self._scan_with(txn, session_id=session_id)
+                report.replayed = True
+                return report
+
+            report = self._scan_with(txn, session_id=session_id)
+            for item in report.findings:
+                if item.kind != "open_leaf_task" or item.task_run_id is None:
+                    continue
+                skip_reason = self._eligibility_skip_reason(txn, item)
+                if skip_reason is not None:
+                    report.skipped.append({**item.wire(), "reason": skip_reason})
+                    continue
+                applied = self._close_leaf(txn, item)
+                if applied is not None:
+                    report.settled.append(applied)
+                else:
+                    report.skipped.append({**item.wire(), "reason": "already_terminal"})
+            txn.put_application_command_receipt(
+                self.workspace_id,
+                ApplicationCommandReceipt(
+                    command_id=command_id,
+                    workspace_id=self.workspace_id,
+                    session_id=session_id,
+                    operation=CONSISTENCY_OPERATION,
+                    request_digest=digest,
+                    result_kind="workflow_run",
+                    result_id=report.settled[0]["workflow_run_id"] if report.settled else None,
+                ),
+            )
             return report
 
-        blocked_runs = {
-            item.workflow_run_id for item in report.findings if item.kind == "blocking_recovery"
-        }
-        for item in report.findings:
-            if item.kind != "open_leaf_task" or item.task_run_id is None:
-                continue
-            if item.workflow_run_id in blocked_runs:
-                report.skipped.append({**item.wire(), "reason": "blocking_recovery"})
-                continue
-            if any(
-                other.kind == "open_leaf_turn" and other.node_run_id == item.node_run_id
-                for other in report.findings
-            ):
-                report.skipped.append({**item.wire(), "reason": "open_turn_needs_recovery"})
-                continue
-            applied = self._close_leaf(item)
-            if applied:
-                report.settled.append(applied)
-            else:
-                report.skipped.append({**item.wire(), "reason": "already_terminal"})
-        self.journal.put_application_command_receipt(
-            self.workspace_id,
-            ApplicationCommandReceipt(
-                command_id=command_id,
-                workspace_id=self.workspace_id,
-                session_id=session_id,
-                operation=CONSISTENCY_OPERATION,
-                request_digest=digest,
-                result_kind="workflow_run",
-                result_id=report.settled[0]["workflow_run_id"] if report.settled else None,
-            ),
-        )
-        return report
+        return self.journal.transact(work)
 
-    def _close_leaf(self, item: ConsistencyFinding) -> dict | None:
-        leaf = self.journal.get_task_run(self.workspace_id, item.task_run_id or "")
-        if leaf is None or leaf.status.is_terminal:
+    def _eligibility_skip_reason(self, txn, item: ConsistencyFinding) -> str | None:
+        run = txn.workflows.get_run(self.workspace_id, item.workflow_run_id)
+        if run is None or not run.status.terminal:
+            return "run_not_terminal"
+        root = txn.get_task_run(self.workspace_id, run.root_task_run_id)
+        leaf = txn.get_task_run(self.workspace_id, item.task_run_id or "")
+        nodes = txn.workflows.list_nodes(self.workspace_id, run.workflow_run_id)
+        node = (
+            next(
+                (candidate for candidate in nodes if candidate.node_run_id == item.node_run_id),
+                None,
+            )
+            if item.node_run_id
+            else None
+        )
+        if (
+            leaf is None
+            or leaf.purpose is not TaskRunPurpose.WORKFLOW_NODE
+            or node is None
+            or txn.workflows.get_leaf_ownership(self.workspace_id, node.node_run_id)
+            != (leaf.session_id, leaf.task_run_id)
+        ):
+            return "leaf_not_owned"
+        if leaf.status is not TaskRunStatus.OPEN:
+            return "leaf_not_open"
+        recovery_sessions: list[str] = []
+        for candidate in (
+            run.origin_session_id,
+            root.session_id if root is not None else None,
+            *(
+                owner[0]
+                for entry in nodes
+                if (owner := txn.workflows.get_leaf_ownership(self.workspace_id, entry.node_run_id))
+            ),
+            leaf.session_id if leaf is not None else None,
+        ):
+            if candidate and candidate not in recovery_sessions:
+                recovery_sessions.append(candidate)
+        if any(self._has_blocking_recovery(txn, sid) for sid in recovery_sessions):
+            return "blocking_recovery"
+        leaf_sessions: list[str] = []
+        for candidate in (
+            node.conversation_session_id if node is not None else None,
+            leaf.session_id if leaf is not None else None,
+        ):
+            if candidate and candidate not in leaf_sessions:
+                leaf_sessions.append(candidate)
+        if any(txn.has_open_turn_submission(self.workspace_id, sid) for sid in leaf_sessions):
+            return "open_turn_needs_recovery"
+        return None
+
+    def _close_leaf(self, txn, item: ConsistencyFinding) -> dict | None:
+        leaf = txn.get_task_run(self.workspace_id, item.task_run_id or "")
+        if leaf is None or leaf.status is not TaskRunStatus.OPEN:
             return None
         transition = DurableTaskRunTransition(
             transition_id=(
@@ -254,7 +347,7 @@ class WorkflowConsistencyService:
             attempt=leaf.attempt,
             created_at=self.clock(),
         )
-        self.journal.transition_workflow_task(
+        txn.transition_workflow_task(
             self.workspace_id,
             item.workflow_run_id,
             leaf.task_run_id,

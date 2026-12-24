@@ -1,5 +1,5 @@
 import { useCallback, useSyncExternalStore } from 'react'
-import type { ApiClient } from '../api/client'
+import { ApiError, type ApiClient } from '../api/client'
 import type { RunViewWire } from '../api/types'
 import type { SyncStore, WorkflowRunProjection } from './sync'
 
@@ -11,10 +11,25 @@ import type { SyncStore, WorkflowRunProjection } from './sync'
 export function runProjectionSignature(projection: WorkflowRunProjection | undefined): string {
   if (projection === undefined) return 'absent'
   const nodes = projection.view?.nodes.map((item) => item.node.row_version).join(',') ?? 'noview'
-  return `${projection.run.row_version}:${projection.run.status}:${nodes}`
+  return `${projection.run.row_version}:${projection.run.status}:${projection.nodeEventSeq}:${nodes}`
 }
 
 const REFETCH_DEBOUNCE_MS = 150
+const EMPTY_VIEW = { view: null, error: null } as const
+
+interface RunViewSnapshot {
+  view: RunViewWire | null
+  error: string | null
+}
+
+function requestKey(store: SyncStore, runId: string, entry: RunViewEntry): string {
+  const { workflowRuns, tasks } = store.getState()
+  const projection = workflowRuns.get(runId)
+  const run = projection?.run ?? entry.snapshot.view?.run
+  const outcome = run && ['completed', 'failed', 'cancelled', 'superseded'].includes(run.status)
+    ? tasks.get(run.root_task_run_id)?.row_version ?? '' : ''
+  return `${runProjectionSignature(projection)}:${outcome}:${entry.reconnect}`
+}
 
 /**
  * One authoritative run view per run id: fetched on selection change, then
@@ -23,8 +38,10 @@ const REFETCH_DEBOUNCE_MS = 150
  * on screen and the next store event retries.
  */
 interface RunViewEntry {
-  view: RunViewWire | null
-  fetchedSignature: string
+  snapshot: RunViewSnapshot
+  attemptedKey: string
+  reconnect: number
+  missing: boolean
   request: Promise<void> | null
   timer: ReturnType<typeof setTimeout> | null
   unsubscribe: (() => void) | null
@@ -45,8 +62,10 @@ function entryFor(store: SyncStore, runId: string): RunViewEntry {
   let entry = cache.get(runId)
   if (entry === undefined) {
     entry = {
-      view: null,
-      fetchedSignature: '',
+      snapshot: EMPTY_VIEW,
+      attemptedKey: '',
+      reconnect: 0,
+      missing: false,
       request: null,
       timer: null,
       unsubscribe: null,
@@ -64,7 +83,8 @@ function notify(entry: RunViewEntry): void {
 }
 
 function scheduleFetch(store: SyncStore, client: ApiClient, runId: string, entry: RunViewEntry): void {
-  if (entry.disposed || entry.timer !== null || entry.request !== null) return
+  if (entry.disposed || entry.missing || entry.timer !== null || entry.request !== null ||
+    requestKey(store, runId, entry) === entry.attemptedKey) return
   entry.timer = setTimeout(() => {
     if (entry.disposed) return
     entry.timer = null
@@ -74,26 +94,32 @@ function scheduleFetch(store: SyncStore, client: ApiClient, runId: string, entry
 
 function fetchRunView(store: SyncStore, client: ApiClient, runId: string, entry: RunViewEntry): void {
   if (entry.disposed || entry.request !== null) return
+  if (entry.timer !== null) clearTimeout(entry.timer)
+  entry.timer = null
   entry.client = client
-  const signature = runProjectionSignature(store.getState().workflowRuns.get(runId))
+  entry.attemptedKey = requestKey(store, runId, entry)
+  entry.missing = false
+  entry.snapshot = { ...entry.snapshot, error: null }
+  notify(entry)
   entry.request = client.getRunView(runId).then(
     (view) => {
       if (entry.disposed) return
-      entry.fetchedSignature = signature
-      entry.view = view
-      notify(entry)
+      entry.snapshot = { view, error: null }
     },
-    () => {
-      // Transient errors leave the last good view in place. The next durable
-      // store event, or a new mount, retries without surfacing raw details.
+    (error: unknown) => {
+      if (entry.disposed) return
+      entry.missing = error instanceof ApiError && error.status === 404
+      entry.snapshot = {
+        ...entry.snapshot,
+        error: entry.missing ? '找不到此运行的详情。' : '运行详情读取失败。',
+      }
     },
   ).finally(() => {
     if (entry.disposed) return
     entry.request = null
     notify(entry)
-    if (runProjectionSignature(store.getState().workflowRuns.get(runId)) !== entry.fetchedSignature) {
-      scheduleFetch(store, client, runId, entry)
-    }
+    // Cover a version change during the request. A failure alone never schedules work.
+    scheduleFetch(store, client, runId, entry)
   })
 }
 
@@ -102,17 +128,22 @@ function attachRunView(store: SyncStore, client: ApiClient, runId: string, liste
   entry.disposed = false
   entry.listeners.add(listener)
   if (entry.client !== null && entry.client !== client) {
-    entry.view = null
-    entry.fetchedSignature = ''
+    entry.snapshot = EMPTY_VIEW
+    entry.attemptedKey = ''
   }
   entry.client = client
   if (entry.unsubscribe === null) {
+    let connection = store.getState().connection
     entry.unsubscribe = store.subscribe(() => {
-      const signature = runProjectionSignature(store.getState().workflowRuns.get(runId))
-      if (signature !== entry.fetchedSignature) scheduleFetch(store, client, runId, entry)
+      const current = store.getState().connection
+      if (current === 'live' && (connection === 'reconnecting' || connection === 'offline')) {
+        entry.reconnect += 1
+      }
+      connection = current
+      scheduleFetch(store, client, runId, entry)
     })
   }
-  if (entry.view === null && entry.request === null) fetchRunView(store, client, runId, entry)
+  if (!entry.attemptedKey) fetchRunView(store, client, runId, entry)
   return () => {
     entry.listeners.delete(listener)
     if (entry.listeners.size > 0) return
@@ -137,7 +168,7 @@ export function useRunView(
   store: SyncStore,
   runId: string | null,
   enabled = true,
-): RunViewWire | null {
+) {
   const subscribe = useCallback(
     (listener: () => void) => !enabled || runId === null
       ? EMPTY_LISTENER()
@@ -145,8 +176,12 @@ export function useRunView(
     [client, enabled, runId, store],
   )
   const getSnapshot = useCallback(
-    () => runId === null ? null : entryFor(store, runId).view,
-    [runId, store],
+    () => !enabled || runId === null ? EMPTY_VIEW : cacheByStore.get(store)?.get(runId)?.snapshot ?? EMPTY_VIEW,
+    [enabled, runId, store],
   )
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+  const retry = useCallback(() => {
+    if (enabled && runId !== null) fetchRunView(store, client, runId, entryFor(store, runId))
+  }, [client, enabled, runId, store])
+  return { ...snapshot, retry }
 }

@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import '../styles/workflow-editor.css'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { Connection, Edge } from '@xyflow/react'
+import { useModalFocus } from '../components/useModalFocus'
 import type {
   AgentDefinitionVersionWire,
   AgentDefinitionViewWire,
@@ -11,10 +13,12 @@ import type {
 } from '../api/types'
 import { nodeIsLocked } from './lib/editor'
 import { canvasScopeKey, readCanvasUiState, updateCanvasUiState } from './editor/canvasState'
+import { buildStepDisplayModels } from './editor/display'
+import { diagnosticTarget, presentDiagnostic, uniqueDiagnostics, type DiagnosticFieldTarget } from './editor/diagnostics'
 import { RunSettings } from './editor/RunSettings'
 import { ConnectionEditor } from './editor/ConnectionEditor'
 import { StepInspector } from './editor/StepInspector'
-import { WorkflowCanvas } from './editor/WorkflowCanvas'
+import { WorkflowCanvas } from './workflow/WorkflowCanvas'
 import { WorkflowToolbar } from './editor/WorkflowToolbar'
 import { WorkflowDiagnostics } from './editor/WorkflowDiagnostics'
 import {
@@ -23,10 +27,36 @@ import {
   completionOutputs,
   nodeRemovalImpact,
   renameOutputReferences,
+  wouldCreateCycle,
   type EdgeImpact,
 } from './editor/relations'
 
 const EMPTY_NODE_STATUSES: Record<string, WorkflowStatus> = {}
+
+function isNarrowScreen(): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(max-width: 900px)').matches
+    : false
+}
+
+function WorkflowConfirmation({ title, children, action, onCancel }: {
+  title: string
+  children: ReactNode
+  action: ReactNode
+  onCancel: () => void
+}) {
+  const titleId = useId()
+  const { dialog, initialFocus } = useModalFocus(true)
+  return <dialog ref={dialog} className="workflow-confirm-dialog" aria-labelledby={titleId}
+    onCancel={event => { event.preventDefault(); onCancel() }}>
+    <h2 id={titleId}>{title}</h2>
+    {children}
+    <div className="workflow-dialog-actions">
+      <button ref={initialFocus} type="button" className="editor-button" onClick={onCancel}>取消</button>
+      {action}
+    </div>
+  </dialog>
+}
 
 interface DeletePlan {
   nodeId: string
@@ -57,6 +87,11 @@ export function WorkflowEditor({
   scope,
   libraryOpen: libraryOpenProp,
   onToggleLibrary,
+  mode = 'template',
+  selectedNodeId: controlledSelectedNodeId,
+  onSelectNodeChange,
+  focusIssueSignal = 0,
+  focusEditorSignal = 0,
 }: {
   source: WorkflowDefinitionSourceWire
   diagnostics: WorkflowDraftDiagnosticWire[]
@@ -68,20 +103,62 @@ export function WorkflowEditor({
   scope?: { workspaceId: string; draftId: string }
   libraryOpen?: boolean
   onToggleLibrary?: () => void
+  mode?: 'template' | 'run-review'
+  selectedNodeId?: string | null
+  onSelectNodeChange?: (nodeId: string | null) => void
+  focusIssueSignal?: number
+  focusEditorSignal?: number
 }) {
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(source.nodes[0]?.node_id ?? null)
+  const [narrowViewport, setNarrowViewport] = useState(isNarrowScreen)
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(
+    controlledSelectedNodeId ?? source.nodes[0]?.node_id ?? null,
+  )
   const [newAgentId, setNewAgentId] = useState('')
-  const [inspectorOpen, setInspectorOpen] = useState(true)
+  const [inspectorOpen, setInspectorOpen] = useState(() => !isNarrowScreen())
   const [internalLibraryOpen, setInternalLibraryOpen] = useState(true)
-  const [arrangeRevision, setArrangeRevision] = useState(0)
   const [notice, setNotice] = useState<string | null>(null)
   const [pendingAdd, setPendingAdd] = useState<AgentDefinitionVersionWire | null>(null)
   const [deletePlan, setDeletePlan] = useState<DeletePlan | null>(null)
   const [edgeDeletePlan, setEdgeDeletePlan] = useState<EdgeDeletePlan | null>(null)
   const [connectionRequest, setConnectionRequest] = useState<{ fromNodeId: string | null; toNodeId: string | null }>({ fromNodeId: null, toNodeId: null })
+  const [inspectorFocus, setInspectorFocus] = useState<{
+    seq: number
+    nodeId: string
+    field: DiagnosticFieldTarget
+    toolName: string | null
+  } | null>(null)
+  const focusSeqRef = useRef(0)
+  const issueCursorRef = useRef(0)
+  const lastLocatedKeyRef = useRef<string | null>(null)
+  const lastIssueSignalRef = useRef(focusIssueSignal)
+  const lastEditorFocusSignalRef = useRef(0)
+  const prevControlledNodeRef = useRef(controlledSelectedNodeId)
+  const editorContainerRef = useRef<HTMLDivElement>(null)
+  const finalOutputSelectRef = useRef<HTMLSelectElement>(null)
+  const edgeDeleteRefs = useRef(new Map<string, HTMLButtonElement>())
+  const stepButtonRefs = useRef(new Map<string, HTMLButtonElement>())
   const currentScopeKey = canvasScopeKey(scope)
   const libraryOpen = libraryOpenProp ?? internalLibraryOpen
   const toggleLibrary = onToggleLibrary ?? (() => setInternalLibraryOpen(value => !value))
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const query = window.matchMedia('(max-width: 900px)')
+    const sync = () => setNarrowViewport(query.matches)
+    sync()
+    if (typeof query.addEventListener === 'function') {
+      query.addEventListener('change', sync)
+      return () => query.removeEventListener('change', sync)
+    }
+    return undefined
+  }, [])
+
+  useEffect(() => {
+    if (controlledSelectedNodeId === undefined || controlledSelectedNodeId === prevControlledNodeRef.current) return
+    prevControlledNodeRef.current = controlledSelectedNodeId
+    setSelectedNodeId(controlledSelectedNodeId)
+    if (controlledSelectedNodeId !== null && narrowViewport) setInspectorOpen(true)
+  }, [controlledSelectedNodeId, narrowViewport])
 
   useEffect(() => {
     const cached = readCanvasUiState(currentScopeKey)
@@ -89,16 +166,27 @@ export function WorkflowEditor({
       ? cached.selectedNodeId
       : source.nodes[0]?.node_id ?? null
     setSelectedNodeId(cachedNode)
+    onSelectNodeChange?.(cachedNode)
   }, [currentScopeKey])
 
   useEffect(() => {
     if (selectedNodeId !== null && source.nodes.some(node => node.node_id === selectedNodeId)) return
-    setSelectedNodeId(source.nodes[0]?.node_id ?? null)
+    const fallback = source.nodes[0]?.node_id ?? null
+    setSelectedNodeId(fallback)
+    onSelectNodeChange?.(fallback)
   }, [selectedNodeId, source.nodes])
 
   useEffect(() => {
-    setInspectorOpen(true)
-  }, [currentScopeKey])
+    setInspectorOpen(!narrowViewport)
+  }, [currentScopeKey, narrowViewport])
+
+  useEffect(() => {
+    if (focusEditorSignal === lastEditorFocusSignalRef.current) return
+    lastEditorFocusSignalRef.current = focusEditorSignal
+    const target = editorContainerRef.current?.querySelector<HTMLElement>('input[aria-label="工作流名称"]')
+      ?? editorContainerRef.current
+    target?.focus()
+  }, [focusEditorSignal])
 
   const selected = source.nodes.find(node => node.node_id === selectedNodeId) ?? null
   const availableAgents = agents.filter(agent => agent.published_version !== null && !agent.revoked)
@@ -106,17 +194,86 @@ export function WorkflowEditor({
     () => completionOutputs(source),
     [source.nodes],
   )
+  const stepModels = useMemo(() => buildStepDisplayModels(source, agents), [source, agents])
+  const uniqueIssues = useMemo(
+    () => [...uniqueDiagnostics(diagnostics)].sort((left, right) => Number(right.severity === 'error') - Number(left.severity === 'error')),
+    [diagnostics],
+  )
 
-  const selectNode = useCallback((nodeId: string) => {
+  const selectNode = useCallback((nodeId: string, openInspector = true) => {
+    prevControlledNodeRef.current = nodeId
     setSelectedNodeId(nodeId)
+    onSelectNodeChange?.(nodeId)
     setConnectionRequest({ fromNodeId: null, toNodeId: null })
     updateCanvasUiState(currentScopeKey, current => ({
       positions: current?.positions ?? {},
       viewport: current?.viewport ?? null,
       selectedNodeId: nodeId,
     }))
-    setInspectorOpen(true)
-  }, [currentScopeKey])
+    if (openInspector) setInspectorOpen(true)
+  }, [currentScopeKey, onSelectNodeChange])
+
+  const locateDiagnostic = useCallback((item: WorkflowDraftDiagnosticWire) => {
+    const target = diagnosticTarget(item)
+    if (target.field === 'edge' && target.edgeId !== null) {
+      const [fromNodeId, toNodeId] = target.edgeId.split('->')
+      const endpointsValid = fromNodeId !== undefined
+        && toNodeId !== undefined
+        && source.nodes.some(node => node.node_id === fromNodeId)
+        && source.nodes.some(node => node.node_id === toNodeId)
+      if (endpointsValid) {
+        setConnectionRequest({ fromNodeId, toNodeId })
+        setInspectorOpen(true)
+        return
+      }
+      setInspectorOpen(false)
+      setNotice(`连接 ${target.edgeId} 含有不存在的端点；可删除该连接，但不能编辑缺失节点。`)
+      const button = edgeDeleteRefs.current.get(target.edgeId)
+      button?.scrollIntoView?.({ block: 'nearest' })
+      button?.focus()
+      return
+    }
+
+    if (target.field === 'final_output' || (target.nodeId !== null && !source.nodes.some(node => node.node_id === target.nodeId))) {
+      setInspectorOpen(false)
+      if (target.nodeId !== null && !source.nodes.some(node => node.node_id === target.nodeId)) {
+        setNotice(`步骤 ${target.nodeId} 已不存在；请修复相关交付结果或引用。`)
+      }
+      finalOutputSelectRef.current?.scrollIntoView?.({ block: 'nearest' })
+      finalOutputSelectRef.current?.focus()
+      return
+    }
+
+    const resolvedNodeId = target.nodeId
+      ?? (target.field === 'conversation_scope'
+        ? source.nodes.find(node => node.conversation_scope === 'invoking_session')?.node_id ?? source.nodes[0]?.node_id ?? null
+        : source.nodes[0]?.node_id ?? null)
+
+    if (resolvedNodeId !== null && source.nodes.some(node => node.node_id === resolvedNodeId)) {
+      selectNode(resolvedNodeId, true)
+      setInspectorFocus({
+        seq: ++focusSeqRef.current,
+        nodeId: resolvedNodeId,
+        field: target.field,
+        toolName: target.toolName,
+      })
+    }
+  }, [selectNode, source.nodes])
+
+  useEffect(() => {
+    if (focusIssueSignal === lastIssueSignalRef.current) return
+    lastIssueSignalRef.current = focusIssueSignal
+    if (uniqueIssues.length === 0) return
+    const keyOf = (item: WorkflowDraftDiagnosticWire) =>
+      `${item.severity}:${item.code}:${item.node_id ?? ''}:${item.edge_id ?? ''}:${item.message}`
+    const stillPresent = lastLocatedKeyRef.current !== null
+      && uniqueIssues.some(item => keyOf(item) === lastLocatedKeyRef.current)
+    const index = stillPresent ? issueCursorRef.current % uniqueIssues.length : 0
+    const picked = uniqueIssues[index]!
+    lastLocatedKeyRef.current = keyOf(picked)
+    issueCursorRef.current = index + 1
+    locateDiagnostic(picked)
+  }, [focusIssueSignal, locateDiagnostic, uniqueIssues])
 
   function changeSource(next: WorkflowDefinitionSourceWire) {
     setNotice(null)
@@ -130,19 +287,35 @@ export function WorkflowEditor({
       connection.target === null ||
       connection.source === connection.target
     ) return
-    if (nodeIsLocked(nodeStatuses[connection.source]) || nodeIsLocked(nodeStatuses[connection.target])) return
+    if (nodeIsLocked(nodeStatuses[connection.target])) return
     const id = `${connection.source}->${connection.target}`
     if (source.edges.some(edge => `${edge.from_node_id}->${edge.to_node_id}` === id)) return
     setConnectionRequest({ fromNodeId: connection.source, toNodeId: connection.target })
     setInspectorOpen(true)
   }
 
+  function reconnect(edge: Edge, connection: Connection) {
+    const { source: from, target: to } = connection
+    if (disabled || from === null || to === null || from === to ||
+        nodeIsLocked(nodeStatuses[edge.target]) || nodeIsLocked(nodeStatuses[to])) return
+    const existing = source.edges.find(item => item.from_node_id === edge.source && item.to_node_id === edge.target)
+    if (!existing || source.edges.some(item => item.from_node_id === from && item.to_node_id === to)) return
+    const remaining = { ...source, edges: source.edges.filter(item => item !== existing) }
+    if (wouldCreateCycle(remaining, from, to)) {
+      setNotice('该方向会形成环；请选择上游步骤作为来源。')
+      return
+    }
+    changeSource({ ...remaining, edges: [...remaining.edges, { ...existing, from_node_id: from, to_node_id: to }] })
+    setConnectionRequest({ fromNodeId: from, toNodeId: to })
+    setInspectorOpen(true)
+  }
+
   function requestEdgeRemoval(removed: Edge[]) {
     if (disabled) return
-    const edge = removed.find(item => !nodeIsLocked(nodeStatuses[item.source]) && !nodeIsLocked(nodeStatuses[item.target]))
+    const edge = removed.find(item => !nodeIsLocked(nodeStatuses[item.target]))
     if (edge === undefined) return
     if (!source.edges.some(item => item.from_node_id === edge.source && item.to_node_id === edge.target)) {
-      setNotice('这条连接已不存在；请重新读取当前 Draft 后再操作。')
+      setNotice('这条连接已不存在；请重新读取当前草稿后再操作。')
       return
     }
     setEdgeDeletePlan({
@@ -158,7 +331,6 @@ export function WorkflowEditor({
     const { fromNodeId, toNodeId, removeBindings } = edgeDeletePlan
     if (
       !source.edges.some(edge => edge.from_node_id === fromNodeId && edge.to_node_id === toNodeId) ||
-      nodeIsLocked(nodeStatuses[fromNodeId]) ||
       nodeIsLocked(nodeStatuses[toNodeId])
     ) {
       setEdgeDeletePlan(null)
@@ -216,6 +388,10 @@ export function WorkflowEditor({
     const agent = availableAgents.find(item => item.definition_id === newAgentId)?.published_version
     if (agent === null || agent === undefined || disabled) return
     if (source.nodes.length === 1 && source.nodes[0]?.conversation_scope === 'invoking_session') {
+      if (nodeIsLocked(nodeStatuses[source.nodes[0].node_id])) {
+        setNotice('已锁定步骤的会话范围不能修改。')
+        return
+      }
       setPendingAdd(agent)
       return
     }
@@ -231,8 +407,8 @@ export function WorkflowEditor({
     }
     const nodeImpact = nodeRemovalImpact(source, selected.node_id)
     const lockedRelatedNode = nodeImpact.edgeIds.some(id => {
-      const [fromNodeId, toNodeId] = id.split('->')
-      return nodeIsLocked(nodeStatuses[fromNodeId]) || nodeIsLocked(nodeStatuses[toNodeId])
+      const [, toNodeId] = id.split('->')
+      return nodeIsLocked(nodeStatuses[toNodeId])
     })
     if (lockedRelatedNode) {
       setNotice('该步骤与已接纳的历史步骤存在控制依赖，不能部分删除；请从运行修补流程处理。')
@@ -285,8 +461,8 @@ export function WorkflowEditor({
     const currentImpact = nodeRemovalImpact(source, deletePlan.nodeId)
     const currentAffectedOutputs = source.required_outputs.filter(output => output.node_id === deletePlan.nodeId)
     if (currentImpact.edgeIds.some(id => {
-      const [fromNodeId, toNodeId] = id.split('->')
-      return nodeIsLocked(nodeStatuses[fromNodeId]) || nodeIsLocked(nodeStatuses[toNodeId])
+      const [, toNodeId] = id.split('->')
+      return nodeIsLocked(nodeStatuses[toNodeId])
     })) {
       setDeletePlan(null)
       setNotice('步骤与已接纳的历史步骤存在控制依赖；未提交删除。')
@@ -320,25 +496,34 @@ export function WorkflowEditor({
 
   function updateSelectedNode(nextNode: AgentNodeSourceWire) {
     if (disabled || nodeIsLocked(nodeStatuses[nextNode.node_id])) return
-    const previous = source.nodes.find(node => node.node_id === nextNode.node_id)
-    if (previous === undefined) return
-    let nextSource: WorkflowDefinitionSourceWire = {
+    changeSource({
       ...source,
       nodes: source.nodes.map(node => node.node_id === nextNode.node_id ? nextNode : node),
+    })
+  }
+
+  function renameSelectedOutput(oldSlot: string, newSlot: string): boolean {
+    if (selected === null || disabled || nodeIsLocked(nodeStatuses[selected.node_id])) return false
+    if (!/^[a-z][a-z0-9_-]{0,63}$/.test(newSlot)
+      || selected.output_contracts.some(output => output.slot === newSlot)) {
+      setNotice('结果名称须以小写字母开头，使用小写字母、数字、下划线或连字符，且不能重复。')
+      return false
     }
-    for (let index = 0; index < Math.min(previous.output_contracts.length, nextNode.output_contracts.length); index += 1) {
-      const oldSlot = previous.output_contracts[index]?.slot
-      const newSlot = nextNode.output_contracts[index]?.slot
-      if (oldSlot !== undefined && newSlot !== undefined && oldSlot !== newSlot) {
-        nextSource = renameOutputReferences(nextSource, nextNode.node_id, oldSlot, newSlot)
-      }
+    if (source.nodes.some(node => nodeIsLocked(nodeStatuses[node.node_id]) && node.input_bindings.some(binding =>
+      binding.source === 'node_output' && binding.node_output.node_id === selected.node_id && binding.node_output.output_slot === oldSlot,
+    ))) {
+      setNotice('锁定步骤使用了这个结果，不能更改名称。')
+      return false
     }
-    const slots = nextNode.output_contracts.map(output => output.slot.trim())
-    if (slots.some(slot => slot === '') || new Set(slots).size !== slots.length) {
-      setNotice('结果名称必须是非空且互不重复的 slot；相关引用会在确认有效名称后保留。')
-      return
+    const next = {
+      ...source,
+      nodes: source.nodes.map(node => node.node_id === selected.node_id ? {
+        ...node,
+        output_contracts: node.output_contracts.map(output => output.slot === oldSlot ? { ...output, slot: newSlot } : output),
+      } : node),
     }
-    changeSource(nextSource)
+    changeSource(renameOutputReferences(next, selected.node_id, oldSlot, newSlot))
+    return true
   }
 
   function selectFinalOutput(index: number, value: string) {
@@ -387,19 +572,66 @@ export function WorkflowEditor({
   }
 
   return (
-    <div className="workflow-editor-layout" data-workflow-scope={currentScopeKey}>
-      <WorkflowToolbar
-        name={source.name}
-        libraryOpen={libraryOpen}
-        inspectorOpen={inspectorOpen}
-        disabled={disabled}
-        onNameChange={name => changeSource({ ...source, name })}
-        onToggleLibrary={toggleLibrary}
-        onToggleInspector={() => setInspectorOpen(value => !value)}
-        onArrange={() => setArrangeRevision(value => value + 1)}
-      />
+    <div ref={editorContainerRef} tabIndex={-1} className="workflow-editor-layout" data-workflow-scope={currentScopeKey}>
+      {(mode !== 'run-review' || narrowViewport) && (
+        <WorkflowToolbar
+          name={source.name}
+          libraryOpen={libraryOpen}
+          inspectorOpen={inspectorOpen}
+          disabled={disabled}
+          showName={mode !== 'run-review'}
+          showLibraryToggle={mode !== 'run-review'}
+          inspectorLabel={inspectorOpen ? '收起详情' : '查看步骤详情'}
+          onNameChange={name => changeSource({ ...source, name })}
+          onToggleLibrary={toggleLibrary}
+          onToggleInspector={() => setInspectorOpen(value => !value)}
+        />
+      )}
       <div className={`workflow-editor-panels ${inspectorOpen ? 'is-inspector-open' : ''}`}>
         <div className="workflow-canvas-column">
+          {narrowViewport && source.nodes.length > 0 && (
+            <section className="workflow-delivery-summary" aria-label="步骤列表">
+              <div className="workflow-canvas-heading">
+                <div><h2>步骤列表</h2></div>
+                <span className="workflow-summary-hint">{source.nodes.length} 步</span>
+              </div>
+              <ul>
+                {stepModels.map((step, index) => {
+                  const node = source.nodes[index]
+                  const nodeDiagnostics = uniqueIssues.filter(item => item.node_id === step.nodeId)
+                  const locked = disabled || nodeIsLocked(nodeStatuses[step.nodeId])
+                  const isSelected = step.nodeId === selectedNodeId
+                  return (
+                    <li key={step.nodeId} className={nodeDiagnostics.some(item => item.severity === 'error') ? 'is-invalid' : ''}>
+                      <button
+                        ref={element => {
+                          if (element) stepButtonRefs.current.set(step.nodeId, element)
+                          else stepButtonRefs.current.delete(step.nodeId)
+                        }}
+                        type="button"
+                        aria-current={isSelected ? 'step' : undefined}
+                        className={`workflow-library-item w-full ${isSelected ? 'is-selected' : ''}`}
+                        onClick={() => selectNode(step.nodeId, true)}
+                      >
+                        <span className="workflow-library-item-name whitespace-normal break-words">
+                          {index + 1}. {step.cardTitle}{isSelected ? '（当前选中）' : ''}
+                        </span>
+                        <span className="workflow-library-item-meta whitespace-normal break-words">
+                          {step.agentName} · {node?.access_mode === 'write' ? '可写入' : '只读'} · {locked ? '只读' : '可编辑'}
+                          {nodeDiagnostics.length > 0 ? ` · ${nodeDiagnostics.length} 项问题` : ''}
+                        </span>
+                        {nodeDiagnostics.length > 0 && (
+                          <span className="text-xs text-failed whitespace-normal break-words">
+                            {nodeDiagnostics.map(item => presentDiagnostic(item).title).join('；')}
+                          </span>
+                        )}
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            </section>
+          )}
           <section className="workflow-add-step" aria-label="添加步骤">
             <div>
               <strong>添加步骤</strong>
@@ -410,9 +642,9 @@ export function WorkflowEditor({
               {availableAgents.map(agent => <option key={agent.definition_id} value={agent.definition_id}>{agent.source?.name ?? agent.published_version?.source.name ?? agent.definition_id}</option>)}
             </select>
             <button type="button" className="editor-button" disabled={disabled || newAgentId === ''} onClick={addNode}>添加步骤</button>
-            {availableAgents.length === 0 && <span className="workflow-field-warning">没有可用的已发布助手，请先到资源管理 · Agent。</span>}
+            {availableAgents.length === 0 && <span className="workflow-field-warning">没有可用的已发布助手，请先到设置 · Agent 预设。</span>}
           </section>
-          <WorkflowCanvas
+          <WorkflowCanvas mode="definition"
             source={source}
             diagnostics={diagnostics}
             agents={agents}
@@ -420,7 +652,7 @@ export function WorkflowEditor({
             nodeStatuses={nodeStatuses}
             selectedNodeId={selectedNodeId}
             scope={scope}
-            arrangeSignal={arrangeRevision}
+            arrangeSignal={0}
             onSelectNode={selectNode}
             onSelectEdge={edge => {
               const [fromNodeId, toNodeId] = edge.split('->')
@@ -430,6 +662,7 @@ export function WorkflowEditor({
               }
             }}
             onConnect={connect}
+            onReconnect={reconnect}
             onDeleteEdges={requestEdgeRemoval}
           />
           <section className="workflow-delivery-summary" aria-label="交付给用户的结果">
@@ -446,7 +679,15 @@ export function WorkflowEditor({
                 return <li key={`${value}:${index}`} className={!valid ? 'is-invalid' : ''}>
                   <label className="workflow-field workflow-final-output-field">
                     <span>{source.required_outputs.length === 1 ? '最终输出' : `交付结果 ${index + 1}`}</span>
-                    <select aria-label={source.required_outputs.length === 1 ? '最终输出' : `最终输出 ${index + 1}`} aria-invalid={!valid} className="editor-input" value={value} disabled={disabled} onChange={event => selectFinalOutput(index, event.target.value)}>
+                    <select
+                      ref={index === 0 ? finalOutputSelectRef : undefined}
+                      aria-label={source.required_outputs.length === 1 ? '最终输出' : `最终输出 ${index + 1}`}
+                      aria-invalid={!valid}
+                      className="editor-input"
+                      value={value}
+                      disabled={disabled}
+                      onChange={event => selectFinalOutput(index, event.target.value)}
+                    >
                       {!valid && <option value={value} disabled>无效输出 · {value}</option>}
                       {outputChoices.map(candidate => <option key={outputLabel(candidate)} value={outputLabel(candidate)}>{outputLabel(candidate)}</option>)}
                     </select>
@@ -466,6 +707,7 @@ export function WorkflowEditor({
           </section>
           <WorkflowDiagnostics
             diagnostics={diagnostics}
+            onSelectDiagnostic={locateDiagnostic}
             onSelectNode={nodeId => {
               if (!source.nodes.some(node => node.node_id === nodeId)) {
                 setNotice(`步骤 ${nodeId} 已不存在；请删除或修复相关引用。`)
@@ -490,38 +732,54 @@ export function WorkflowEditor({
             {source.edges.map(edge => {
               const id = `${edge.from_node_id}->${edge.to_node_id}`
               const missing = !source.nodes.some(node => node.node_id === edge.from_node_id) || !source.nodes.some(node => node.node_id === edge.to_node_id)
-              return <div key={id} className="workflow-connection-row"><span>{edge.from_node_id} → {edge.to_node_id}{missing && <strong className="workflow-field-warning">节点已不存在</strong>}</span><div className="workflow-binding-actions"><button type="button" className="workflow-link-button" aria-label={`编辑连接 ${edge.from_node_id} → ${edge.to_node_id}`} disabled={disabled || missing || nodeIsLocked(nodeStatuses[edge.from_node_id]) || nodeIsLocked(nodeStatuses[edge.to_node_id])} onClick={() => { setConnectionRequest({ fromNodeId: edge.from_node_id, toNodeId: edge.to_node_id }); setInspectorOpen(true) }}>编辑连接</button><button type="button" className="workflow-link-button" aria-label={`删除连接 ${edge.from_node_id} → ${edge.to_node_id}`} disabled={disabled || nodeIsLocked(nodeStatuses[edge.from_node_id]) || nodeIsLocked(nodeStatuses[edge.to_node_id])} onClick={() => requestEdgeRemoval([{ id, source: edge.from_node_id, target: edge.to_node_id }])}>删除连接</button></div></div>
+              return <div key={id} className="workflow-connection-row"><span>{edge.from_node_id} → {edge.to_node_id}{missing && <strong className="workflow-field-warning">节点已不存在</strong>}</span><div className="workflow-binding-actions"><button type="button" className="workflow-link-button" aria-label={`编辑连接 ${edge.from_node_id} → ${edge.to_node_id}`} disabled={disabled || missing || nodeIsLocked(nodeStatuses[edge.to_node_id])} onClick={() => { setConnectionRequest({ fromNodeId: edge.from_node_id, toNodeId: edge.to_node_id }); setInspectorOpen(true) }}>编辑连接</button><button ref={element => { if (element) edgeDeleteRefs.current.set(id, element); else edgeDeleteRefs.current.delete(id) }} type="button" className="workflow-link-button" aria-label={`删除连接 ${edge.from_node_id} → ${edge.to_node_id}`} disabled={disabled || nodeIsLocked(nodeStatuses[edge.to_node_id])} onClick={() => requestEdgeRemoval([{ id, source: edge.from_node_id, target: edge.to_node_id }])}>删除连接</button></div></div>
             })}
           </section>}
-          {notice !== null && <p role="alert" className="workflow-editor-notice">{notice}</p>}
+          {notice !== null && deletePlan === null && <p role="alert" className="workflow-editor-notice">{notice}</p>}
         </div>
         <aside className="workflow-inspector-column" aria-label="步骤与流程设置">
           <RunSettings budget={source.default_budget} disabled={disabled} onChange={default_budget => changeSource({ ...source, default_budget })} />
-          {connectionRequest.fromNodeId !== null || connectionRequest.toNodeId !== null ? <ConnectionEditor source={source} initialFromNodeId={connectionRequest.fromNodeId} initialToNodeId={connectionRequest.toNodeId} disabled={disabled} nodeStatuses={nodeStatuses} onConfirm={next => { changeSource(next); setConnectionRequest({ fromNodeId: null, toNodeId: null }) }} onCancel={() => setConnectionRequest({ fromNodeId: null, toNodeId: null })} /> : selected === null ? <section className="workflow-overview"><h2>流程摘要</h2><dl><dt>步骤</dt><dd>{source.nodes.length}</dd><dt>控制依赖</dt><dd>{source.edges.length}</dd><dt>交付结果</dt><dd>{source.required_outputs.length}</dd></dl></section> : <StepInspector node={selected} source={source} agents={agents} contracts={contracts} diagnostics={diagnostics.filter(item => item.node_id === selected.node_id)} disabled={disabled} nodeStatuses={nodeStatuses} onUpdate={updateSelectedNode} onOpenConnection={(fromNodeId, toNodeId) => { setConnectionRequest({ fromNodeId, toNodeId }); setInspectorOpen(true) }} onDelete={deleteSelected} />}
+          {connectionRequest.fromNodeId !== null || connectionRequest.toNodeId !== null ? <ConnectionEditor source={source} initialFromNodeId={connectionRequest.fromNodeId} initialToNodeId={connectionRequest.toNodeId} disabled={disabled} nodeStatuses={nodeStatuses} onConfirm={next => { changeSource(next); setConnectionRequest({ fromNodeId: null, toNodeId: null }) }} onCancel={() => setConnectionRequest({ fromNodeId: null, toNodeId: null })} /> : selected === null ? <section className="workflow-overview"><h2>流程摘要</h2><dl><dt>步骤</dt><dd>{source.nodes.length}</dd><dt>控制依赖</dt><dd>{source.edges.length}</dd><dt>交付结果</dt><dd>{source.required_outputs.length}</dd></dl></section> : <StepInspector
+            key={`${currentScopeKey}:${selected.node_id}`}
+            node={selected}
+            source={source}
+            agents={agents}
+            contracts={contracts}
+            diagnostics={diagnostics.filter(item => item.node_id === selected.node_id)}
+            disabled={disabled}
+            nodeStatuses={nodeStatuses}
+            focusRequest={inspectorFocus?.nodeId === selected.node_id ? inspectorFocus : null}
+            onBackToSteps={narrowViewport ? () => {
+              setInspectorOpen(false)
+              requestAnimationFrame(() => stepButtonRefs.current.get(selected.node_id)?.focus())
+            } : undefined}
+            onUpdate={updateSelectedNode}
+            onRenameOutput={renameSelectedOutput}
+            onOpenConnection={(fromNodeId, toNodeId) => { setConnectionRequest({ fromNodeId, toNodeId }); setInspectorOpen(true) }}
+            onDelete={deleteSelected}
+          />}
         </aside>
       </div>
-      {pendingAdd !== null && <dialog open className="workflow-confirm-dialog" aria-labelledby="workflow-add-confirm-title">
-        <h2 id="workflow-add-confirm-title">需要转换会话范围</h2>
+      {pendingAdd !== null && <WorkflowConfirmation title="需要转换会话范围" onCancel={() => setPendingAdd(null)}
+        action={<button type="button" className="editor-button border-accent text-accent" onClick={() => appendNode(pendingAdd, true)}>转为独立对话并添加</button>}>
         <p>添加第二个步骤将把现有步骤改为独立对话。</p>
-        <div className="workflow-dialog-actions"><button type="button" className="editor-button" onClick={() => setPendingAdd(null)}>取消</button><button type="button" className="editor-button border-accent text-accent" onClick={() => appendNode(pendingAdd, true)}>转为独立对话并添加</button></div>
-      </dialog>}
-      {edgeDeletePlan !== null && <dialog open className="workflow-confirm-dialog" aria-labelledby="workflow-edge-delete-confirm-title">
-        <h2 id="workflow-edge-delete-confirm-title">确认删除控制依赖</h2>
+      </WorkflowConfirmation>}
+      {edgeDeletePlan !== null && <WorkflowConfirmation title="确认删除控制依赖" onCancel={() => setEdgeDeletePlan(null)}
+        action={<button type="button" className="editor-button border-failed text-failed" onClick={confirmEdgeRemoval}>确认删除依赖</button>}>
         <p>删除 {edgeId(edgeDeletePlan.fromNodeId, edgeDeletePlan.toNodeId)} 不会自动重连。{edgeDeletePlan.impact.hasAlternativePath ? '仍有其他可达路径，但现有数据传递仍需显式核对。' : '这可能使下游步骤失去直接依赖。'}</p>
         {edgeDeletePlan.impact.bindings.length > 0 && <>
           <p className="workflow-field-warning">受影响的数据传递：{edgeDeletePlan.impact.bindings.map(binding => `${binding.node_id}.${binding.input_name} ← ${edgeDeletePlan.fromNodeId}.${binding.output_slot}`).join('、')}</p>
           <label className="workflow-checkbox-field"><input type="checkbox" checked={edgeDeletePlan.removeBindings} onChange={event => setEdgeDeletePlan(current => current === null ? current : { ...current, removeBindings: event.target.checked })} />同时移除这些数据传递</label>
           <p className="workflow-field-help">不勾选会保留原引用，之后可在连接详情中补回控制依赖或移除传递。</p>
         </>}
-        <div className="workflow-dialog-actions"><button type="button" className="editor-button" onClick={() => setEdgeDeletePlan(null)}>取消</button><button type="button" className="editor-button border-failed text-failed" onClick={confirmEdgeRemoval}>确认删除依赖</button></div>
-      </dialog>}
-      {deletePlan !== null && <dialog open className="workflow-confirm-dialog" aria-labelledby="workflow-delete-confirm-title">
-        <h2 id="workflow-delete-confirm-title">确认删除步骤</h2>
+      </WorkflowConfirmation>}
+      {deletePlan !== null && <WorkflowConfirmation title="确认删除步骤" onCancel={() => { setDeletePlan(null); setNotice(null) }}
+        action={<button type="button" className="editor-button border-failed text-failed" onClick={confirmDelete}>确认删除</button>}>
         <p>删除不会自动重连。它会移除相关控制依赖和未锁定的输入引用，并需要为受影响的交付结果选择替代输出。</p>
         {(() => { const impact = nodeRemovalImpact(source, deletePlan.nodeId); return <div className="workflow-impact-list"><span>受影响的控制依赖：{impact.edgeIds.join('、') || '无'}</span><span>受影响的输入传递：{impact.bindings.map(binding => `${binding.node_id}.${binding.input_name}`).join('、') || '无'}</span></div> })()}
         <div className="workflow-impact-list"><strong>受影响的交付结果</strong>{deletePlan.affectedOutputs.map(output => <label key={outputKey(output)}>{outputKey(output)}<select aria-label={`替代结果 ${outputKey(output)}`} className="editor-input" value={deletePlan.selected[outputKey(output)]} onChange={event => setDeletePlan(current => current === null ? current : { ...current, selected: { ...current.selected, [outputKey(output)]: event.target.value } })}><option value="">选择替代结果</option>{deletePlan.replacements.map(candidate => <option key={outputKey(candidate)} value={outputKey(candidate)}>{outputKey(candidate)}</option>)}</select></label>)}</div>
-        <div className="workflow-dialog-actions"><button type="button" className="editor-button" onClick={() => setDeletePlan(null)}>取消</button><button type="button" className="editor-button border-failed text-failed" onClick={confirmDelete}>确认删除</button></div>
-      </dialog>}
+        {notice !== null && <p role="alert" className="workflow-editor-notice">{notice}</p>}
+      </WorkflowConfirmation>}
     </div>
   )
 }

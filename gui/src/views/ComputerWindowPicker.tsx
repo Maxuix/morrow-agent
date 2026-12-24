@@ -18,10 +18,17 @@ export function ComputerWindowPicker({client, workspace, session, view, permissi
   const [error, setError] = useState('')
   const [expired, setExpired] = useState(false)
   const ticket = useRef(0)
+  const scope = useRef({client, workspace, session, revision: view.revision, permission, modelKey})
+  const resetOptions = () => {setAction(false); setImages(false); setDelivery('')}
+  const clear = () => {setIds([]); resetOptions(); setError(''); change.current(null)}
   const change = useRef(onChange); change.current = onChange
   useEffect(() => {
-    ++ticket.current; setCatalog(null); setIds([]); setAction(false); setImages(false)
-    setDelivery(''); setError(''); setBusy(false); change.current(null)
+    const previous = scope.current
+    scope.current = {client, workspace, session, revision: view.revision, permission, modelKey}
+    if (previous.client !== client || previous.workspace !== workspace || previous.session !== session ||
+        previous.revision !== view.revision || previous.permission !== permission || previous.modelKey !== modelKey) {
+      ++ticket.current; setCatalog(null); clear(); setBusy(false)
+    }
     return () => {++ticket.current}
   }, [client, workspace, session, view.revision, permission, modelKey])
   const deadline = selection?.expires_at ?? catalog?.expires_at
@@ -37,7 +44,7 @@ export function ComputerWindowPicker({client, workspace, session, view, permissi
   const locked = disabled || busy || !allowed
   const read = async () => {
     const request = ++ticket.current
-    change.current(null); setCatalog(null); setIds([]); setError(''); setBusy(true)
+    clear(); setCatalog(null); setBusy(true)
     try {
       const next = await client.computerWindowCandidates(workspace, session)
       if (request === ticket.current) setCatalog(next)
@@ -63,12 +70,16 @@ export function ComputerWindowPicker({client, workspace, session, view, permissi
     {selection ? <>
       <p className="menu-note">下次普通对话运行使用：{selection.windows.map(item => item.display_label ?? item.app.bundle_id).join('、')}</p>
       <p className="menu-note">{selection.operations.includes('action') ? '观察与操作' : '仅观察'} · {selection.delivery === 'foreground' ? '前台投递' : '后台投递'} · {selection.image_share === 'none' ? '不分享图像' : '分享受控窗口图像'}</p>
-      <button className="editor-button" disabled={disabled || busy} onClick={() => change.current(null)}>清除窗口选择</button>
+      <button className="editor-button" disabled={disabled || busy} onClick={clear}>清除窗口选择</button>
     </> : catalog && <>
       {!catalog.candidates.length && <p className="menu-note">没有可选择的窗口</p>}
       {catalog.candidates.map(item => <label key={item.candidate_id}>
         <input type="checkbox" disabled={locked || expired} checked={ids.includes(item.candidate_id)}
-          onChange={event => setIds(current => event.target.checked ? [...current, item.candidate_id] : current.filter(id => id !== item.candidate_id))}/>
+          onChange={event => {
+            const checked = event.target.checked
+            resetOptions()
+            setIds(current => checked ? [...current, item.candidate_id] : current.filter(id => id !== item.candidate_id))
+          }}/>
         {item.display_label ?? item.app.bundle_id}
       </label>)}
       <label><input type="checkbox" disabled={locked || expired} checked={action} onChange={event => setAction(event.target.checked)}/> 允许操作选中窗口</label>

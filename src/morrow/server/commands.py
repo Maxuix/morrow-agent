@@ -6,10 +6,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from morrow.application.api_context import request_digest
+from pydantic import TypeAdapter
+
+from morrow.application.api_context import request_digest, require_command_match
+from morrow.application.workflows.patching import PatchApplication, PatchValidation
+from morrow.application.workflows.replan import replan_views
+from morrow.application.workflows.session_ownership import SessionWorkflowOwnership
 from morrow.core.application import (
     WORKFLOW_NODE_STATUS_EVENT,
-    WORKFLOW_RUN_CREATED_EVENT,
     WORKFLOW_RUN_STATUS_EVENT,
     ApplicationCommandDisposition,
     ApplicationCommandReceipt,
@@ -19,11 +23,11 @@ from morrow.core.application import (
 from morrow.core.execution import (
     ApprovalDecision,
     ApprovalResolution,
-    ToolExecutionState,
     session_granted_scope,
     session_scope_allowed,
 )
 from morrow.core.workflows.contracts import TaskContract
+from morrow.core.workflows.planning import PlanningOperation
 from morrow.core.workflows.runs import WorkflowStatus
 
 from . import projections
@@ -82,71 +86,74 @@ class ServerCommands:
         self.context = context
         self.journal = context.journal
         self.workspace_id = context.workspace_id
-        if (
-            not getattr(context.runtime, "_execution_proxy", False)
-            and getattr(context.runtime, "replan", None) is not None
-        ):
-            context.runtime.replan.on_applied = self._replan_applied
-
-    def _replan_applied(self, proposal):
-        child = self.journal.workflows.get_run(self.workspace_id, proposal.child_run_id)
-        self.context.emitter.emit(
-            WORKFLOW_RUN_STATUS_EVENT,
-            "workflow_run",
-            proposal.patch.parent_run_id,
-            {"status": "superseded", "superseded_reason": "continued_by_patch"},
-        )
-        self._emit_run_created(child, relation="continuation")
-        if not child.status.terminal:
-            self.context.supervisor.ensure_driver(
-                child.workflow_run_id,
-                lambda: self.context.runtime.scheduler.run(
-                    child.workflow_run_id, cancelled_is_user=False
-                ),
-            )
 
     def replan_list(self, run_id):
-        return {"proposals": list(self.context.runtime.replan.list(run_id))}
+        return {"proposals": list(replan_views(self.journal, self.workspace_id, run_id))}
 
     def replan_decide(self, proposal_id, request):
-        c = self.context.runtime.replan
-
-        def work(_):
-            result, receipt = self._idempotent(
-                "replan_decide",
-                request.command_id,
-                {
-                    "proposal_id": proposal_id,
-                    "approved": request.approved,
-                    "expected_row_version": request.expected_row_version,
-                },
-                lambda: (
-                    c.decide(
-                        proposal_id,
-                        approved=request.approved,
-                        expected_row_version=request.expected_row_version,
-                    ),
-                    proposal_id,
-                ),
-                lambda _: self.journal.workflows.get_replan_proposal(
-                    self.workspace_id, proposal_id
-                ),
-                result_kind="replan_proposal",
-            )
-            return result, receipt
-
-        result, receipt = self.journal.transact(work)
-        return CommandOutcome(c.view(result), receipt)
+        coordinator = self.context.runtime.replan
+        result, receipt = coordinator.decide_command(
+            proposal_id,
+            approved=request.approved,
+            expected_row_version=request.expected_row_version,
+            command_id=request.command_id or self.context.api.id_source.new_id("cmd"),
+        )
+        return CommandOutcome(coordinator.view(result), receipt)
 
     def replan_process(self, run_id, request):
-        self.context.runtime.replan.process_signals(run_id)
-        return CommandOutcome(self.replan_list(run_id), None)
+        expected = request.expected_row_version
+        coordinator = self.context.runtime.replan
+
+        def prepare():
+            run = self._require_run(run_id)
+            if expected is not None and run.row_version != expected:
+                raise ApplicationError(
+                    ApplicationErrorCode.STALE, "Workflow run version changed; refresh and retry"
+                )
+            plans = coordinator.process_signals(run_id)
+            if not plans:
+                return (), run_id
+            (plan,) = plans
+            operation = plan if isinstance(plan, PlanningOperation) else plan.operation
+            return plans, operation.command_id
+
+        def replay(receipt):
+            if receipt.result_id == run_id:
+                return ()
+            planning = self.context.chat.planning
+            operation = planning.repo.command(self.workspace_id, receipt.result_id)
+            if operation is None:
+                raise ApplicationError(
+                    ApplicationErrorCode.NEEDS_RECOVERY, "Replan receipt result is missing"
+                )
+            prepared = planning.recover_undispatched_replan(operation)
+            if prepared is not None:
+                return (prepared,)
+            if operation.status in {"failed", "expired", "cancelled"}:
+                # Reconcile a terminal operation even if the original dispatch
+                # stopped after committing the result and before disposing its signals.
+                return (operation,)
+            return ()
+
+        prepared, receipt = self.journal.transact(
+            lambda _: self._idempotent(
+                "workflow_replan_process",
+                request.command_id,
+                {"workflow_run_id": run_id, "expected_row_version": expected},
+                prepare,
+                replay,
+                result_kind="workflow_replan_process",
+            )
+        )
+        if self._require_run(run_id).status is WorkflowStatus.DRAINING:
+            self.context.workflow_drivers.reconcile(run_id)
+        return prepared, receipt
 
     # Internal helpers ---------------------------------------------------------
 
     def graph_plan(self, request, prepared):
         self.graph_plan_check(request)
-        planned = self.context.products.graph_planner.save_prepared(prepared)
+        planned = self.context.products.plan_draft_generator.save_prepared(prepared)
         if planned.workflow_draft is None:
             # A supplement request changes no state and has no dangling Draft receipt.
             return CommandOutcome(planned.model_dump(mode="json"), None)
@@ -158,7 +165,7 @@ class ServerCommands:
                 planned,
                 request.planning.draft_id,
             ),
-            lambda _: self.context.products.graph_planner.save_prepared(prepared),
+            lambda _: self.context.products.plan_draft_generator.save_prepared(prepared),
             result_kind="workflow_draft",
         )
         return CommandOutcome(result.model_dump(mode="json"), receipt)
@@ -178,7 +185,7 @@ class ServerCommands:
             )
 
     def planning_catalog(self):
-        return self.context.products.graph_planner.catalogs.wire()
+        return self.context.products.plan_draft_generator.catalogs.wire()
 
     def orchestration_policies(self):
         return self.context.products.orchestration_policies.view()
@@ -211,39 +218,31 @@ class ServerCommands:
         rebuild: Callable[[ApplicationCommandReceipt], Any],
         *,
         result_kind: str = "workflow_run",
+        sqlite_only: bool = False,
     ) -> tuple[Any, ApplicationCommandReceipt]:
-        """Receipt wrapper for the naturally idempotent transition commands.
-
-        The check, execution and receipt write serialize on the single-writer
-        command bus. A crash between the service commit and this receipt write
-        is safe because every wrapped command is service-level idempotent.
-        """
-
+        """Commit SQLite-only mutations with their receipts, retaining external I/O replay."""
         command_id = command_id or self.context.api.id_source.new_id("cmd")
         digest = request_digest(operation, payload)
-        existing = self.journal.get_application_command_receipt(self.workspace_id, command_id)
-        if existing is not None:
-            if existing.operation != operation or existing.request_digest != digest:
-                raise ApplicationError(
-                    ApplicationErrorCode.CONFLICT,
-                    "command ID was reused with a different request",
+
+        def work(txn):
+            existing = txn.get_application_command_receipt(self.workspace_id, command_id)
+            if existing is not None:
+                require_command_match(existing, digest, operation=operation)
+                return rebuild(existing), existing.model_copy(
+                    update={"disposition": ApplicationCommandDisposition.REPLAY}
                 )
-            return rebuild(existing), existing.model_copy(
-                update={"disposition": ApplicationCommandDisposition.REPLAY}
-            )
-        value, result_id = execute()
-        receipt = self.journal.put_application_command_receipt(
-            self.workspace_id,
-            ApplicationCommandReceipt(
+            value, result_id = execute()
+            receipt = ApplicationCommandReceipt(
                 command_id=command_id,
                 workspace_id=self.workspace_id,
                 operation=operation,
                 request_digest=digest,
                 result_kind=result_kind,
                 result_id=result_id,
-            ),
-        )
-        return value, receipt
+            )
+            return value, txn.put_application_command_receipt(self.workspace_id, receipt)
+
+        return self.journal.transact(work) if sqlite_only else work(self.journal)
 
     def _require_run(self, workflow_run_id: str):
         run = self.context.runtime.transitions.get_run(workflow_run_id)
@@ -251,43 +250,17 @@ class ServerCommands:
             raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "workflow run is missing")
         return run
 
-    def _bind_resume_continuation(self, workflow_run_id: str, command_id: str | None) -> None:
-        """Bind the run-resume command to the suspended pause cycle (P04.1).
-
-        Without the binding a suspended node has no continuation Turn to admit
-        and a resumed run would stall; the deterministic continue wording
-        drives the successor segment, exactly like the planning resume entry.
-        A command-less resume has nothing to bind and stays a bare unpause.
-        """
-        if command_id is None:
-            return
-        from morrow.application.execution_pause import ExecutionPauseService
-
-        ExecutionPauseService(
-            self.context.journal, workspace_id=self.context.workspace_id
-        ).store_continuation_input(workflow_run_id, command_id=command_id, text=None)
-
     def _require_draft(self, draft_id: str):
         view = self.context.products.workflow_drafts.get(draft_id)
         if view is None:
             raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Workflow Draft is missing")
         return view
 
-    def _run_wire_by_id(self, workflow_run_id: str) -> dict[str, Any]:
-        return projections.run_wire(self._require_run(workflow_run_id))
+    def _run_wire(self, run):
+        return projections.run_wire(run, journal=self.journal)
 
-    def _emit_run_created(self, run, *, relation: str) -> None:
-        self.context.emitter.emit(
-            WORKFLOW_RUN_CREATED_EVENT,
-            "workflow_run",
-            run.workflow_run_id,
-            {
-                "workflow_revision_id": run.workflow_revision_id,
-                "run_relation": run.run_relation,
-                "parent_run_id": run.parent_run_id,
-                "relation": relation,
-            },
-        )
+    def _run_wire_by_id(self, workflow_run_id: str) -> dict[str, Any]:
+        return self._run_wire(self._require_run(workflow_run_id))
 
     # Session / Task commands --------------------------------------------------
 
@@ -302,28 +275,60 @@ class ServerCommands:
         return CommandOutcome({"task": projections.task_wire(result.value)}, result.receipt)
 
     def task_accept(self, task_run_id: str, request: TaskTransitionRequest) -> CommandOutcome:
+        if request.archive_guard is not None:
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID, "archive_guard is only supported for task cancel"
+            )
         result = self.context.api.task_accept(
             task_run_id,
             command_id=request.command_id,
             expected_row_version=request.expected_row_version,
         )
-        return CommandOutcome({"task": projections.task_wire(result.value)}, result.receipt)
+        return self._task_result_changed(result)
 
     def task_cancel(self, task_run_id: str, request: TaskTransitionRequest) -> CommandOutcome:
         result = self.context.api.task_cancel(
             task_run_id,
             command_id=request.command_id,
             expected_row_version=request.expected_row_version,
+            archive_guard=request.archive_guard,
+            archive_session_driving=(
+                request.archive_guard is not None
+                and request.archive_guard.session_id in self.context.chat.drivers
+            ),
         )
-        return CommandOutcome({"task": projections.task_wire(result.value)}, result.receipt)
+        return self._task_result_changed(result)
 
     def task_resume(self, task_run_id: str, request: TaskTransitionRequest) -> CommandOutcome:
+        if request.archive_guard is not None:
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID, "archive_guard is only supported for task cancel"
+            )
         result = self.context.api.task_resume(
             task_run_id,
             command_id=request.command_id,
             expected_row_version=request.expected_row_version,
         )
-        return CommandOutcome({"task": projections.task_wire(result.value)}, result.receipt)
+        return self._task_result_changed(result)
+
+    def _task_result_changed(self, result) -> CommandOutcome:
+        task = result.value
+        is_replay = (
+            result.receipt is not None
+            and result.receipt.disposition is ApplicationCommandDisposition.REPLAY
+        )
+        if not is_replay:
+            try:
+                ownership = SessionWorkflowOwnership(self.journal, self.workspace_id)
+                for session_id in {task.session_id, ownership.origin_for_task(task)}:
+                    self.context.chat.streams.changed(session_id)
+            except Exception:
+                # The committed task and receipt remain authoritative if a live hint fails.
+                pass
+        payload: dict[str, Any] = {"task": projections.task_wire(task)}
+        if not is_replay and result.meta and result.meta.get("archive_precondition") is not None:
+            payload["archive_precondition"] = result.meta["archive_precondition"]
+        return CommandOutcome(payload, result.receipt)
 
     # Workflow run control ------------------------------------------------------
 
@@ -343,126 +348,57 @@ class ServerCommands:
         )
         started = self.context.management.start_foreground(command)
         if not started.replayed:
-            self._emit_run_created(started.run, relation="start")
-        driving = self.context.supervisor.ensure_driver(
-            started.run.workflow_run_id,
-            lambda: self.context.runtime.scheduler.run(
-                started.run.workflow_run_id, cancelled_is_user=False
-            ),
-        )
+            self.context.workflow_drivers.emit_created(started.run, relation="start")
+        driving = self.context.workflow_drivers.reconcile(started.run.workflow_run_id)
         return CommandOutcome(
             {
-                "run": projections.run_wire(started.run),
+                "run": self._run_wire(started.run),
                 "driving": driving,
                 "replayed": started.replayed,
             },
             started.receipt,
         )
 
-    def workflow_recovery_eligibility(self, workflow_run_id: str) -> dict:
-        """Read-only historical-recovery verdict for one failed WorkflowRun."""
+    def workflow_panel_control(self, session_id, control):
+        action = control.action
+        run_id = control.workflow_run_id
+        value, receipt = self._workflow_control(
+            action, run_id, control, require_available=True, session_id=session_id
+        )
+        if action == "cancel":
+            driving = self.context.workflow_controls.wake(action, value)
+            return CommandOutcome({"run": self._run_wire(value), "driving": driving}, receipt)
+        driving = self.context.workflow_controls.wake(action, value)
+        result = {"run": self._run_wire(value)}
+        if action == "resume":
+            result["driving"] = driving
+        return CommandOutcome(result, receipt)
 
-        self._require_run(workflow_run_id)
-        assessment = self.context.management.assess_failed_workflow(workflow_run_id)
-        return {
-            "workflow_run_id": workflow_run_id,
-            "eligible": assessment.eligible,
-            "reasons": list(assessment.reasons),
-            "failed_node_run_id": assessment.failed_node_run_id,
-            "stop_code": assessment.stop_code,
-        }
+    def _workflow_control(self, action, run_id, request, **options):
+        return self.context.workflow_controls.command(
+            action,
+            run_id,
+            command_id=request.command_id,
+            expected_row_version=request.expected_row_version,
+            discard_blocked_steering=getattr(request, "discard_blocked_steering", False),
+            **options,
+        )
 
     def workflow_pause(self, workflow_run_id: str, request: WorkflowControlRequest):
-        self._require_run(workflow_run_id)
-        value, receipt = self._idempotent(
-            "workflow_pause",
-            request.command_id,
-            {"workflow_run_id": workflow_run_id},
-            lambda: (
-                self.context.management.pause(workflow_run_id, command_id=request.command_id),
-                workflow_run_id,
-            ),
-            lambda _existing: self._require_run(workflow_run_id),
-        )
-        return CommandOutcome({"run": projections.run_wire(value)}, receipt)
+        value, receipt = self._workflow_control("pause", workflow_run_id, request)
+        self.context.workflow_controls.wake("pause", value)
+        return CommandOutcome({"run": self._run_wire(value)}, receipt)
 
     def workflow_resume(self, workflow_run_id: str, request: WorkflowResumeRequest):
-        self._require_run(workflow_run_id)
+        value, receipt = self._workflow_control("resume", workflow_run_id, request)
+        driving = self.context.workflow_controls.wake("resume", value, drive=request.drive)
+        return CommandOutcome({"run": self._run_wire(value), "driving": driving}, receipt)
 
-        def execute_resume():
-            current = self._require_run(workflow_run_id)
-            if current.status is WorkflowStatus.FAILED:
-                # Restricted historical recovery: only a vouched serial
-                # Provider failure reopens the run; anything else refuses with
-                # concrete reasons and the run stays failed.
-                self.context.management.recover_failed_workflow(
-                    workflow_run_id, command_id=request.command_id
-                )
-            self._bind_resume_continuation(workflow_run_id, request.command_id)
-            return self.context.runtime.transitions.resume_run(workflow_run_id)
-
-        value, receipt = self._idempotent(
-            "workflow_resume",
-            request.command_id,
-            {"workflow_run_id": workflow_run_id},
-            lambda: (execute_resume(), workflow_run_id),
-            lambda _existing: self._require_run(workflow_run_id),
-        )
-        driving = False
-        if request.drive and not value.status.terminal:
-            driving = self.context.supervisor.ensure_driver(
-                workflow_run_id,
-                lambda: self.context.management.resume(workflow_run_id, cancelled_is_user=False),
-            )
-        return CommandOutcome({"run": projections.run_wire(value), "driving": driving}, receipt)
-
-    async def workflow_cancel(self, workflow_run_id: str, request: WorkflowControlRequest):
-        """Record the user-cancel intent, stop the driver, settle via recovery."""
-
-        run = self._require_run(workflow_run_id)
-        if run.status.terminal:
-            raise ApplicationError(
-                ApplicationErrorCode.INVALID, "a terminal Workflow cannot be cancelled"
-            )
-        if run.status is WorkflowStatus.PAUSED:
-            raise ApplicationError(
-                ApplicationErrorCode.INVALID,
-                "a paused Workflow must be resumed before cancellation",
-            )
-
-        def execute():
-            return (
-                self.context.runtime.transitions.set_pending_user_cancel(workflow_run_id),
-                workflow_run_id,
-            )
-
-        value, receipt = self._idempotent(
-            "workflow_cancel",
-            request.command_id,
-            {"workflow_run_id": workflow_run_id},
-            execute,
-            lambda _existing: self._require_run(workflow_run_id),
-        )
-        await self.context.supervisor.cancel_driver(workflow_run_id)
-        driving = self.context.supervisor.ensure_driver(
-            workflow_run_id, lambda: self._drive_cancel(workflow_run_id)
-        )
-        return CommandOutcome({"run": projections.run_wire(value), "driving": driving}, receipt)
-
-    async def _drive_cancel(self, workflow_run_id: str) -> None:
-        run = self.context.runtime.transitions.get_run(workflow_run_id)
-        if run is None or run.status.terminal:
-            return
-        nodes = self.journal.workflows.list_nodes(self.workspace_id, workflow_run_id)
-        active = any(
-            node.status in (WorkflowStatus.RUNNING, WorkflowStatus.BLOCKED) for node in nodes
-        )
-        if active:
-            # The fixed cancellation mapping: unknown evidence blocks first and
-            # the recorded user-cancel intent owns the terminal transition.
-            await self.context.runtime.scheduler.recover(workflow_run_id)
-        else:
-            self.context.runtime.finalizer.finalize_cancel(workflow_run_id, reason="user_cancelled")
+    def workflow_cancel(self, workflow_run_id: str, request: WorkflowControlRequest):
+        """Acknowledge the durable user-cancel intent and schedule settlement."""
+        value, receipt = self._workflow_control("cancel", workflow_run_id, request)
+        driving = self.context.workflow_controls.wake("cancel", value)
+        return CommandOutcome({"run": self._run_wire(value), "driving": driving}, receipt)
 
     def workflow_rerun(self, workflow_run_id: str, request: WorkflowRerunRequest):
         self._require_run(workflow_run_id)
@@ -473,7 +409,7 @@ class ServerCommands:
             is not None
         )
         application = self.context.management.rerun(
-            workflow_run_id, full=request.full, command_id=command_id
+            workflow_run_id, full=request.full, command_id=command_id, correction=request.correction
         )
         receipt = self.journal.get_application_command_receipt(self.workspace_id, command_id)
         if replayed and receipt is not None:
@@ -481,17 +417,12 @@ class ServerCommands:
                 update={"disposition": ApplicationCommandDisposition.REPLAY}
             )
         if not replayed:
-            self._emit_run_created(application.child, relation="rerun")
-        driving = self.context.supervisor.ensure_driver(
-            application.child.workflow_run_id,
-            lambda: self.context.runtime.scheduler.run(
-                application.child.workflow_run_id, cancelled_is_user=False
-            ),
-        )
+            self.context.workflow_drivers.emit_created(application.child, relation="rerun")
+        driving = self.context.workflow_drivers.reconcile(application.child.workflow_run_id)
         return CommandOutcome(
             {
-                "parent": projections.run_wire(application.parent),
-                "child": projections.run_wire(application.child),
+                "parent": self._run_wire(application.parent),
+                "child": self._run_wire(application.child),
                 "full": application.full,
                 "inherited_node_ids": list(application.inherited_node_ids),
                 "execution_node_ids": list(application.execution_node_ids),
@@ -502,22 +433,24 @@ class ServerCommands:
 
     def workflow_abandon(self, workflow_run_id: str, request: WorkflowAbandonRequest):
         self._require_run(workflow_run_id)
-        value, receipt = self._idempotent(
-            "workflow_abandon",
-            request.command_id,
-            {
-                "workflow_run_id": workflow_run_id,
-                "expected_row_version": request.expected_row_version,
-            },
-            lambda: (
-                self.context.management.abandon(
-                    workflow_run_id, expected_row_version=request.expected_row_version
+        value, receipt = self.journal.transact(
+            lambda _: self._idempotent(
+                "workflow_abandon",
+                request.command_id,
+                {
+                    "workflow_run_id": workflow_run_id,
+                    "expected_row_version": request.expected_row_version,
+                },
+                lambda: (
+                    self.context.management.abandon(
+                        workflow_run_id, expected_row_version=request.expected_row_version
+                    ),
+                    workflow_run_id,
                 ),
-                workflow_run_id,
-            ),
-            lambda _existing: self._require_run(workflow_run_id),
+                lambda _existing: self._require_run(workflow_run_id),
+            )
         )
-        return CommandOutcome({"run": projections.run_wire(value)}, receipt)
+        return CommandOutcome({"run": self._run_wire(value)}, receipt)
 
     # Future graph patches -------------------------------------------------------
 
@@ -528,10 +461,19 @@ class ServerCommands:
         return {"workflow_drafts": [projections.workflow_draft_wire(view) for view in views]}
 
     def get_workflow_draft(self, draft_id: str) -> dict[str, Any]:
+        if self.journal.workflows.drafts.is_plan(self.workspace_id, draft_id):
+            raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Template draft is missing")
         return {"workflow_draft": projections.workflow_draft_wire(self._require_draft(draft_id))}
 
     def workflow_draft_create(self, request: WorkflowDraftCreateRequest) -> CommandOutcome:
-        draft_id = request.draft_id or self.context.api.id_source.new_id("wdraft")
+        draft_id = request.draft_id
+        if draft_id is None and request.command_id is not None:
+            existing = self.journal.get_application_command_receipt(
+                self.workspace_id, request.command_id
+            )
+            if existing is not None and existing.operation == "workflow_draft_create":
+                draft_id = existing.result_id
+        draft_id = draft_id or self.context.api.id_source.new_id("wdraft")
         value, receipt = self._idempotent(
             "workflow_draft_create",
             request.command_id,
@@ -574,6 +516,7 @@ class ServerCommands:
             ),
             lambda _existing: self._require_draft(draft_id),
             result_kind="workflow_draft",
+            sqlite_only=True,
         )
         return CommandOutcome({"workflow_draft": projections.workflow_draft_wire(value)}, receipt)
 
@@ -592,6 +535,7 @@ class ServerCommands:
             ),
             lambda _existing: self._require_draft(draft_id),
             result_kind="workflow_draft",
+            sqlite_only=True,
         )
         return CommandOutcome({"workflow_draft": projections.workflow_draft_wire(value)}, receipt)
 
@@ -610,6 +554,7 @@ class ServerCommands:
             ),
             lambda _existing: self._require_draft(draft_id),
             result_kind="workflow_draft",
+            sqlite_only=True,
         )
         return CommandOutcome({"workflow_draft": projections.workflow_draft_wire(value)}, receipt)
 
@@ -617,24 +562,8 @@ class ServerCommands:
         self, draft_id: str, request: WorkflowDraftRowRequest
     ) -> CommandOutcome:
         command_id = request.command_id or self.context.api.id_source.new_id("cmd")
-        value, receipt = self._idempotent(
-            "workflow_draft_freeze",
-            command_id,
-            {"draft_id": draft_id, "expected_row_version": request.expected_row_version},
-            lambda: (
-                self.context.products.workflow_drafts.freeze(
-                    draft_id,
-                    expected_row_version=request.expected_row_version,
-                    command_id=command_id,
-                ),
-                draft_id,
-            ),
-            lambda _existing: self.context.products.workflow_drafts.freeze(
-                draft_id,
-                expected_row_version=request.expected_row_version,
-                command_id=command_id,
-            ),
-            result_kind="workflow_draft",
+        value = self.context.products.workflow_drafts.freeze(
+            draft_id, expected_row_version=request.expected_row_version, command_id=command_id
         )
         return CommandOutcome(
             {
@@ -643,7 +572,7 @@ class ServerCommands:
                 ),
                 "workflow_revision": value.revision.model_dump(mode="json"),
             },
-            receipt,
+            value.receipt,
         )
 
     # Editable Agent definitions -----------------------------------------------
@@ -730,14 +659,14 @@ class ServerCommands:
                 ),
                 definition_id,
             ),
-            lambda _existing: self.context.runtime.queries.get_agent_definition(definition_id),
+            lambda _: self.context.management.restore_agent_publication(command_id),
             result_kind="agent_definition",
         )
         view = self.context.runtime.queries.get_agent_definition(definition_id)
         return CommandOutcome(
             {
                 "agent_definition": projections.agent_definition_wire(view),
-                "version": value.model_dump(mode="json") if hasattr(value, "model_dump") else None,
+                "version": value.model_dump(mode="json"),
             },
             receipt,
         )
@@ -760,17 +689,20 @@ class ServerCommands:
             "execution_node_ids": list(validation.execution_node_ids),
             "diff": _patch_diff_wire(validation),
             "risk": _patch_risk_wire(validation),
+            **(
+                {"details": TypeAdapter(PatchValidation).dump_python(validation, mode="json")}
+                if request.include_details
+                else {}
+            ),
         }
 
     def patch_save(self, request: PatchCommandRequest) -> CommandOutcome:
         patch = request.patch
-        value, receipt = self._idempotent(
-            "patch_save",
-            request.command_id,
-            {"patch_digest": patch.source.content_hash, "patch_id": patch.workflow_patch_id},
-            lambda: (self.context.management.save_patch(patch), patch.workflow_patch_id),
-            lambda _existing: self.context.management.save_patch(patch),
-            result_kind="workflow_patch",
+        management = self.context.management
+        value, receipt = self.context.runtime.patches.save_command(
+            patch,
+            active_model=management.active_model,
+            command_id=request.command_id or self.context.api.id_source.new_id("cmd"),
         )
         return CommandOutcome(
             {
@@ -780,6 +712,11 @@ class ServerCommands:
                     "past_node_ids": list(value.validation.past_node_ids),
                     "execution_node_ids": list(value.validation.execution_node_ids),
                 },
+                **(
+                    {"details": TypeAdapter(PatchApplication).dump_python(value, mode="json")}
+                    if request.include_details
+                    else {}
+                ),
             },
             receipt,
         )
@@ -826,22 +763,22 @@ class ServerCommands:
                 {"status": "superseded", "superseded_reason": "continued_by_patch"},
             )
             if child is not None:
-                self._emit_run_created(child, relation="continuation")
+                self.context.workflow_drivers.emit_created(child, relation="continuation")
         driving = False
         if child is not None and not child.status.terminal:
-            driving = self.context.supervisor.ensure_driver(
-                child.workflow_run_id,
-                lambda: self.context.runtime.scheduler.run(
-                    child.workflow_run_id, cancelled_is_user=False
-                ),
-            )
+            driving = bool(self.context.workflow_drivers.reconcile(child.workflow_run_id))
         return CommandOutcome(
             {
                 "workflow_patch_id": patch.workflow_patch_id,
                 "workflow_revision_id": value.revision.workflow_revision_id,
                 "parent_run": self._run_wire_by_id(value.parent.workflow_run_id),
-                "child_run": projections.run_wire(child) if child is not None else None,
+                "child_run": self._run_wire(child) if child is not None else None,
                 "driving": driving,
+                **(
+                    {"details": TypeAdapter(PatchApplication).dump_python(value, mode="json")}
+                    if request.include_details
+                    else {}
+                ),
             },
             receipt,
         )
@@ -858,17 +795,12 @@ class ServerCommands:
                 ApplicationErrorCode.NEEDS_RECOVERY, "approval execution is missing"
             )
         decision = request.decision
-        if decision is None:
-            decision = ApprovalDecision.ALLOW_ONCE if request.approved else ApprovalDecision.DENY
-        elif (decision is ApprovalDecision.DENY) == request.approved:
-            raise ApplicationError(
-                ApplicationErrorCode.INVALID,
-                "decision conflicts with the approved flag",
-            )
         approved = decision is not ApprovalDecision.DENY
         granted_scope = None
         if decision is ApprovalDecision.ALLOW_SESSION:
-            if not session_scope_allowed(execution.intent.effect_class, execution.isolation):
+            if not session_scope_allowed(
+                execution.intent.effect_class, execution.isolation, tool_name=execution.tool_name
+            ):
                 raise ApplicationError(
                     ApplicationErrorCode.INVALID,
                     "session-scoped approval is not offered for high-risk operations",
@@ -909,8 +841,8 @@ class ServerCommands:
                 ApplicationErrorCode.CONFLICT, "approval resolution is already in flight"
             )
         try:
-            # Resolution, consume/deny, event and receipt commit together before
-            # a live ToolCycle is released to enter the handler.
+            # Commit the decision before waking the waiter. A live ToolCycle
+            # consumes approval only after re-admitting the handler.
             resolved = self.context.api.resolve_approval(
                 execution,
                 approval,
@@ -945,6 +877,7 @@ class ServerCommands:
         return {
             "protocol_version": 1,
             "workspace_id": self.workspace_id,
+            "workspace_scoped_workflows": getattr(self.context, "workspaces", None) is not None,
             "latest_cursor": self.journal.latest_application_event_cursor(self.workspace_id),
         }
 
@@ -961,14 +894,16 @@ class ServerCommands:
 
         def work(txn) -> dict[str, Any]:
             cursor = txn.latest_application_event_cursor(self.workspace_id)
-            runs = self.journal.workflows.list_runs(self.workspace_id)
+            runs = txn.workflows.snapshot_runs(self.workspace_id)
             return {
                 "cursor": cursor,
-                "workflow_runs": [projections.run_wire(run) for run in runs],
+                "workflow_runs": projections.runs_wire(
+                    runs, journal=txn, workspace_id=self.workspace_id
+                ),
                 "pending_approvals": self._pending_approvals(),
             }
 
-        return self.journal.transact(work)
+        return self.journal.read_snapshot(work)
 
     def list_sessions(
         self, *, cursor: str | None, limit: int, include_execution: bool = True
@@ -1000,15 +935,26 @@ class ServerCommands:
             raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "task is missing")
         return {"task": projections.task_wire(task)}
 
-    def list_runs(self, *, limit: int, after: str | None) -> dict[str, Any]:
-        runs = self.context.runtime.queries.list_runs(limit=limit, after=after)
-        return {"workflow_runs": [projections.run_wire(run) for run in runs]}
+    def list_runs(
+        self, *, limit: int, after: str | None, session_id: str | None = None
+    ) -> dict[str, Any]:
+        if session_id is not None:
+            self.context.chat.require_session(session_id)
+        runs, cursor = self.context.runtime.queries.list_run_page(
+            limit=limit, after=after, session_id=session_id
+        )
+        return {
+            "workflow_runs": projections.runs_wire(
+                runs, journal=self.journal, workspace_id=self.workspace_id
+            ),
+            "next_cursor": cursor,
+        }
 
     def get_run_view(self, workflow_run_id: str) -> dict[str, Any]:
         view = self.context.runtime.queries.get_run_view(workflow_run_id)
         if view is None:
             raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "workflow run is missing")
-        return {"view": projections.run_view_wire(view)}
+        return {"view": projections.run_view_wire(view, journal=self.journal)}
 
     def get_node_view(self, workflow_run_id: str, node_run_id: str) -> dict[str, Any]:
         view = self.context.runtime.queries.get_node_view(node_run_id)
@@ -1051,27 +997,43 @@ class ServerCommands:
                     self.workspace_id, execution.tool_execution_id
                 )
                 if approval is not None:
-                    approvals.append(self._approval_wire(approval, execution))
-        return {"approvals": approvals}
+                    approvals.append((approval, execution))
+        return {"approvals": self._approvals_wire(approvals)}
 
     def _pending_approvals(self) -> list[dict[str, Any]]:
-        pending = []
-        for session in self.journal.list_sessions(self.workspace_id):
-            for execution in self.journal.list_session_executions(
-                self.workspace_id, session.session_id
-            ):
-                if execution.state is not ToolExecutionState.AWAITING_APPROVAL:
-                    continue
-                approval = self.journal.get_approval_for_execution(
-                    self.workspace_id, execution.tool_execution_id
-                )
-                if approval is not None and approval.resolution is ApprovalResolution.PENDING:
-                    pending.append(self._approval_wire(approval, execution))
-        return pending
+        return self._approvals_wire(self.journal.pending_approval_entries(self.workspace_id))
 
     def _approval_wire(self, approval, execution) -> dict[str, Any]:
-        agent_run = self.journal.get_agent_run(self.workspace_id, execution.agent_run_id)
-        return projections.approval_wire(approval, execution, agent_run)
+        (wire,) = self._approvals_wire([(approval, execution)])
+        return wire
+
+    def _approvals_wire(self, entries):
+        if not entries:
+            return []
+        agents = {
+            agent_id: self.journal.get_agent_run(self.workspace_id, agent_id)
+            for agent_id in {execution.agent_run_id for _, execution in entries}
+        }
+        owner_ids = {
+            agent.workflow_ref.workflow_run_id
+            for agent in agents.values()
+            if agent is not None and agent.workflow_ref is not None
+        }
+        owners = self.journal.workflows.runs_for_ids(self.workspace_id, owner_ids)
+        origins = SessionWorkflowOwnership(self.journal, self.workspace_id).origins_for_runs(owners)
+        result = []
+        for approval, execution in entries:
+            agent = agents[execution.agent_run_id]
+            ref = agent.workflow_ref if agent is not None else None
+            result.append(
+                projections.approval_wire(
+                    approval,
+                    execution,
+                    agent,
+                    origin_session_id=origins.get(ref.workflow_run_id) if ref else None,
+                )
+            )
+        return result
 
     # Catalog queries ------------------------------------------------------------
 
@@ -1116,9 +1078,8 @@ class ServerCommands:
         return {"pre_run_summary": projections.pre_run_summary_wire(revision)}
 
     def catalog_providers(self) -> dict[str, Any]:
-        snapshot = self.context.application.provider_service.catalog_snapshot()
-        config = snapshot.config
-        credential_availability = dict(snapshot.credential_availability)
+        service = self.context.application.provider_service
+        config = service.list()
         providers = []
         active_model = config.active_model
         for provider_id, provider in sorted(config.providers.items()):
@@ -1126,7 +1087,7 @@ class ServerCommands:
                 projections.provider_wire(
                     provider_id,
                     provider,
-                    credential_configured=credential_availability[provider_id],
+                    credential_status=service.credential_status(provider_id, provider),
                     active_model=active_model,
                 )
             )

@@ -11,9 +11,7 @@ from typing import Literal
 
 import typer
 
-from morrow.adapters.state.journal import SqliteOperationalJournal
 from morrow.adapters.state.operational import OperationalStore
-from morrow.bootstrap import build_application, build_session_application
 from morrow.core.capabilities import PermissionProfile
 from morrow.core.execution import (
     ApprovalResolution,
@@ -22,8 +20,8 @@ from morrow.core.execution import (
     session_scope_allowed,
 )
 from morrow.core.store import StorageError, StorageErrorCode, StoreOpenMode
-from morrow.server.projections import approval_wire
-from morrow.services.workspace import WorkspaceError
+from morrow.interfaces.cli_support import build_cli_application
+from morrow.interfaces.cli_support import resolve_registered_workspace as _identity
 
 approval_app = typer.Typer(help="审批查看与决议（与 GUI 使用同一应用服务）。")
 
@@ -53,19 +51,9 @@ def _fail(exc) -> None:
     raise typer.Exit(code=2) from None
 
 
-def _identity(application, workspace_id, directory):
-    if workspace_id is not None:
-        identity = application.workspace_service.get(workspace_id)
-        if identity is None:
-            raise WorkspaceError("workspace is not registered")
-        return identity
-    resolution = application.workspace_service.resolve(directory)
-    if resolution.status == "candidate":
-        raise WorkspaceError("workspace is not registered; confirm it first or use --workspace-id")
-    return resolution.identity
-
-
 def _open_journal(application, *, write: bool):
+    from morrow.adapters.state.journal import SqliteOperationalJournal
+
     store = OperationalStore(application.data_root.root)
     mode = StoreOpenMode.READ_WRITE if write else StoreOpenMode.READ_ONLY
     try:
@@ -79,6 +67,8 @@ def _open_journal(application, *, write: bool):
 
 
 def _list_approvals(journal, workspace_id: str, *, pending_only: bool, limit: int) -> list[dict]:
+    from morrow.server.projections import approval_wire
+
     rows = []
     # Sessions and executions are both ascending by creation time; walk them
     # newest-first so hitting the limit stops traversal early.
@@ -114,7 +104,7 @@ def approval_list(
 
     handle = None
     try:
-        application = build_application(state_root=state_root)
+        application = build_cli_application(state_root=state_root)
         identity = _identity(application, workspace_id, directory)
         handle, journal = _open_journal(application, write=False)
         _echo(
@@ -146,11 +136,12 @@ def approval_resolve(
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ):
     """Resolve a pending approval durably; a live owner observes the committed decision."""
+    from morrow.bootstrap import build_session_application
 
     products = None
     handle = None
     try:
-        application = build_application(state_root=state_root)
+        application = build_cli_application(state_root=state_root)
         identity = _identity(application, workspace_id, directory)
         handle, journal = _open_journal(application, write=False)
         approval = journal.get_approval(identity.workspace_id, approval_id)
@@ -165,7 +156,9 @@ def approval_resolve(
         approved = decision != "deny"
         granted_scope = None
         if decision == "allow-session":
-            if not session_scope_allowed(execution.intent.effect_class, execution.isolation):
+            if not session_scope_allowed(
+                execution.intent.effect_class, execution.isolation, tool_name=execution.tool_name
+            ):
                 raise ValueError("session-scoped approval is not offered for high-risk operations")
             granted_scope = session_granted_scope(approval.requested_scope)
 

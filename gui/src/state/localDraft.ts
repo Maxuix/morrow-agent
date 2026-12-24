@@ -9,6 +9,25 @@ export function isLocalDraft(sessionId: string | null | undefined): boolean {
   return sessionId?.startsWith(LOCAL_DRAFT_PREFIX) === true
 }
 
+export function draftPlanKey(workspace: string, session: string): string {
+  return `morrow.first-plan.${workspace}.${session}`
+}
+
+export function pendingPlanningDraft(
+  workspace: string,
+  session: string,
+  storage?: Pick<Storage, 'getItem'> | null,
+): string | null {
+  try {
+    const store = storage === undefined
+      ? (typeof sessionStorage === 'undefined' ? null : sessionStorage)
+      : storage
+    if (!store) return null
+    const value = JSON.parse(store.getItem(draftPlanKey(workspace, session)) ?? 'null')
+    return typeof value?.draftId === 'string' && isLocalDraft(value.draftId) ? value.draftId : null
+  } catch { return null }
+}
+
 /** Generate an id used only to scope the draft while it lives in the UI. */
 export function newLocalDraftId(): string {
   const uuid = globalThis.crypto?.randomUUID?.()

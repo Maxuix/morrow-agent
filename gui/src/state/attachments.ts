@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import type { ApiClient } from '../api/client'
 import { fileMediaType, type AttachmentLimits, type AttachmentRef, type AttachmentWire } from '../api/attachments'
 import { commandId } from '../views/lib/editor'
+import { createBrowserSafeStorage } from './storage'
 
-export interface AttachmentDraft {key: string; name: string; row?: AttachmentWire; error?: string; busy?: boolean}
+export interface AttachmentDraft {key: string; name: string; row?: AttachmentWire; error?: string; checkError?: string; busy?: boolean}
 const storageKey = 'morrow.attachments.v1'
 export class AttachmentDraftStorage {
   constructor(private storage: Pick<Storage,'getItem'|'setItem'>) {}
@@ -24,8 +25,19 @@ export class AttachmentDraftStorage {
   }
 }
 
-export function useAttachments(client: ApiClient, workspace: string, session: string, limits?: AttachmentLimits) {
-  const storage = useRef(new AttachmentDraftStorage(sessionStorage))
+export function attachmentsCompatible(entries: AttachmentDraft[], imageSupported: boolean) {
+  return imageSupported || !entries.some(item =>
+    item.row?.representation?.parts.some(part => part.media_type.startsWith('image/')))
+}
+
+export function useAttachments(
+  client: ApiClient,
+  workspace: string,
+  session: string,
+  limits?: AttachmentLimits,
+  storageOverride?: Pick<Storage, 'getItem' | 'setItem'>,
+) {
+  const storage = useRef(new AttachmentDraftStorage(storageOverride ?? createBrowserSafeStorage('session')))
   const [entries,setEntries] = useState<AttachmentDraft[]>(() => storage.current.read(workspace,session))
   const [error,setError] = useState('')
   const current = useRef(entries); const alive = useRef(true); const files = useRef(new Map<string,File>())
@@ -36,18 +48,29 @@ export function useAttachments(client: ApiClient, workspace: string, session: st
   }
   const update = (key:string, patch:Partial<AttachmentDraft>) => change(all=>all.map(item=>item.key===key?{...item,...patch}:item))
   useEffect(() => {
+    let cancelled = false
     alive.current=true; let timer: ReturnType<typeof setTimeout>
+    let cycle = 0
     const poll=async()=>{
       for(const item of current.current){
+        if(cancelled)return
         if(!item.row || item.busy)continue
-        try {const row=await client.attachment(workspace,session,item.row.attachment_id); if(!alive.current)return
-          if(row.state==='released')change(all=>all.filter(e=>e.key!==item.key))
-          else if(row.revision!==item.row.revision)update(item.key,{row,error:undefined})
-        } catch(e) {if(alive.current)update(item.key,{error:(e as Error).message})}
+        // Keep parsing and retry checks responsive, but recheck stable files less often.
+        if(cycle % 30 && !item.checkError && ['ready','submitted'].includes(item.row.state))continue
+        try {const row=await client.attachment(workspace,session,item.row.attachment_id); if(cancelled)return
+          const latest=current.current.find(e=>e.key===item.key)
+          if(!latest || latest.busy || latest.row?.revision!==item.row.revision)continue
+          if(row.state==='released'){files.current.delete(item.key);change(all=>all.filter(e=>e.key!==item.key))}
+          else if(row.revision>item.row.revision)update(item.key,{row,error:undefined,checkError:undefined})
+          else if(latest.checkError)update(item.key,{checkError:undefined})
+        } catch(e) {
+          if(!cancelled && current.current.includes(item))update(item.key,{checkError:(e as Error).message})
+        }
       }
-      if(alive.current)timer=setTimeout(()=>void poll(),1000)
+      cycle++
+      if(!cancelled)timer=setTimeout(()=>void poll(),1000)
     }
-    void poll(); return()=>{alive.current=false;clearTimeout(timer)}
+    void poll(); return()=>{cancelled=true;alive.current=false;clearTimeout(timer)}
   },[client,workspace,session])
   const run = async (key:string, file:File) => {
     files.current.set(key,file); update(key,{busy:true,error:undefined})
@@ -83,10 +106,12 @@ export function useAttachments(client: ApiClient, workspace: string, session: st
   }
   const consume=(references:AttachmentRef[]=[])=>{
     const ids=new Set(references.map(r=>r.attachment_id))
+    for(const item of current.current)if(item.row && ids.has(item.row.attachment_id))files.current.delete(item.key)
     change(all=>all.filter(i=>!i.row || !ids.has(i.row.attachment_id)))
   }
   return {entries,error,add,reference,remove,consume,
+    reload:()=>{const next=storage.current.read(workspace,session);current.current=next;if(alive.current)setEntries(next)},
     retry:(key:string,file?:File)=>{const selected=file??files.current.get(key);if(selected)void run(key,selected);else setError('请重新选择原文件以重试上传。')},
     references:entries.flatMap(i=>i.row?.reference?[i.row.reference]:[]),
-    ready:entries.every(i=>!i.busy&&!i.error&&i.row&&['ready','submitted'].includes(i.row.state))}
+    ready:entries.every(i=>!i.busy&&!i.error&&!i.checkError&&i.row&&['ready','submitted'].includes(i.row.state))}
 }

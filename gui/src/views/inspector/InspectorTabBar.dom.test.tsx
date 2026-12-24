@@ -97,14 +97,14 @@ describe('InspectorTabBar', () => {
     expect(document.activeElement).toBe(replacement)
   })
 
-  it('closing the last tab moves focus to the add button', async () => {
+  it('closing the last tab moves focus to the switch button', async () => {
     const user = userEvent.setup()
     for (const name of ['上下文', '计划与工作流', '终端输出']) {
       screen.getByRole('tab', { name }).focus()
       await user.keyboard('{Delete}')
     }
     expect(screen.queryAllByRole('tab')).toEqual([])
-    expect(document.activeElement).toBe(screen.getByRole('button', { name: '添加执行工具' }))
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '切换面板' }))
   })
 
   it('closing an inactive tab via its close button keeps the active tab', async () => {
@@ -112,5 +112,29 @@ describe('InspectorTabBar', () => {
     await user.click(screen.getByRole('button', { name: '关闭上下文' }))
     expect(screen.queryByRole('tab', { name: '上下文' })).toBeNull()
     expect(screen.getByRole('tab', { name: '终端输出' }).getAttribute('aria-selected')).toBe('true')
+  })
+
+  it('opens all seven tabs without duplicates, jumps via switcher menu, and scrolls active tab into view', async () => {
+    const user = userEvent.setup()
+    const scrollCalls: string[] = []
+    const origScrollIntoView = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = function (this: Element) {
+      scrollCalls.push(this.id)
+    }
+    try {
+      for (const label of ['任务与产物', '代码变更', '文件', '学习审阅']) {
+        await user.click(screen.getByRole('button', { name: '切换面板' }))
+        await user.click(screen.getByRole('menuitem', { name: new RegExp(label) }))
+      }
+      expect(screen.getAllByRole('tab')).toHaveLength(7)
+      scrollCalls.length = 0
+      await user.click(screen.getByRole('button', { name: '切换面板' }))
+      await user.click(screen.getByRole('menuitem', { name: /上下文/ }))
+      expect(screen.getAllByRole('tab')).toHaveLength(7)
+      expect(screen.getByRole('tab', { name: '上下文' }).getAttribute('aria-selected')).toBe('true')
+      expect(scrollCalls).toContain('inspector-tab-context')
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView
+    }
   })
 })

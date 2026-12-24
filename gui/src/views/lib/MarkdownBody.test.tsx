@@ -1,4 +1,6 @@
-import { expect, it } from 'vitest'
+// @vitest-environment jsdom
+import { cleanup, render, waitFor } from '@testing-library/react'
+import { afterEach, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { resolveDocumentHref } from './inlineLinks'
 import { MarkdownBody } from './MarkdownBody'
@@ -38,4 +40,30 @@ it('leaves absolute, fragment, scheme and escaping references untouched', () => 
   expect(resolveDocumentHref('docs', '../../escape.md')).toBe('../../escape.md')
   expect(resolveDocumentHref(undefined, 'a.md')).toBe('a.md')
   expect(resolveDocumentHref('docs', './sub/./b.md')).toBe('docs/sub/b.md')
+})
+
+afterEach(cleanup)
+
+it('keeps a highlighted code node mounted across streaming appends', async () => {
+  const fence = '```js\nconst answer = 1\n```'
+  const view = render(<MarkdownBody text={fence} />)
+  const code = view.container.querySelector('.chat-code code')!
+  await waitFor(() => expect(code.querySelector('.tok-keyword')?.textContent).toBe('const'))
+  for (const suffix of ['\n\n下', '\n\n下一段 **正文**']) {
+    view.rerender(<MarkdownBody text={fence + suffix} />)
+    expect(view.container.querySelector('.chat-code code')).toBe(code)
+    expect(code.querySelector('.tok-keyword')?.textContent).toBe('const')
+  }
+})
+
+it('highlights the current code and language immediately once the module is loaded', async () => {
+  const view = render(<MarkdownBody text={'```js\nconst before = 1\n```'} />)
+  await waitFor(() => expect(view.container.querySelector('.tok-keyword')?.textContent).toBe('const'))
+  view.rerender(<MarkdownBody text={'```py\nreturn after\n```'} />)
+  const code = view.container.querySelector('.chat-code code')!
+  expect(code.textContent).toBe('return after')
+  expect(code.querySelector('.tok-keyword')?.textContent).toBe('return')
+  view.rerender(<MarkdownBody text={'```text\nreturn after\n```'} />)
+  expect(code.textContent).toBe('return after')
+  expect(code.querySelector('.tok-keyword')).toBeNull()
 })

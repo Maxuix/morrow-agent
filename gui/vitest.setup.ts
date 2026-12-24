@@ -24,3 +24,7 @@ if (typeof Element !== 'undefined') {
   Element.prototype.getClientRects = () => [] as unknown as DOMRectList
   Element.prototype.getBoundingClientRect = () => emptyRect
 }
+if (typeof HTMLDialogElement !== 'undefined' && !HTMLDialogElement.prototype.showModal) {
+  HTMLDialogElement.prototype.showModal = function () { this.open = true }
+  HTMLDialogElement.prototype.close = function () { this.open = false }
+}

@@ -40,8 +40,8 @@ class InboxAdminRequest(CommandRequest):
     action: Literal["review", "retry", "run_pending", "accept_many"]
     target: str | None = Field(default=None, max_length=128)
     limit: int = Field(default=100, ge=1, le=500)
-    proposal_ids: tuple[str, ...] = Field(default=(), max_length=64)
-    expected_row_versions: dict[str, int] = Field(default_factory=dict, max_length=64)
+    proposal_ids: tuple[str, ...] = Field(default=(), max_length=8)
+    expected_row_versions: dict[str, int] = Field(default_factory=dict, max_length=8)
     expected_document_revision: int | None = Field(default=None, ge=0)
 
 
@@ -54,7 +54,7 @@ def required(value):
 def query_knowledge(api, kind, q: KnowledgeQuery):
     page = {"cursor": q.cursor, "limit": q.limit}
     if kind == "learning-status":
-        value = api.learning_status()
+        value = api.learning.status(expire_due=False)
     elif kind == "reviews":
         value = (
             required(api.get_learning_review_view(q.identity))
@@ -65,12 +65,35 @@ def query_knowledge(api, kind, q: KnowledgeQuery):
         )
     elif kind == "candidates":
         value = (
-            required(api.get_learning_candidate_view(q.identity))
+            required(api.learning.get_candidate(q.identity, expire_due=False))
             if q.identity
             else api.list_learning_candidate_views(
-                status=q.status, candidate_type=q.candidate_type, **page
+                status=q.status, candidate_type=q.candidate_type, expire_due=False, **page
             )
         )
+        wire = management_wire(value)
+        if q.identity:
+            candidate = value.candidate
+            wire["expired"] = candidate.status == "proposed" and candidate.expires_at <= api.clock()
+            if candidate.candidate_type == "skill_candidate" and candidate.status in {
+                "accepted",
+                "edited_and_accepted",
+            }:
+                draft = api.journal.get_skill_draft_by_candidate(
+                    api.workspace_id, candidate.candidate_id
+                )
+                wire["skill_draft_status"] = draft.status.value if draft else "not_created"
+                wire["published_version_id"] = draft.accepted_version_id if draft else None
+        else:
+            tasks = {}
+            for row in wire["items"]:
+                review_id = row.get("origin_review_id")
+                if review_id:
+                    if review_id not in tasks:
+                        review = api.journal.get_learning_review(api.workspace_id, review_id)
+                        tasks[review_id] = review.task_run_id if review else None
+                    row["task_run_id"] = tasks[review_id]
+        return wire
     elif kind in {"promotions", "activations"}:
         activations = kind == "activations"
         exclude = {"inverse_command_json" if activations else "prepared_change_json"}
@@ -114,7 +137,7 @@ def query_knowledge(api, kind, q: KnowledgeQuery):
         value = api.preview_preference_proposal(required(q.identity), edit=q.statement)
     elif kind == "knowledge":
         value = (
-            required(api.get_project_knowledge(q.identity, revision=q.revision))
+            required(api.get_project_knowledge(q.identity, revision=q.revision, cursor=q.cursor))
             if q.identity
             else api.list_project_knowledge(
                 status=q.status, category=q.category, include_deleted=q.include_deleted, **page

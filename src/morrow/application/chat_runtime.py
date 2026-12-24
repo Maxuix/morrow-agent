@@ -14,14 +14,19 @@ MAX_RUNTIME_HISTORY_BYTES = 16 * 1024 * 1024
 class SessionRuntimeManager:
     """One live log/committer per Session, all on the Core owner loop."""
 
-    def __init__(self, *, workspace_id, api, factory, execution_lock, history_bytes=None):
+    def __init__(
+        self, *, workspace_id, api, factory, execution_lock, history_bytes=None, prepare_model=None
+    ):
         self.workspace_id = workspace_id
         self.api = api
         self.factory = factory
+        self.prepare_model = prepare_model
         self.history_bytes = history_bytes
         self.execution_lock = execution_lock
         self.recovery_lock = execution_lock
         self.runtimes = OrderedDict()
+        self.providers = {}
+        self.close_provider = None
         self.drivers = {}
 
     def require_session(self, session_id):
@@ -30,7 +35,20 @@ class SessionRuntimeManager:
             raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Session is missing")
         return session
 
-    def runtime(self, session_id, model=None):
+    async def runtime_async(self, session_id, model=None):
+        self.require_session(session_id)
+        if session_id in self.runtimes or self.prepare_model is None:
+            return self.runtime(session_id, model)
+        try:
+            prepared = await self.prepare_model(model)
+        except ValueError:
+            raise ApplicationError(
+                ApplicationErrorCode.UNAVAILABLE, "Session model settings unavailable"
+            ) from None
+        # Recheck session and cache after yielding, before constructing any SDK client.
+        return self.runtime(session_id, model, prepared=prepared)
+
+    def runtime(self, session_id, model=None, *, prepared=None):
         self.require_session(session_id)
         if (
             self.history_bytes is not None
@@ -58,10 +76,20 @@ class SessionRuntimeManager:
             if idle is None:
                 raise ApplicationError(ApplicationErrorCode.BUSY, "Session runtime cache is busy")
             # No store close: all committers share the Core-owned handle.
-            del self.runtimes[idle]
-        runtime = self.factory(session_id, model)
+            self.discard_runtime(idle)
+        runtime = self.factory(session_id, model, prepared=prepared)
         self.runtimes[session_id] = runtime
         return runtime
+
+    def discard_runtime(self, session_id):
+        self.runtimes.pop(session_id, None)
+        provider = self.providers.pop(session_id, None)
+        if provider is not None and self.close_provider is not None:
+            self.close_provider(provider)
+
+    def clear_runtimes(self):
+        for sid in tuple(self.runtimes):
+            self.discard_runtime(sid)
 
     def ensure_driver(self, session_id, factory, *, per_run_gate=False):
         self.require_session(session_id)
@@ -96,4 +124,4 @@ class SessionRuntimeManager:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self.drivers.clear()
-        self.runtimes.clear()
+        self.clear_runtimes()

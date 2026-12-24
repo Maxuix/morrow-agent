@@ -10,6 +10,10 @@
  */
 
 export type InspectorKind = 'context' | 'workflow' | 'changes' | 'artifacts' | 'terminal' | 'learning' | 'file'
+export const EVIDENCE_TABS: readonly InspectorKind[] = ['artifacts', 'terminal', 'changes']
+export const isEvidenceTab = (kind: InspectorKind) => EVIDENCE_TABS.includes(kind)
+export const isEvidencePinned = (target: InspectorTarget | undefined): boolean =>
+  Boolean(target?.taskRunId || target?.workflowRunId || target?.nodeRunId)
 export const INSPECTOR_KINDS: readonly InspectorKind[] = [
   'context',
   'workflow',
@@ -24,6 +28,7 @@ export const INSPECTOR_KINDS: readonly InspectorKind[] = [
 export interface InspectorTarget {
   taskRunId?: string
   workflowRunId?: string
+  workflowDraftId?: string
   agentRunId?: string
   nodeRunId?: string
   artifactId?: string
@@ -98,6 +103,7 @@ export type InspectorAction =
   | { type: 'open'; kind: InspectorKind; target?: InspectorTarget }
   | { type: 'close'; kind: InspectorKind }
   | { type: 'activate'; kind: InspectorKind }
+  | { type: 'clearEvidenceTargets' }
   | { type: 'setVisible'; visible: boolean }
   | { type: 'setSize'; size: 'normal' | 'expanded' }
   | { type: 'setWidth'; width: number }
@@ -114,12 +120,22 @@ export function inspectorReducer(state: InspectorSessionState, action: Inspector
       if (exists && action.target === undefined && state.activeTab === action.kind && state.visible) {
         return state
       }
+      const tabs = exists ? state.tabs : [...state.tabs, action.kind]
+      const targets = { ...state.targets }
+      if (isEvidenceTab(action.kind)) {
+        const target = action.target ?? EVIDENCE_TABS.map(kind => targets[kind]).find(Boolean)
+        if (target) {
+          for (const kind of tabs.filter(isEvidenceTab)) targets[kind] = target
+        }
+      } else if (action.target !== undefined) {
+        targets[action.kind] = action.target
+      }
       return {
         ...state,
         visible: true,
-        tabs: exists ? state.tabs : [...state.tabs, action.kind],
+        tabs,
         activeTab: action.kind,
-        targets: action.target === undefined ? state.targets : { ...state.targets, [action.kind]: action.target },
+        targets,
       }
     }
     case 'close': {
@@ -140,6 +156,12 @@ export function inspectorReducer(state: InspectorSessionState, action: Inspector
       if (!state.tabs.includes(action.kind) || state.activeTab === action.kind) return state
       return { ...state, activeTab: action.kind }
     }
+    case 'clearEvidenceTargets': {
+      if (!EVIDENCE_TABS.some(kind => state.targets[kind] !== undefined)) return state
+      const targets = { ...state.targets }
+      for (const kind of EVIDENCE_TABS) delete targets[kind]
+      return { ...state, targets }
+    }
     case 'setVisible':
       return state.visible === action.visible ? state : { ...state, visible: action.visible }
     case 'setSize':
@@ -152,6 +174,7 @@ export function inspectorReducer(state: InspectorSessionState, action: Inspector
 const TARGET_KEYS = [
   'taskRunId',
   'workflowRunId',
+  'workflowDraftId',
   'agentRunId',
   'nodeRunId',
   'artifactId',
@@ -229,19 +252,37 @@ export interface InspectorStoreOptions {
 
 /** 内存 scope 缓存上限；sessionStorage 仍是恢复来源，淘汰不丢状态。 */
 const MAX_CACHED_SCOPES = 50
+function boundedSet<V>(map: Map<string, V>, key: string, value: V) {
+  if (!map.has(key) && map.size >= MAX_CACHED_SCOPES) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+  map.set(key, value)
+}
 
 export class InspectorStore {
   private state: InspectorSessionState = createInspectorState()
   private scope: InspectorScope | null = null
   private scopes = new Map<string, InspectorSessionState>()
-  private storageWarning: string | null = null
+  private scopeWarnings = new Map<string, string>()
+  private globalStorageWarning: string | null = null
+  private evidenceEpoch = 0
   private listeners = new Set<() => void>()
   private readonly storage: Pick<Storage, 'getItem' | 'setItem'> | null
   /** 面板内部的离开确认（文件草稿）；未注册时所有切换都直接提交。 */
   private leaveConfirm: (() => Promise<boolean>) | null = null
 
   constructor(options: InspectorStoreOptions = {}) {
-    this.storage = options.storage ?? (typeof sessionStorage === 'undefined' ? null : sessionStorage)
+    if (options.storage !== undefined) {
+      this.storage = options.storage
+    } else {
+      try {
+        this.storage = typeof sessionStorage === 'undefined' ? null : sessionStorage
+      } catch {
+        this.storage = null
+        this.globalStorageWarning = '浏览器会话存储不可用；执行面板布局仅保留在内存中。'
+      }
+    }
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -252,8 +293,12 @@ export class InspectorStore {
   }
 
   getState = (): InspectorSessionState => this.state
-  /** 存储损坏/超额时的提示；展示层只播报，不阻断聊天。 */
-  getStorageWarning = (): string | null => this.storageWarning
+  getScope = (): InspectorScope | null => this.scope
+  getEvidenceEpoch = (): number => this.evidenceEpoch
+  /** 存储损坏/超额时的提示（按当前工作区+会话隔离）；展示层只播报，不阻断聊天。 */
+  getStorageWarning = (): string | null =>
+    this.globalStorageWarning ??
+    (this.scope ? this.scopeWarnings.get(inspectorStorageKey(this.scope)) ?? null : null)
 
   /** 切换 workspace/session：原 scope 状态留在内存缓存与 sessionStorage。 */
   setScope(scope: InspectorScope | null) {
@@ -262,6 +307,20 @@ export class InspectorStore {
     if (nextKey === currentKey) return
     this.scope = scope
     this.state = scope ? this.load(scope) : createInspectorState()
+    this.notify()
+  }
+
+  /** 一次清除三个证据页签的显式目标，并递增复位代次以清理旧选区与确认状态。 */
+  clearEvidenceTargets() {
+    this.evidenceEpoch += 1
+    const next = inspectorReducer(this.state, { type: 'clearEvidenceTargets' })
+    if (next !== this.state) {
+      this.state = next
+      this.persist()
+    } else {
+      // 无显式目标时也发布新快照引用，确保 useSyncExternalStore 重渲染并激活读取；但不重复写存储。
+      this.state = { ...this.state }
+    }
     this.notify()
   }
 
@@ -285,6 +344,11 @@ export class InspectorStore {
   private mayLeave(): true | Promise<boolean> {
     if (this.leaveConfirm === null) return true
     return this.leaveConfirm()
+  }
+
+  /** 供外层工作区离开保护复用面板内的未保存文件确认处理器。 */
+  confirmDirtyLeave(): Promise<boolean> {
+    return Promise.resolve(this.mayLeave())
   }
 
   /** 打开“文件”标签并选中一个文件；重复打开同一文件不重复加载。 */
@@ -346,6 +410,31 @@ export class InspectorStore {
     this.dispatch({ type: 'setWidth', width: Math.round(width) })
   }
 
+  /** 拖动过程中仅更新内存宽度，不写会话存储。 */
+  setWidthTransient(width: number) {
+    const next = inspectorReducer(this.state, { type: 'setWidth', width: Math.round(width) })
+    if (next === this.state) return
+    this.state = next
+    if (this.scope) boundedSet(this.scopes, inspectorStorageKey(this.scope), next)
+    this.notify()
+  }
+
+  /** 拖动结束时把最终有效宽度一次性持久化到开始拖动时绑定的 scope。 */
+  commitWidth(width: number, targetScope?: InspectorScope | null) {
+    const rounded = Math.round(width)
+    if (!Number.isFinite(rounded) || rounded < 280) return
+    const bound = targetScope !== undefined ? targetScope : this.scope
+    const boundKey = bound ? inspectorStorageKey(bound) : null
+    if (boundKey && boundKey === (this.scope ? inspectorStorageKey(this.scope) : null)) {
+      this.state = inspectorReducer(this.state, { type: 'setWidth', width: rounded })
+      this.persist(bound, this.state)
+      this.notify()
+    } else if (bound && boundKey) {
+      const base = this.scopes.get(boundKey) ?? this.load(bound)
+      this.persist(bound, inspectorReducer(base, { type: 'setWidth', width: rounded }))
+    }
+  }
+
   private dispatch(action: InspectorAction) {
     const next = inspectorReducer(this.state, action)
     if (next === this.state) return
@@ -362,38 +451,45 @@ export class InspectorStore {
     const key = inspectorStorageKey(scope)
     const memory = this.scopes.get(key)
     if (memory) return memory
-    if (!this.storage) return createInspectorState()
+    if (!this.storage) {
+      this.scopeWarnings.delete(key)
+      return createInspectorState()
+    }
     let raw: string | null = null
     try {
       raw = this.storage.getItem(key)
     } catch {
+      boundedSet(this.scopeWarnings, key, '浏览器会话存储不可用；执行面板布局仅保留在内存中。')
       return createInspectorState()
     }
-    if (raw === null) return createInspectorState()
+    if (raw === null) {
+      this.scopeWarnings.delete(key)
+      return createInspectorState()
+    }
     try {
       const parsed = sanitizeInspectorState(JSON.parse(raw))
-      if (parsed !== null) return parsed
+      if (parsed !== null) {
+        this.scopeWarnings.delete(key)
+        boundedSet(this.scopes, key, parsed)
+        return parsed
+      }
     } catch {
       // fall through to the reset notice
     }
-    this.storageWarning = '执行面板的本地状态已损坏，已重置为默认布局；会话内容不受影响。'
+    boundedSet(this.scopeWarnings, key, '执行面板的本地状态已损坏，已重置为默认布局；会话内容不受影响。')
     return createInspectorState()
   }
 
-  private persist() {
-    if (!this.scope) return
-    const key = inspectorStorageKey(this.scope)
-    if (!this.scopes.has(key) && this.scopes.size >= MAX_CACHED_SCOPES) {
-      const oldest = this.scopes.keys().next().value
-      if (oldest !== undefined) this.scopes.delete(oldest)
-    }
-    this.scopes.set(key, this.state)
+  private persist(targetScope: InspectorScope | null = this.scope, targetState: InspectorSessionState = this.state) {
+    if (!targetScope) return
+    const key = inspectorStorageKey(targetScope)
+    boundedSet(this.scopes, key, targetState)
     if (!this.storage) return
     try {
-      this.storage.setItem(key, JSON.stringify(this.state))
-      this.storageWarning = null
+      this.storage.setItem(key, JSON.stringify(targetState))
+      this.scopeWarnings.delete(key)
     } catch {
-      this.storageWarning = '执行面板状态无法写入会话存储；本次布局仅保留在内存中。'
+      boundedSet(this.scopeWarnings, key, '执行面板状态无法写入会话存储；本次布局仅保留在内存中。')
     }
   }
 }

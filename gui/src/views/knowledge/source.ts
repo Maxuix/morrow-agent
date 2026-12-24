@@ -14,7 +14,7 @@ export interface CandidateSourceFields {
 }
 
 export function isCandidateSourceKnown(row: CandidateSourceFields): boolean {
-  if (row.session_id || row.task_run_id || row.source_id) return true
+  if (row.origin_review_id || row.session_id || row.task_run_id || row.source_id) return true
   return Boolean(row.evidence?.some(item => item.source_id))
 }
 
@@ -23,5 +23,6 @@ export function candidateSourceLabel(row: CandidateSourceFields): string {
   const kind = row.source_kind || row.evidence?.find(item => item.source_kind)?.source_kind
   if (row.session_id) return kind ? `来源已知 · 会话 · ${kind}` : '来源已知 · 会话'
   if (row.task_run_id) return kind ? `来源已知 · 任务 · ${kind}` : '来源已知 · 任务'
+  if (row.origin_review_id) return '来源已知 · 审阅 ' + row.origin_review_id
   return kind ? `来源已知 · ${kind}` : '来源已知'
 }

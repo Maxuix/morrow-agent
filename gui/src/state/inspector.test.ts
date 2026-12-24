@@ -34,6 +34,18 @@ describe('inspectorReducer', () => {
     expect(again.targets.context).toEqual({ taskRunId: 'tr_1' })
   })
 
+  it('keeps the selected workflow across the three evidence tabs', () => {
+    let state = open(createInspectorState(), 'changes')
+    state = inspectorReducer(state, { type: 'open', kind: 'artifacts', target: { workflowRunId: 'wr_1' } })
+    state = open(state, 'terminal')
+    expect(state.targets.changes).toEqual({ workflowRunId: 'wr_1' })
+    expect(state.targets.terminal).toEqual({ workflowRunId: 'wr_1' })
+    state = inspectorReducer(state, { type: 'open', kind: 'changes', target: { taskRunId: 'tr_2' } })
+    expect(state.targets.artifacts).toEqual({ taskRunId: 'tr_2' })
+    expect(state.targets.terminal).toEqual({ taskRunId: 'tr_2' })
+    expect(state.targets.workflow).toBeUndefined()
+  })
+
   it('holds at most one tab per kind across all six tools', () => {
     let state = createInspectorState()
     for (const kind of ['context', 'workflow', 'artifacts', 'terminal', 'learning', 'file', 'context', 'terminal'] as const) {
@@ -265,5 +277,78 @@ describe('expandedClampNote', () => {
 
   it('explains the compact fallback when the width is below the threshold', () => {
     expect(expandedClampNote('expanded', { mode: 'compact', width: 620 })).toContain('紧凑')
+  })
+})
+
+describe('M08-01 and M08-06 InspectorStore behavior', () => {
+  it('clears all three evidence targets on return-to-latest without leaking across sessions', () => {
+    const store = new InspectorStore({ storage: null })
+    store.setScope({ workspaceId: 'ws_1', sessionId: 'se_1' })
+    store.openInspectorTab('workflow', { workflowRunId: 'wr_keep' })
+    store.openInspectorTab('artifacts', { taskRunId: 'task_1' })
+    store.openInspectorTab('terminal')
+    store.openInspectorTab('changes')
+    const beforeEpoch = store.getEvidenceEpoch()
+    store.clearEvidenceTargets()
+    expect(store.getEvidenceEpoch()).toBe(beforeEpoch + 1)
+    expect(store.getState().targets.artifacts).toBeUndefined()
+    expect(store.getState().targets.terminal).toBeUndefined()
+    expect(store.getState().targets.changes).toBeUndefined()
+    expect(store.getState().targets.workflow).toEqual({ workflowRunId: 'wr_keep' })
+
+    // Switching sessions never inherits explicit targets
+    store.openInspectorTab('artifacts', { taskRunId: 'task_se1' })
+    store.setScope({ workspaceId: 'ws_1', sessionId: 'se_2' })
+    expect(store.getState().targets).toEqual({})
+  })
+
+  it('isolates corruption and quota warnings per scope and persists transient drag widths once', () => {
+    const raw = new Map<string, string>([['morrow.inspector.v1.ws_1.se_corrupt', '{bad-json']])
+    let failWrites = false
+    let writes = 0
+    const storage = {
+      getItem: (key: string) => raw.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (failWrites) throw new Error('QuotaExceededError')
+        writes += 1
+        raw.set(key, value)
+      },
+    }
+    const store = new InspectorStore({ storage })
+    const scopeA = { workspaceId: 'ws_1', sessionId: 'se_corrupt' }
+    const scopeB = { workspaceId: 'ws_1', sessionId: 'se_healthy' }
+
+    store.setScope(scopeA)
+    expect(store.getStorageWarning()).toContain('损坏')
+
+    store.setScope(scopeB)
+    expect(store.getStorageWarning()).toBeNull()
+
+    store.setScope(scopeA)
+    expect(store.getStorageWarning()).toContain('损坏')
+
+    // Repair A via write
+    store.openInspectorTab('context')
+    expect(store.getStorageWarning()).toBeNull()
+
+    // Quota failure scoped to B; switching to A has no warning, returning to B retains warning until repaired
+    failWrites = true
+    store.setScope(scopeB)
+    store.openInspectorTab('context')
+    expect(store.getStorageWarning()).toContain('无法写入')
+    store.setScope(scopeA)
+    expect(store.getStorageWarning()).toBeNull()
+    store.setScope(scopeB)
+    expect(store.getStorageWarning()).toContain('无法写入')
+
+    failWrites = false
+    writes = 0
+    store.setWidthTransient(450)
+    store.setWidthTransient(480)
+    expect(writes).toBe(0)
+    store.commitWidth(480, scopeB)
+    expect(writes).toBe(1)
+    expect(store.getStorageWarning()).toBeNull()
+    expect(JSON.parse(raw.get('morrow.inspector.v1.ws_1.se_healthy')!).width).toBe(480)
   })
 })

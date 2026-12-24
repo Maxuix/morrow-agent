@@ -1,11 +1,12 @@
-import { Suspense, lazy } from 'react'
+import { retryableLazy } from "../../components/retryableLazy"
+import { Suspense } from 'react'
 import type { ApiClient } from '../../api/client'
 import type { DirtyGuard, KnowledgeFocus, KnowledgeSection } from '../../state/navigation'
-import { useManagementMutate } from '../management/hooks'
+import { useManagementMutate, useWorkspaceName } from '../management/hooks'
 import { PageScaffold } from '../pages/PageScaffold'
 import { KnowledgeLibraryPage } from './KnowledgeLibraryPage'
 
-const PreferenceProfilePage = lazy(() =>
+const PreferenceProfilePage = retryableLazy(() =>
   import('../PreferenceProfilePage').then((module) => ({ default: module.PreferenceProfilePage })),
 )
 
@@ -21,6 +22,7 @@ export function WorkspaceKnowledgePage({
   section,
   focus,
   connected,
+  backLabel,
   registerGuard,
   onNavigate,
   onBack,
@@ -30,14 +32,19 @@ export function WorkspaceKnowledgePage({
   section: KnowledgeSection
   focus?: KnowledgeFocus
   connected: boolean
+  backLabel?: string
   registerGuard?: (guard: DirtyGuard) => () => void
   onNavigate: (section: KnowledgeSection) => void
   onBack: () => void
 }) {
   const { mutate, retryOriginal, awaitingRetry, busy, message, refresh, reload } = useManagementMutate(client, connected)
+  const workspaceName = useWorkspaceName(client, workspaceId)
   return (
     <PageScaffold
       title="项目知识与偏好"
+      scopeLabel={`当前项目 · ${workspaceName}`}
+      scopeKind="workspace"
+      backLabel={backLabel}
       onBack={onBack}
       tabs={(Object.keys(SECTION_LABELS) as KnowledgeSection[]).map(key => ({
         id: key,

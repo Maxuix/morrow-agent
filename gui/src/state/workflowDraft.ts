@@ -39,6 +39,7 @@ export interface WorkflowDraftControllerState {
   pendingCommand: PendingDraftCommand | null
   /** A request whose outcome was not safely known, or which hit OCC. */
   unresolvedCommand: PendingDraftCommand | null
+  externalDrift: WorkflowDraftViewWire | null
   saveState: DraftSaveState
   checkState: DraftCheckState
   diagnostics: WorkflowDraftDiagnosticWire[]
@@ -74,7 +75,31 @@ function sameSource(
   right: WorkflowDefinitionSourceWire | null,
 ): boolean {
   if (left === null || right === null) return left === right
-  return JSON.stringify(left) === JSON.stringify(right)
+  return JSON.stringify(comparableSource(left)) === JSON.stringify(comparableSource(right))
+}
+
+function ordered<T>(items: T[], key: (item: T) => string): T[] {
+  return [...items].sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0)
+}
+
+function comparableSource(source: WorkflowDefinitionSourceWire): unknown {
+  // Match the set validators on WorkflowMetadata, WorkflowDefinitionSource and AgentNodeSource.
+  return sortKeys({
+    ...source,
+    name: source.name.normalize('NFC'),
+    description: source.description.normalize('NFC'),
+    tags: [...source.tags].sort(),
+    edges: ordered(source.edges, edge => JSON.stringify(sortKeys(edge))),
+    required_outputs: ordered(source.required_outputs, output => JSON.stringify(sortKeys(output))),
+    nodes: ordered(source.nodes, node => node.node_id).map(node => ({
+      ...node,
+      input_bindings: ordered(node.input_bindings, item => item.input_name),
+      output_contracts: ordered(node.output_contracts, item => item.slot),
+      tool_requirements: node.tool_requirements === null
+        ? null
+        : ordered(node.tool_requirements, item => item.name),
+    })),
+  })
 }
 
 function checkStateFor(view: WorkflowDraftViewWire | null, dirty: boolean): DraftCheckState {
@@ -89,12 +114,12 @@ function checkStateFor(view: WorkflowDraftViewWire | null, dirty: boolean): Draf
 function safeError(error: unknown): { message: string; state: DraftSaveState } {
   if (error instanceof ApiError) {
     if (error.status === 409) return { message: error.message, state: 'conflict' }
-    if (error.status === 0) return { message: error.message, state: 'unknown' }
-    return { message: error.message, state: 'failed' }
+    if (error.status === 400 || error.status === 422) return { message: error.message, state: 'failed' }
+    return { message: error.message, state: 'unknown' }
   }
   return {
-    message: error instanceof Error ? error.message : 'Draft 保存失败',
-    state: 'failed',
+    message: error instanceof Error ? error.message : '草稿保存失败',
+    state: 'unknown',
   }
 }
 
@@ -106,6 +131,7 @@ const EMPTY_STATE: WorkflowDraftControllerState = {
   acknowledgedGeneration: 0,
   pendingCommand: null,
   unresolvedCommand: null,
+  externalDrift: null,
   saveState: 'idle',
   checkState: 'idle',
   diagnostics: [],
@@ -127,6 +153,7 @@ export class WorkflowDraftController {
   private scopeEpoch = 0
   private disposed = false
   private waiters: Waiter[] = []
+  private reconciling = false
 
   constructor(
     private readonly client: WorkflowDraftControllerClient | ApiClient,
@@ -147,6 +174,7 @@ export class WorkflowDraftController {
     return (
       this.state.pendingCommand !== null ||
       this.state.unresolvedCommand !== null ||
+      this.state.externalDrift !== null ||
       !sameSource(this.state.localSource, this.state.serverSnapshot?.draft.source ?? null)
     )
   }
@@ -159,6 +187,8 @@ export class WorkflowDraftController {
   load(scope: WorkflowDraftScope, view: WorkflowDraftViewWire): void {
     this.clearTimer()
     this.scopeEpoch += 1
+    this.reconciling = false
+    this.resolveWaiters({ ok: false, reason: 'failed' })
     this.state = {
       scope: { ...scope },
       serverSnapshot: clone(view),
@@ -167,11 +197,12 @@ export class WorkflowDraftController {
       acknowledgedGeneration: 0,
       pendingCommand: null,
       unresolvedCommand: null,
+      externalDrift: null,
       saveState: 'saved',
       checkState: checkStateFor(view, false),
       diagnostics: clone(view.draft.diagnostics),
       error: null,
-      message: '已读取 Draft 服务器快照。',
+      message: '已读取服务器草稿。',
     }
     this.notify()
   }
@@ -180,6 +211,8 @@ export class WorkflowDraftController {
   clear(): void {
     this.clearTimer()
     this.scopeEpoch += 1
+    this.reconciling = false
+    this.resolveWaiters({ ok: false, reason: 'failed' })
     this.state = { ...EMPTY_STATE }
     this.notify()
   }
@@ -198,19 +231,22 @@ export class WorkflowDraftController {
     const next = clone(source)
     const generation = this.state.editGeneration + 1
     const dirty = !sameSource(next, snapshot.draft.source)
+    const blocked = this.state.unresolvedCommand !== null || this.state.externalDrift !== null
     this.state = {
       ...this.state,
       localSource: next,
       editGeneration: generation,
-      saveState: this.state.pendingCommand !== null ? 'saving' : dirty ? 'scheduled' : 'idle',
-      checkState: checkStateFor(snapshot, dirty),
-      error: null,
-      message: dirty ? '有未保存修改。' : '修改已恢复为已保存内容。',
-      unresolvedCommand: dirty ? this.state.unresolvedCommand : null,
+      saveState: blocked ? this.state.saveState : this.state.pendingCommand !== null ? 'saving' : dirty ? 'scheduled' : 'idle',
+      checkState: checkStateFor(snapshot, dirty || blocked),
+      error: blocked ? this.state.error : null,
+      message: blocked ? this.state.message : dirty ? '有未保存修改。' : '修改已恢复为已保存内容。',
     }
     this.notify()
-    if (dirty && this.state.unresolvedCommand === null) this.schedule(this.debounceMs)
-    else if (!dirty) this.clearTimer()
+    if (dirty && !blocked) this.schedule(this.debounceMs)
+    else this.clearTimer()
+    if (!dirty && !blocked && this.state.pendingCommand === null) {
+      this.resolveWaiters({ ok: true, reason: 'clean' })
+    }
     return true
   }
 
@@ -228,6 +264,7 @@ export class WorkflowDraftController {
     if (this.state.serverSnapshot.draft.status === 'frozen' || this.state.serverSnapshot.draft.status === 'rejected') {
       return Promise.resolve({ ok: false, reason: 'terminal' })
     }
+    if (this.state.externalDrift !== null) return Promise.resolve({ ok: false, reason: 'conflict' })
     if (this.state.unresolvedCommand !== null) {
       return Promise.resolve({
         ok: false,
@@ -246,83 +283,115 @@ export class WorkflowDraftController {
     })
   }
 
-  /** Re-read after a 409/network-unknown result without changing local input. */
+  /** Apply a refresh only if it still belongs to the snapshot that requested it. */
+  observeServer(
+    view: WorkflowDraftViewWire,
+    baseline: WorkflowDraftViewWire,
+  ): 'matched' | 'conflict' | 'failed' {
+    if (this.disposed || this.state.serverSnapshot !== baseline || this.state.scope === null
+      || this.state.pendingCommand !== null || this.state.unresolvedCommand !== null
+      || baseline.draft.draft_id !== view.draft.draft_id) return 'failed'
+    if (!sameSource(baseline.draft.source, view.draft.source)
+      || (this.dirty && baseline.draft.row_version !== view.draft.row_version)) {
+      this.recordExternalDrift(view)
+      return 'conflict'
+    }
+    if (!this.dirty) this.load(this.state.scope, view)
+    return 'matched'
+  }
+
+  /** Check an uncertain save against its original version and command key. */
   async reconcile(): Promise<'matched' | 'conflict' | 'failed'> {
-    const scope = this.state.scope
-    if (scope === null) return 'failed'
+    const { scope, unresolvedCommand: command, serverSnapshot: baseline } = this.state
+    if (scope === null || baseline === null || this.reconciling || this.state.pendingCommand !== null) return 'failed'
     const epoch = this.scopeEpoch
+    const current = () => !this.disposed && epoch === this.scopeEpoch
+    this.reconciling = true
+    let replaying = false
     try {
       const view = await this.client.getWorkflowDraft(scope.draftId)
-      if (this.disposed || epoch !== this.scopeEpoch || this.state.scope?.draftId !== scope.draftId) {
-        return 'failed'
+      if (!current()) return 'failed'
+      if (command === null) return this.observeServer(view, baseline)
+      const sameVersion = view.draft.row_version === command.expectedRowVersion
+      const nextVersion = view.draft.row_version === command.expectedRowVersion + 1
+        && sameSource(command.source, view.draft.source)
+      if (!sameVersion && !nextVersion) {
+        this.recordExternalDrift(view)
+        return 'conflict'
       }
-      const unresolved = this.state.unresolvedCommand
-      const unresolvedHash = unresolved === null ? null : await sourceHash(unresolved.source)
-      if (this.disposed || epoch !== this.scopeEpoch) return 'failed'
-      const matched = unresolved !== null && (
-        (unresolvedHash !== null && view.draft.source_hash === unresolvedHash) ||
-        sameSource(view.draft.source, unresolved.source)
-      )
+      replaying = true
+      const confirmed = await this.send(command)
+      if (!current()) return 'failed'
+      if (confirmed.draft.row_version !== command.expectedRowVersion + 1
+        || !sameSource(command.source, confirmed.draft.source)) {
+        this.recordExternalDrift(confirmed)
+        return 'conflict'
+      }
+      this.acknowledge(command, confirmed)
+      return this.state.externalDrift === null ? 'matched' : 'conflict'
+    } catch (error) {
+      if (!current()) return 'failed'
+      const safe = safeError(error)
+      // Only a definitive failed replay can clear an unresolved command without a commit.
+      const definitive = replaying && safe.state === 'failed'
       this.state = {
         ...this.state,
-        serverSnapshot: clone(view),
-        diagnostics: clone(view.draft.diagnostics),
-        unresolvedCommand: matched ? null : unresolved,
-        saveState: matched ? 'saved' : unresolved === null ? this.state.saveState : 'conflict',
-        checkState: checkStateFor(view, !sameSource(this.state.localSource, view.draft.source)),
-        error: matched ? null : unresolved === null ? this.state.error : '服务器版本与本地修改不同。',
-        message: matched ? '已核对服务器结果。' : '服务器版本已读取，请选择保留或放弃本地修改。',
-      }
-      if (matched) {
-        const acknowledged = Math.max(
-          this.state.acknowledgedGeneration,
-          unresolved?.generation ?? this.state.acknowledgedGeneration,
-        )
-        this.state = { ...this.state, acknowledgedGeneration: acknowledged }
-        if (!this.dirty) this.resolveWaiters({ ok: true, reason: 'saved' })
-        else if (this.state.pendingCommand === null) this.schedule(0)
-      } else {
-        this.resolveWaiters({ ok: false, reason: 'conflict' })
+        unresolvedCommand: definitive ? null : this.state.unresolvedCommand,
+        saveState: replaying ? safe.state : this.state.saveState,
+        error: safe.message,
+        message: '无法核对服务器结果。',
       }
       this.notify()
-      return matched ? 'matched' : 'conflict'
-    } catch (error) {
-      if (!this.disposed && epoch === this.scopeEpoch) {
-        const safe = safeError(error)
-        this.state = { ...this.state, saveState: 'failed', error: safe.message, message: '无法核对服务器结果。' }
-        this.resolveWaiters({ ok: false, reason: 'failed' })
-        this.notify()
-      }
-      return 'failed'
+      return safe.state === 'conflict' ? 'conflict' : 'failed'
+    } finally {
+      if (current()) this.reconciling = false
     }
+  }
+
+  private recordExternalDrift(view: WorkflowDraftViewWire): void {
+    this.clearTimer()
+    this.state = {
+      ...this.state,
+      externalDrift: clone(view),
+      saveState: 'conflict',
+      checkState: 'idle',
+      error: '服务器版本与本地修改不同。',
+      message: '服务器版本已变化，本地内容仍保留。',
+    }
+    this.resolveWaiters({ ok: false, reason: 'conflict' })
+    this.notify()
   }
 
   /** Drop only local, unacknowledged input; it never deletes the durable Draft. */
   discardLocal(): void {
-    const snapshot = this.state.serverSnapshot
-    if (snapshot === null) return
-    const pending = this.state.pendingCommand
-    const unresolved = this.state.unresolvedCommand
+    const { serverSnapshot, pendingCommand, unresolvedCommand, externalDrift, editGeneration } = this.state
+    if (serverSnapshot === null) return
     this.clearTimer()
-    this.state = {
-      ...this.state,
-      localSource: clone(snapshot.draft.source),
-      editGeneration: pending?.generation ?? this.state.acknowledgedGeneration,
-      // A request already sent to Core cannot be cancelled. Keep its record so
-      // a late response is still classified and the guard cannot claim clean
-      // state before the durable outcome is known.
-      pendingCommand: pending,
-      unresolvedCommand: unresolved,
-      saveState: pending === null ? this.state.saveState : 'saving',
-      checkState: checkStateFor(snapshot, pending !== null || unresolved !== null),
-      error: unresolved === null ? null : this.state.error,
-      message: pending === null && unresolved === null
-        ? '已放弃未保存修改；持久化 Draft 未删除。'
-        : '已停止继续编辑；已发出的保存仍可能完成，持久化 Draft 未删除。',
-    }
-    if (pending === null && unresolved === null) this.resolveWaiters({ ok: true, reason: 'clean' })
-    else if (unresolved !== null && pending === null) {
-      this.resolveWaiters({ ok: false, reason: this.state.saveState === 'conflict' ? 'conflict' : 'unknown' })
+    const command = pendingCommand ?? unresolvedCommand
+    if (command === null) {
+      const snapshot = externalDrift ?? serverSnapshot
+      this.state = {
+        ...this.state,
+        serverSnapshot: snapshot,
+        localSource: clone(snapshot.draft.source),
+        acknowledgedGeneration: editGeneration,
+        externalDrift: null,
+        saveState: 'saved',
+        checkState: checkStateFor(snapshot, false),
+        diagnostics: clone(snapshot.draft.diagnostics),
+        error: null,
+        message: '已放弃未保存修改，恢复服务器草稿。',
+      }
+      this.resolveWaiters({ ok: true, reason: 'clean' })
+    } else {
+      // Keep the sent source until its outcome is known. A late acknowledgement
+      // must not schedule another write to restore the old server source.
+      this.state = {
+        ...this.state,
+        localSource: clone(command.source),
+        editGeneration: command.generation,
+        message: '已放弃未发送的修改，保留待核对的保存记录。',
+      }
     }
     this.notify()
   }
@@ -330,13 +399,14 @@ export class WorkflowDraftController {
   /** React may reactivate the same instance after effect cleanup. */
   activate(): void {
     this.disposed = false
-    if (this.dirty && this.state.unresolvedCommand === null) this.schedule(this.debounceMs)
+    if (this.dirty && this.state.unresolvedCommand === null && this.state.externalDrift === null) this.schedule(this.debounceMs)
   }
 
   dispose(): void {
     this.disposed = true
     this.clearTimer()
     this.scopeEpoch += 1
+    this.reconciling = false
     if (this.state.pendingCommand !== null) {
       this.state = {
         ...this.state,
@@ -373,6 +443,7 @@ export class WorkflowDraftController {
       localSource === null ||
       pendingCommand !== null ||
       unresolvedCommand !== null ||
+      this.state.externalDrift !== null ||
       !this.dirty
     ) {
       if (!this.dirty && pendingCommand === null && unresolvedCommand === null) {
@@ -392,21 +463,22 @@ export class WorkflowDraftController {
       ...this.state,
       pendingCommand: command,
       saveState: 'saving',
-      message: '正在保存并通过 Core Compiler 检查…',
+      message: '正在保存并校验工作流…',
       error: null,
     }
     this.notify()
     try {
-      const view = await this.client.updateWorkflowDraft(
-        command.scope.draftId,
-        clone(command.source),
-        command.expectedRowVersion,
-        command.commandId,
-      )
+      const view = await this.send(command)
       this.handleSuccess(epoch, command, view)
     } catch (error) {
       this.handleFailure(epoch, command, error)
     }
+  }
+
+  private send(command: PendingDraftCommand): Promise<WorkflowDraftViewWire> {
+    return this.client.updateWorkflowDraft(
+      command.scope.draftId, clone(command.source), command.expectedRowVersion, command.commandId,
+    )
   }
 
   private handleSuccess(epoch: number, command: PendingDraftCommand, view: WorkflowDraftViewWire): void {
@@ -416,22 +488,33 @@ export class WorkflowDraftController {
       this.state.pendingCommand?.commandId !== command.commandId ||
       this.state.scope?.draftId !== command.scope.draftId
     ) return
-    const stillDirty = !sameSource(this.state.localSource, view.draft.source)
-    const newerEdit = this.state.editGeneration > command.generation
+    this.acknowledge(command, view)
+  }
+
+  private acknowledge(command: PendingDraftCommand, view: WorkflowDraftViewWire): void {
+    const localSource = this.state.editGeneration === command.generation
+      ? clone(view.draft.source)
+      : this.state.localSource
+    const stillDirty = !sameSource(localSource, view.draft.source)
+    const drift = this.state.externalDrift
+    const externalDrift = drift !== null && view.draft.row_version < drift.draft.row_version ? drift : null
     this.state = {
       ...this.state,
       serverSnapshot: clone(view),
+      localSource,
       pendingCommand: null,
       acknowledgedGeneration: Math.max(this.state.acknowledgedGeneration, command.generation),
       diagnostics: clone(view.draft.diagnostics),
-      saveState: stillDirty || newerEdit ? 'scheduled' : 'saved',
-      checkState: checkStateFor(view, stillDirty || newerEdit),
-      error: null,
-      message: stillDirty || newerEdit ? '上一笔修改已保存，正在保存最新修改…' : view.draft.status === 'valid' ? 'Draft 已校验并保存。' : 'Draft 已保存；请处理检查问题。',
+      externalDrift,
+      saveState: externalDrift ? 'conflict' : stillDirty ? 'scheduled' : 'saved',
+      checkState: checkStateFor(view, stillDirty || externalDrift !== null),
+      error: externalDrift ? this.state.error : null,
+      message: externalDrift ? this.state.message : stillDirty ? '上一笔修改已保存，正在保存最新修改…' : view.draft.status === 'valid' ? '草稿已保存并检查。' : '草稿已保存，请处理检查问题。',
       unresolvedCommand: null,
     }
     this.notify()
-    if (stillDirty || newerEdit) this.schedule(0)
+    if (externalDrift !== null) this.resolveWaiters({ ok: false, reason: 'conflict' })
+    else if (stillDirty) this.schedule(0)
     else this.resolveWaiters({ ok: true, reason: 'saved' })
   }
 
@@ -446,11 +529,11 @@ export class WorkflowDraftController {
     this.state = {
       ...this.state,
       pendingCommand: null,
-      unresolvedCommand: command,
+      unresolvedCommand: safe.state === 'failed' ? null : command,
       saveState: safe.state,
       checkState: 'idle',
       error: safe.message,
-      message: safe.state === 'conflict' ? '保存冲突已暂停自动重试，请核对服务器版本。' : safe.state === 'unknown' ? '保存结果未知，请先核对服务器状态。' : 'Draft 保存失败；本地修改仍保留。',
+      message: safe.state === 'conflict' ? '保存冲突已暂停自动重试，请核对服务器版本。' : safe.state === 'unknown' ? '保存结果未知，请先核对服务器状态。' : '草稿保存失败；本地修改仍保留。',
     }
     this.resolveWaiters({ ok: false, reason: safe.state === 'unknown' ? 'unknown' : safe.state === 'conflict' ? 'conflict' : 'failed' })
     this.notify()
@@ -466,15 +549,6 @@ export class WorkflowDraftController {
   private notify(): void {
     for (const listener of this.listeners) listener()
   }
-}
-
-/** Stable client-side hash for reconciling a lost response without exposing data. */
-async function sourceHash(source: WorkflowDefinitionSourceWire): Promise<string | null> {
-  const subtle = globalThis.crypto?.subtle
-  if (subtle === undefined) return null
-  const canonical = JSON.stringify(sortKeys(source))
-  const digest = await subtle.digest('SHA-256', new TextEncoder().encode(canonical))
-  return [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, '0')).join('')
 }
 
 function sortKeys(value: unknown): unknown {

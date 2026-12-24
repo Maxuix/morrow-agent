@@ -66,6 +66,16 @@ class FilesystemArtifactStore:
         validate_prefixed_id(artifact_id, ARTIFACT_ID_PREFIX)
         return self._managed_path(self.artifacts_tmp, f"{artifact_id}{ARTIFACT_TEMP_SUFFIX}")
 
+    def has_managed_payload(self, artifact_id: str) -> bool:
+        validate_prefixed_id(artifact_id, ARTIFACT_ID_PREFIX)
+        paths = (
+            self.existing_final_path(artifact_id),
+            self._managed_path_without_prepare(
+                self.artifacts_tmp, f"{artifact_id}{ARTIFACT_TEMP_SUFFIX}"
+            ),
+        )
+        return any(path.exists() or path.is_symlink() for path in paths)
+
     def publish(
         self,
         metadata: ArtifactMetadata,

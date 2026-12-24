@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 from morrow.adapters.state.transaction import SqliteJournalBackend
 from morrow.adapters.state.workflow_ownership import require_user_task
+from morrow.core.artifacts import ArtifactKind
 from morrow.core.domain import (
     ArtifactReference,
     DurableSession,
@@ -22,11 +23,12 @@ from morrow.core.domain import (
     session_can_start_work,
     validate_task_transition,
 )
+from morrow.core.observability import ObservationPoint, ObservationSpan
 from morrow.core.store import StorageError, StorageErrorCode
 
 _TASK_INSERT_COLUMNS = (
     "task_run_id, session_id, workspace_id, status, row_version, attempt, "
-    "created_at_unix, updated_at_unix, accepted_at_unix, closed_at_unix, purpose"
+    "created_at_unix, updated_at_unix, accepted_at_unix, closed_at_unix, purpose, timing_json"
 )
 _TASK_SELECT = (
     "t.task_run_id, t.session_id, t.workspace_id, t.status, t.row_version, t.attempt, "
@@ -80,6 +82,16 @@ class SqliteTaskJournal:
         )
         return _task_from_row(row) if row is not None else None
 
+    def for_ids(self, workspace_id: str, task_run_ids: set[str]) -> dict[str, DurableTaskRun]:
+        if not task_run_ids:
+            return {}
+        rows = self.backend.read_all(
+            f"SELECT {_TASK_SELECT} FROM task_runs t WHERE t.workspace_id=? "
+            "AND t.task_run_id IN (SELECT value FROM json_each(?))",
+            (workspace_id, json.dumps(sorted(task_run_ids))),
+        )
+        return {row[0]: _task_from_row(row) for row in rows}
+
     def list(self, workspace_id: str, session_id: str) -> tuple[DurableTaskRun, ...]:
         rows = self.backend.read_all(
             f"SELECT {_TASK_SELECT} FROM task_runs t "
@@ -88,6 +100,134 @@ class SqliteTaskJournal:
             (workspace_id, session_id),
         )
         return tuple(_task_from_row(row) for row in rows)
+
+    def acceptance_candidates(self, workspace_id: str, session_id: str, *, returned=False):
+        """Read owned ready tasks or isolated Workflow roots returned for correction."""
+        status = TaskRunStatus.OPEN if returned else TaskRunStatus.READY_FOR_ACCEPTANCE
+        rows = self.backend.read_all(
+            f"""
+            SELECT {_TASK_SELECT}, json_extract(o.payload_json, '$.summary'),
+                   (SELECT r.workflow_run_id
+                    FROM json_each(o.payload_json, '$.evidence_refs') AS evidence
+                    JOIN workflow_runs r ON r.workspace_id=t.workspace_id
+                       AND r.root_task_run_id=t.task_run_id
+                       AND r.workflow_run_id=json_extract(evidence.value, '$.reference_id')
+                    WHERE json_extract(evidence.value, '$.kind')='workflow_run'
+                    ORDER BY evidence.key DESC LIMIT 1)
+            FROM task_runs t
+            LEFT JOIN task_outcomes o ON o.outcome_id=(
+                SELECT latest.outcome_id FROM task_outcomes latest
+                WHERE latest.workspace_id=t.workspace_id AND latest.task_run_id=t.task_run_id
+                ORDER BY latest.version DESC LIMIT 1
+            )
+            WHERE t.workspace_id=? AND t.purpose=? AND t.status=? AND (
+                t.session_id=? OR t.task_run_id IN (
+                    SELECT root_task_run_id FROM workflow_runs WHERE workspace_id=? AND origin_session_id=?
+                )
+            )
+            AND (NOT ? OR (t.session_id<>? AND EXISTS (
+                SELECT 1 FROM task_run_transitions tr WHERE tr.rowid=(
+                    SELECT MAX(latest_transition.rowid) FROM task_run_transitions latest_transition
+                    WHERE latest_transition.workspace_id=t.workspace_id
+                      AND latest_transition.task_run_id=t.task_run_id
+                ) AND tr.from_status=? AND tr.to_status=?
+            )))
+            ORDER BY t.updated_at_unix DESC, t.task_run_id DESC
+            """,
+            (
+                workspace_id,
+                TaskRunPurpose.USER,
+                status,
+                session_id,
+                workspace_id,
+                session_id,
+                returned,
+                session_id,
+                TaskRunStatus.READY_FOR_ACCEPTANCE,
+                TaskRunStatus.OPEN,
+            ),
+        )
+        return tuple(
+            (_task_from_row(row), row[11], row[12]) for row in rows if not returned or row[12]
+        )
+
+    def default_evidence_task(
+        self, workspace_id: str, session_id: str, current_task_id: str | None
+    ):
+        """Rank owned tasks with visible evidence by its latest durable timestamp."""
+        row = self.backend.read_one(
+            f"""
+            WITH owned_runs AS (
+                SELECT workflow_run_id, root_task_run_id FROM workflow_runs
+                WHERE workspace_id=?1 AND origin_session_id=?2
+                UNION
+                SELECT r.workflow_run_id, r.root_task_run_id FROM workflow_runs r
+                JOIN task_runs root ON root.workspace_id=r.workspace_id
+                    AND root.task_run_id=r.root_task_run_id
+                WHERE r.workspace_id=?1 AND root.session_id=?2 AND root.purpose=?4
+            ), evidence_scope(root_id, task_id, session_id, node_id) AS (
+                SELECT t.task_run_id, t.task_run_id, t.session_id, NULL FROM task_runs t
+                WHERE t.workspace_id=?1 AND t.session_id=?2 AND t.purpose=?4
+                UNION
+                SELECT root.task_run_id, root.task_run_id, root.session_id, NULL
+                FROM owned_runs r JOIN task_runs root ON root.workspace_id=?1
+                    AND root.task_run_id=r.root_task_run_id AND root.purpose=?4
+                UNION ALL
+                SELECT r.root_task_run_id, leaf.task_run_id, leaf.session_id, n.node_run_id
+                FROM owned_runs r JOIN workflow_node_runs n
+                    ON n.workspace_id=?1 AND n.workflow_run_id=r.workflow_run_id
+                JOIN task_runs leaf ON leaf.workspace_id=n.workspace_id
+                    AND leaf.task_run_id=n.leaf_task_run_id AND leaf.session_id=n.leaf_session_id
+                    AND leaf.purpose=?5
+            ), evidence_times(root_id, stamp) AS (
+                SELECT s.root_id, a.updated_at_unix
+                FROM evidence_scope s JOIN artifacts a ON a.workspace_id=?1
+                    AND a.session_id=s.session_id AND a.task_run_id=s.task_id
+                    AND a.kind<>?6 AND (
+                        (s.node_id IS NULL AND json_extract(a.contract_json, '$.kind') IS NOT 'TaskContract')
+                        OR a.producer_node_run_id=s.node_id
+                    )
+                UNION ALL
+                SELECT s.root_id,
+                    COALESCE(e.closed_at_unix, e.handler_completed_at_unix,
+                             e.executing_at_unix, e.created_at_unix)
+                FROM evidence_scope s JOIN tool_executions e ON e.workspace_id=?1
+                    AND e.session_id=s.session_id AND e.task_run_id=s.task_id
+                    AND ((e.tool_name IN ('bash','run_command') AND e.executing_at_unix IS NOT NULL)
+                         OR json_array_length(e.facts_json, '$.files')>0)
+            ), ranked AS (
+                SELECT e.root_id, MAX(e.stamp) AS evidence_at FROM evidence_times e GROUP BY e.root_id
+            )
+            SELECT {_TASK_SELECT}
+            FROM task_runs t JOIN ranked on ranked.root_id=t.task_run_id
+            WHERE t.workspace_id=?1 AND t.purpose=?4
+            ORDER BY MAX(t.updated_at_unix, ranked.evidence_at) DESC,
+                     COALESCE(t.task_run_id=?3, 0) DESC,
+                     (SELECT MAX(tr.rowid) FROM task_run_transitions tr
+                      WHERE tr.workspace_id=t.workspace_id AND tr.task_run_id=t.task_run_id
+                        AND tr.created_at_unix=MAX(t.updated_at_unix, ranked.evidence_at)) DESC,
+                     t.task_run_id DESC LIMIT 1
+            """,
+            (
+                workspace_id,
+                session_id,
+                current_task_id,
+                TaskRunPurpose.USER,
+                TaskRunPurpose.WORKFLOW_NODE,
+                ArtifactKind.WORKSPACE_SNAPSHOT,
+            ),
+        )
+        return _task_from_row(row) if row is not None else None
+
+    def latest_isolated_root_task(self, workspace_id: str, origin_session_id: str):
+        row = self.backend.read_one(
+            f"""SELECT {_TASK_SELECT} FROM workflow_runs r
+                JOIN task_runs t ON t.workspace_id=r.workspace_id AND t.task_run_id=r.root_task_run_id
+                WHERE r.workspace_id=? AND r.origin_session_id=? AND t.session_id<>? AND t.purpose=?
+                ORDER BY t.created_at_unix DESC, r.workflow_run_id DESC LIMIT 1""",
+            (workspace_id, origin_session_id, origin_session_id, TaskRunPurpose.USER),
+        )
+        return _task_from_row(row) if row is not None else None
 
     def create(
         self, workspace_id: str, task: DurableTaskRun, *, make_current: bool = False
@@ -252,12 +392,13 @@ class SqliteTaskJournal:
             now = transition.created_at
             accepted_at = now if target is TaskRunStatus.ACCEPTED else current.accepted_at
             closed_at = now if target.is_terminal else None
+            timing = self._transition_timing(current, target, now)
             executor = self.backend.executor()
             executor.execute(
                 """
                 UPDATE task_runs
                 SET status = ?, row_version = ?, attempt = ?, updated_at_unix = ?,
-                    accepted_at_unix = ?, closed_at_unix = ?
+                    accepted_at_unix = ?, closed_at_unix = ?, timing_json = ?
                 WHERE task_run_id = ? AND row_version = ?
                 """,
                 (
@@ -267,6 +408,7 @@ class SqliteTaskJournal:
                     _unix(now),
                     _optional_unix(accepted_at),
                     _optional_unix(closed_at),
+                    timing,
                     task_run_id,
                     expected_row_version,
                 ),
@@ -411,6 +553,7 @@ class SqliteTaskJournal:
                     ),
                 ),
                 created_at=outcome.created_at,
+                previous_references=(),
             )
             loaded = self.get_outcome(workspace_id, outcome.outcome_id)
             if loaded is None:
@@ -503,6 +646,14 @@ class SqliteTaskJournal:
         )
         return tuple(_outcome_from_row(row) for row in rows)
 
+    def latest_outcome(self, workspace_id: str, task_run_id: str) -> TaskOutcome | None:
+        row = self.backend.read_one(
+            f"SELECT {_OUTCOME_COLUMNS} FROM task_outcomes "
+            "WHERE workspace_id=? AND task_run_id=? ORDER BY version DESC LIMIT 1",
+            (workspace_id, task_run_id),
+        )
+        return _outcome_from_row(row) if row is not None else None
+
     def get_command_receipt(self, workspace_id: str, command_id: str) -> TaskCommandReceipt | None:
         row = self.backend.read_one(
             "SELECT payload_json FROM command_receipts "
@@ -579,9 +730,25 @@ class SqliteTaskJournal:
 
         return self.backend.transact(work)
 
+    def _transition_timing(
+        self, task: DurableTaskRun, target: TaskRunStatus, now: datetime
+    ) -> str | None:
+        row = self.backend.read_one(
+            "SELECT timing_json FROM task_runs WHERE workspace_id=? AND task_run_id=?",
+            (task.workspace_id, task.task_run_id),
+        )
+        raw = row[0]
+        if raw is None:
+            return None  # Historical tasks never acquire a fabricated start point.
+        span = ObservationSpan.model_validate_json(raw)
+        if target is TaskRunStatus.ACCEPTED and span.end is not None:
+            return raw  # The prior ready-for-acceptance transition delivered the result.
+        end = None if target is TaskRunStatus.OPEN else ObservationPoint.capture(wall=lambda: now)
+        return ObservationSpan(start=span.start, end=end).model_dump_json()
+
     def insert(self, task: DurableTaskRun) -> None:
         self.backend.executor().execute(
-            f"INSERT INTO task_runs({_TASK_INSERT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            f"INSERT INTO task_runs({_TASK_INSERT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 task.task_run_id,
                 task.session_id,
@@ -594,6 +761,9 @@ class SqliteTaskJournal:
                 _optional_unix(task.accepted_at),
                 _optional_unix(task.closed_at),
                 task.purpose.value,
+                ObservationSpan(
+                    start=ObservationPoint.capture(wall=lambda: task.created_at)
+                ).model_dump_json(),
             ),
         )
 

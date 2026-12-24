@@ -74,3 +74,16 @@ it('shows recovery guidance for the actual host without changing permissions', a
   expect(screen.getByText('宿主：缺少系统权限')).toBeDefined()
   expect(client.saveComputerUseSettings).not.toHaveBeenCalled()
 })
+
+it('shows an error alert without rendering switches when reading settings fails', async () => {
+  const client = {
+    computerUseSettings: vi.fn(async () => {throw new Error('unauthorized')}),
+    saveComputerUseSettings: vi.fn(),
+  }
+  render(<ComputerUseControl client={client as unknown as ApiClient} workspace="ws" session="s"/>)
+  const alert = await screen.findByRole('alert')
+  expect(screen.getByText('桌面操作')).toBeDefined()
+  expect(alert.textContent).toContain('桌面设置读取失败')
+  expect(screen.queryByRole('checkbox', {name: '启用桌面功能（全局）'})).toBeNull()
+  expect(client.saveComputerUseSettings).not.toHaveBeenCalled()
+})

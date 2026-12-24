@@ -300,7 +300,18 @@ def _prepare_one(
     preview: tuple[str, ...] = ()
     policy_verdict: PolicyVerdict | None = None
     policy_reason_codes: tuple[str, ...] = ()
-    if registered is not None:
+    context_paths: tuple[str, ...] = ()
+    # Match the runtime scope classifier even when validation or a synchronous
+    # intent resolver fails before it can declare a known workspace access.
+    context_unknown = registered is not None and not (
+        registered.runtime_contract is not None
+        and registered.runtime_contract.intent_kind.value == "workspace_write"
+    )
+    if call.id in run_context.workspace_busy_calls:
+        requires_approval = False
+        policy_verdict = PolicyVerdict.DENY
+        policy_reason_codes = ("workspace_busy",)
+    elif registered is not None:
         try:
             arguments = registered.arguments_validator.validate(call.arguments)
             context = ToolCallContext(
@@ -319,6 +330,12 @@ def _prepare_one(
                         ToolErrorCode.PREFLIGHT_FAILED,
                         "prepared intent cannot await during persist",
                     )
+                context_paths = tuple(resolved.relative_paths)
+                context_unknown = resolved.kind.value not in {
+                    "workspace_read",
+                    "workspace_write",
+                    "internal_read",
+                }
                 if tool_executor.capability_policy is not None:
                     decision = tool_executor.resolve_policy(
                         registered,
@@ -359,6 +376,11 @@ def _prepare_one(
                         evidence for plan in plans for evidence in file_evidence_from_plan(plan)
                     )
             config_evidence = config_evidence_from_arguments(arguments, session)
+            if registered.context_paths is not None:
+                context_paths = tuple(
+                    target.path for target in registered.context_paths(arguments, context)
+                )
+                context_unknown = False
         except (
             ToolArgumentsValidationError,
             ValidationError,
@@ -394,4 +416,6 @@ def _prepare_one(
         file_evidence=file_evidence,
         config_evidence=config_evidence,
         preview=preview,
+        context_paths=context_paths,
+        context_unknown=context_unknown,
     )

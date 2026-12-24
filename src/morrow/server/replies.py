@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from morrow.application.chat_timeline import MAX_TOOL_FACTS, reply_id
 from morrow.application.computer_activity import computer_activity_projection
+from morrow.application.workflows.session_ownership import SessionWorkflowOwnership
 from morrow.core.application import ApplicationError, ApplicationErrorCode
 from morrow.core.computer_use import COMPUTER_TOOL_NAMES
 from morrow.core.models import utc_now
@@ -18,7 +19,7 @@ from .activities import (
 )
 from .activity_projection import SessionActivityProjector
 from .events import EventHub
-from .projections import session_wire
+from .projections import session_wire, task_wire
 from .workflow_stream import replay_planning_items
 
 RING_BYTES = 512 * 1024
@@ -79,6 +80,7 @@ class ReplyStreams:
                 raise ApplicationError(ApplicationErrorCode.BUSY, "Stream cache is busy")
             del self.states[idle]
         state = ReplyState()
+        state.activities.on_ring_truncated = state.hub.publish
         register_host_state(state.activities)
         self.states[sid] = state
         self._recover_activities(sid, state)
@@ -145,11 +147,15 @@ class ReplyStreams:
             "payload": payload,
         }
         size = len(json.dumps(frame, ensure_ascii=False).encode())
-        state.frames.append((frame, size))
-        state.ring_bytes += size
-        while len(state.frames) > RING_FRAMES or state.ring_bytes > RING_BYTES:
-            _, removed = state.frames.popleft()
-            state.ring_bytes -= removed
+        if size > DELIVERY_BYTES:
+            state.frames.clear()
+            state.ring_bytes = 0
+        else:
+            state.frames.append((frame, size))
+            state.ring_bytes += size
+            while len(state.frames) > RING_FRAMES or state.ring_bytes > RING_BYTES:
+                _, removed = state.frames.popleft()
+                state.ring_bytes -= removed
         state.peak_bytes = max(state.peak_bytes, state.ring_bytes)
         state.hub.publish(state.sequence)
 
@@ -345,35 +351,9 @@ class ReplyStreams:
 
     def pull_activities(self, sid, epoch, after):
         state = self.state(sid)
-        stream = state.activities
-        if (
-            epoch != stream.epoch
-            or after > stream.sequence
-            or after < (stream.frames[0][0]["sequence"] - 1 if stream.frames else stream.sequence)
-        ):
-            state.resyncs += 1
-            return [
-                {
-                    "type": "resync_required",
-                    "stream_epoch": stream.epoch,
-                    "sequence": stream.sequence,
-                    "workspace_id": self.workspace_id,
-                    "session_id": sid,
-                    "protocol_version": 1,
-                    "agent_run_id": None,
-                    "message_id": None,
-                    "payload": {"reason": "cursor_expired"},
-                }
-            ]
-        frames, used = [], 0
-        for frame, size in stream.frames:
-            if frame["sequence"] <= after:
-                continue
-            if used + size > ACTIVITY_DELIVERY_BYTES:
-                break
-            used += size
-            frames.append(frame)
-        return frames
+        return self._pull_frames(
+            sid, state, state.activities, epoch, after, ACTIVITY_DELIVERY_BYTES
+        )
 
     def event(self, sid, event, *, node_identity=None):
         state = self.state(sid)
@@ -457,9 +437,13 @@ class ReplyStreams:
         # The whole projection is read on Core without an await.
         session = session_wire(self.manager.require_session(sid))
         session["metadata"] = self.manager.api.get_session_metadata(sid)
+        task_id = session["current_task_run_id"]
+        task = self.journal.get_task_run(self.workspace_id, task_id) if task_id else None
         execution = getattr(self.manager, "execution", None)
+        ownership = SessionWorkflowOwnership(self.journal, self.workspace_id)
         payload = {
             "session": session,
+            "current_task_row_version": task.row_version if task is not None else None,
             "settings": self.manager.settings.view(sid),
             "stream_epoch": state.epoch,
             "sequence": state.sequence,
@@ -469,7 +453,26 @@ class ReplyStreams:
             "stages": list(state.stages.values()),
             "execution": execution.build(sid) if execution is not None else None,
             "event_cursor": self.journal.latest_application_event_cursor(self.workspace_id),
+            **{
+                key: [
+                    {"task": task_wire(task), "summary": summary, "workflow_run_id": run_id}
+                    for task, summary, run_id in ownership.acceptance_candidates(
+                        sid, returned=returned
+                    )
+                ]
+                for key, returned in (
+                    ("acceptance_tasks", False),
+                    ("returned_workflow_tasks", True),
+                )
+            },
         }
+        operations = getattr(self.manager, "workflow_operations", None)
+        if operations is not None:
+            items, cursor = operations.page(sid, limit=8)
+            payload["workflow_operations"] = [
+                operations.preview(item, include_run=True) for item in items
+            ]
+            payload["workflow_operations_next_cursor"] = cursor
         if activity_mode:
             # Reconcile against durable owner facts before publishing: an item
             # whose run/planning operation already ended must never survive a
@@ -503,7 +506,6 @@ class ReplyStreams:
 
         if not state.activities.entries:
             return
-        operations = None
         for entry in list(state.activities.entries.values()):
             if entry.terminal:
                 continue
@@ -554,12 +556,7 @@ class ReplyStreams:
                 elif isinstance(operation_id, str) and operation_id:
                     planning = getattr(self.manager, "planning", None)
                     if planning is not None:
-                        if operations is None:
-                            operations = {
-                                operation.planning_operation_id: operation
-                                for operation in planning.repo.operations(self.workspace_id, sid)
-                            }
-                        operation = operations.get(operation_id)
+                        operation = planning.repo.operation(self.workspace_id, sid, operation_id)
                         if operation is not None and operation.status in (
                             self._OPERATION_TERMINAL_ACTIVITY
                         ):
@@ -599,34 +596,39 @@ class ReplyStreams:
 
     def pull(self, sid, epoch, after):
         state = self.state(sid)
-        if (
-            epoch != state.epoch
-            or after > state.sequence
-            or after < (state.frames[0][0]["sequence"] - 1 if state.frames else state.sequence)
-        ):
-            state.resyncs += 1
-            return [
-                {
-                    "type": "resync_required",
-                    "stream_epoch": state.epoch,
-                    "sequence": state.sequence,
-                    "workspace_id": self.workspace_id,
-                    "session_id": sid,
-                    "protocol_version": 1,
-                    "agent_run_id": None,
-                    "message_id": None,
-                    "payload": {"reason": "cursor_expired"},
-                }
-            ]
+        return self._pull_frames(sid, state, state, epoch, after, DELIVERY_BYTES)
+
+    def _pull_frames(self, sid, state, stream, epoch, after, limit):
+        oldest = stream.frames[0][0]["sequence"] if stream.frames else stream.sequence + 1
+        if epoch != stream.epoch or after > stream.sequence or after < oldest - 1:
+            return self._resync_frame(sid, state, stream, "cursor_expired")
         frames, used = [], 0
-        for frame, size in state.frames:
+        for frame, size, *_ in stream.frames:
             if frame["sequence"] <= after:
                 continue
-            if used + size > DELIVERY_BYTES:
+            if used + size > limit:
+                if not frames:
+                    return self._resync_frame(sid, state, stream, "frame_oversize")
                 break
             used += size
             frames.append(frame)
         return frames
+
+    def _resync_frame(self, sid, state, stream, reason):
+        state.resyncs += 1
+        return [
+            {
+                "type": "resync_required",
+                "stream_epoch": stream.epoch,
+                "sequence": stream.sequence,
+                "workspace_id": self.workspace_id,
+                "session_id": sid,
+                "protocol_version": 1,
+                "agent_run_id": None,
+                "message_id": None,
+                "payload": {"reason": reason},
+            }
+        ]
 
 
 class SessionReasoningObserver:

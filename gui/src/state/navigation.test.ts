@@ -46,11 +46,19 @@ describe('parseLocation whitelist', () => {
     expect(parseLocation('#/editor/workflows')).toEqual({ kind: 'editor', target: 'workflows' })
     expect(parseLocation('#/editor/bogus')).toEqual({ kind: 'editor', target: 'workflows' })
   })
+
+  it('parses patch run locations and falls back to chat without a run id', () => {
+    expect(parseLocation('#/review/wrun_parent')).toEqual({ kind: 'patch', runId: 'wrun_parent' })
+    expect(parseLocation('#/patch/wrun_parent')).toEqual({ kind: 'chat' })
+    expect(parseLocation('#/review')).toEqual({ kind: 'chat' })
+    expect(parseLocation('#/review/')).toEqual({ kind: 'chat' })
+  })
 })
 
 describe('serialize/parse round-trip', () => {
   const locations: AppLocation[] = [
     { kind: 'chat' },
+    { kind: 'patch', runId: 'wrun_parent' },
     { kind: 'knowledge', section: 'profile' },
     { kind: 'knowledge', section: 'preferences' },
     { kind: 'knowledge', section: 'knowledge' },
@@ -73,6 +81,7 @@ describe('serialize/parse round-trip', () => {
 describe('viewForLocation render mapping', () => {
   it('maps each kind onto its shell view container', () => {
     expect(viewForLocation({ kind: 'chat' })).toBe('chat')
+    expect(viewForLocation({ kind: 'patch', runId: 'wrun_parent' })).toBe('patch')
     expect(viewForLocation({ kind: 'editor', target: 'workflows' })).toBe('edit')
     expect(viewForLocation({ kind: 'settings', section: 'providers' })).toBe('settings')
     expect(viewForLocation({ kind: 'knowledge', section: 'profile' })).toBe('knowledge')

@@ -2,6 +2,8 @@
 
 import json
 
+from morrow.adapters.state.workflow_records import load_workflow_record
+from morrow.core.domain import canonical_json_bytes
 from morrow.core.execution import StaleRowVersionError
 from morrow.core.workflows.planning import (
     DraftVersion,
@@ -11,9 +13,9 @@ from morrow.core.workflows.planning import (
     TaskPlanProvenance,
 )
 
-_PAUSE_FACT_KINDS = frozenset({"pause", "resume", "shutdown"})
-_PAUSE_FACT_LIFECYCLES = frozenset({"requested", "quiescing", "suspended", "resumed"})
-_PAUSE_FACT_REASONS = frozenset({"user_interrupt", "shutdown"})
+_EVENT_OPERATION_ID = (
+    "CASE WHEN json_valid(body_json) THEN json_extract(body_json, '$.operation_id') END"
+)
 
 
 class SqlitePlanningJournal:
@@ -22,11 +24,43 @@ class SqlitePlanningJournal:
         self.backend = workflows.backend
 
     def binding(self, workspace_id, session_id, identity=None):
-        return self.workflows._load(
+        if identity is None:
+            active = self.active_bindings(workspace_id, session_id, limit=2)
+            return active[0] if len(active) == 1 else None
+        return load_workflow_record(
+            self.backend,
             PlanningBinding,
             "SELECT body_json FROM workflow_planning_bindings WHERE workspace_id=? AND session_id=? "
-            + ("AND planning_binding_id=?" if identity else "AND status='active'"),
-            (workspace_id, session_id, identity) if identity else (workspace_id, session_id),
+            "AND planning_binding_id=?",
+            (workspace_id, session_id, identity),
+        )
+
+    def active_bindings(self, workspace_id, session_id, *, limit=24):
+        items = self.backend.read_all(
+            "SELECT body_json FROM workflow_planning_bindings "
+            "WHERE workspace_id=? AND session_id=? AND status='active' "
+            "ORDER BY rowid DESC LIMIT ?",
+            (workspace_id, session_id, limit),
+        )
+        return tuple(PlanningBinding.model_validate_json(row[0]) for row in items)
+
+    def binding_for_parent(self, workspace_id, session_id, parent_run_id):
+        return load_workflow_record(
+            self.backend,
+            PlanningBinding,
+            "SELECT body_json FROM workflow_planning_bindings "
+            "WHERE workspace_id=? AND session_id=? AND status='active' "
+            "AND parent_run_id=?",
+            (workspace_id, session_id, parent_run_id or ""),
+        )
+
+    def binding_for_draft(self, workspace_id, session_id, draft_id):
+        return load_workflow_record(
+            self.backend,
+            PlanningBinding,
+            "SELECT body_json FROM workflow_planning_bindings "
+            "WHERE workspace_id=? AND session_id=? AND current_draft_id=?",
+            (workspace_id, session_id, draft_id),
         )
 
     def save_binding(self, value, *, expected=0):
@@ -87,21 +121,24 @@ class SqlitePlanningJournal:
                 )
             else:
                 if value.status == "active":
-                    current = self.binding(value.workspace_id, value.session_id)
+                    current = self.binding_for_parent(
+                        value.workspace_id, value.session_id, value.parent_run_id
+                    )
                     if current is not None:
-                        raise ValueError("active plan already exists for this session")
+                        raise ValueError("active plan already exists for this parent scope")
                 self.backend.executor().execute(
                     "INSERT INTO workflow_planning_bindings(workspace_id,session_id,current_draft_id,"
-                    "status,row_version,artifact_ids_json,body_json,planning_binding_id) "
-                    "VALUES(?,?,?,?,?,?,?,?)",
-                    args,
+                    "status,row_version,artifact_ids_json,body_json,planning_binding_id,parent_run_id) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (*args, value.parent_run_id or ""),
                 )
             return value
 
         return self.backend.transact(work)
 
     def operation(self, workspace_id, session_id, identity):
-        return self.workflows._load(
+        return load_workflow_record(
+            self.backend,
             PlanningOperation,
             "SELECT body_json FROM workflow_planning_operations WHERE workspace_id=? "
             "AND session_id=? AND planning_operation_id=?",
@@ -109,7 +146,8 @@ class SqlitePlanningJournal:
         )
 
     def command(self, workspace_id, command_id):
-        return self.workflows._load(
+        return load_workflow_record(
+            self.backend,
             PlanningOperation,
             "SELECT body_json FROM workflow_planning_operations WHERE workspace_id=? AND command_id=?",
             (workspace_id, command_id),
@@ -132,6 +170,7 @@ class SqlitePlanningJournal:
                     "base_draft_id",
                     "base_draft_version",
                     "created_at",
+                    "observation_start",
                 )
                 if old.status not in {"queued", "running"} or any(
                     getattr(old, k) != getattr(value, k) for k in immutable
@@ -188,94 +227,6 @@ class SqlitePlanningJournal:
 
         return self.backend.transact(work)
 
-    def append_pause_fact(
-        self,
-        workspace_id,
-        planning_operation_id,
-        *,
-        command_id,
-        fact_kind,
-        lifecycle,
-        reason,
-        control_generation,
-        body_json,
-        rebuild_json=None,
-        created_at,
-    ):
-        """Append one immutable pause/resume/shutdown lifecycle fact (P05.2)."""
-        if fact_kind not in _PAUSE_FACT_KINDS:
-            raise ValueError("unknown planning pause fact kind")
-        if lifecycle not in _PAUSE_FACT_LIFECYCLES:
-            raise ValueError("unknown planning pause fact lifecycle")
-        if reason not in _PAUSE_FACT_REASONS:
-            raise ValueError("unknown planning pause fact reason")
-        self.backend.executor().execute(
-            "INSERT INTO workflow_planning_pause_facts(workspace_id,planning_operation_id,"
-            "command_id,fact_kind,lifecycle,reason,control_generation,rebuild_json,body_json,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (
-                workspace_id,
-                planning_operation_id,
-                command_id,
-                fact_kind,
-                lifecycle,
-                reason,
-                control_generation,
-                rebuild_json,
-                body_json,
-                created_at,
-            ),
-        )
-
-    def pause_facts(self, workspace_id, planning_operation_id):
-        return self.backend.read_all(
-            "SELECT sequence,command_id,fact_kind,lifecycle,reason,control_generation,"
-            "rebuild_json,body_json,created_at FROM workflow_planning_pause_facts "
-            "WHERE workspace_id=? AND planning_operation_id=? ORDER BY sequence",
-            (workspace_id, planning_operation_id),
-        )
-
-    def latest_pause_lifecycle(self, workspace_id, planning_operation_id):
-        row = self.backend.read_one(
-            "SELECT lifecycle FROM workflow_planning_pause_facts "
-            "WHERE workspace_id=? AND planning_operation_id=? ORDER BY sequence DESC LIMIT 1",
-            (workspace_id, planning_operation_id),
-        )
-        return row[0] if row else None
-
-    def pause_pending(self, workspace_id, planning_operation_id):
-        """True while a pause intent is accepted but the safe point not reached."""
-        return self.latest_pause_lifecycle(workspace_id, planning_operation_id) in {
-            "requested",
-            "quiescing",
-        }
-
-    def paused(self, workspace_id, planning_operation_id):
-        """True when the operation sits at a durable suspended safe point."""
-        return self.latest_pause_lifecycle(workspace_id, planning_operation_id) == "suspended"
-
-    def open_pause_command(self, workspace_id, planning_operation_id):
-        """The pause command that is still pending suspension, if any."""
-        row = self.backend.read_one(
-            "SELECT command_id FROM workflow_planning_pause_facts "
-            "WHERE workspace_id=? AND planning_operation_id=? AND lifecycle IN ('requested','quiescing') "
-            "ORDER BY sequence DESC LIMIT 1",
-            (workspace_id, planning_operation_id),
-        )
-        return row[0] if row else None
-
-    def suspend_snapshot(self, workspace_id, planning_operation_id):
-        """Latest suspended fact's rebuild snapshot, or None (never suspended)."""
-        row = self.backend.read_one(
-            "SELECT rebuild_json FROM workflow_planning_pause_facts "
-            "WHERE workspace_id=? AND planning_operation_id=? AND lifecycle='suspended' "
-            "ORDER BY sequence DESC LIMIT 1",
-            (workspace_id, planning_operation_id),
-        )
-        if row is None or row[0] is None:
-            return None
-        return json.loads(row[0])
-
     def save_outcome(
         self,
         workspace_id,
@@ -327,12 +278,61 @@ class SqlitePlanningJournal:
 
     def latest_outcome_revision(self, workspace_id, planning_operation_id, layer):
         row = self.backend.read_one(
-            "SELECT revision FROM workflow_planning_request_outcomes "
-            "WHERE workspace_id=? AND planning_operation_id=? AND layer=? "
-            "ORDER BY rowid DESC LIMIT 1",
+            "SELECT coalesce(max(revision), 0) FROM workflow_planning_request_outcomes "
+            "WHERE workspace_id=? AND planning_operation_id=? AND layer=?",
             (workspace_id, planning_operation_id, layer),
         )
-        return row[0] if row else 0
+        return int(row[0]) if row else 0
+
+    def next_outcome_revision(self, workspace_id, planning_operation_id, layer):
+        return self.latest_outcome_revision(workspace_id, planning_operation_id, layer) + 1
+
+    def operation_ids(self, workspace_id, binding_id):
+        return tuple(
+            row[0]
+            for row in self.backend.read_all(
+                "SELECT planning_operation_id FROM workflow_planning_operations "
+                "WHERE workspace_id=? AND planning_binding_id=? ORDER BY rowid",
+                (workspace_id, binding_id),
+            )
+        )
+
+    def latest_model_request(self, operation_id):
+        row = self.backend.read_one(
+            "SELECT attempt,body_json FROM workflow_planning_requests "
+            "WHERE planning_operation_id=? ORDER BY attempt DESC LIMIT 1",
+            (operation_id,),
+        )
+        return (int(row[0]), json.loads(row[1])) if row is not None else None
+
+    def model_request(self, operation_id, attempt):
+        row = self.backend.read_one(
+            "SELECT body_json FROM workflow_planning_requests "
+            "WHERE planning_operation_id=? AND attempt=?",
+            (operation_id, attempt),
+        )
+        return json.loads(row[0]) if row is not None else None
+
+    def begin_model_request(self, operation_id, attempt, payload):
+        self.backend.executor().execute(
+            "INSERT INTO workflow_planning_requests VALUES(?,?,?) "
+            "ON CONFLICT(planning_operation_id,attempt) DO UPDATE SET body_json=excluded.body_json",
+            (operation_id, attempt, canonical_json_bytes(payload).decode()),
+        )
+
+    def update_model_request(self, operation_id, attempt, payload):
+        self.backend.executor().execute(
+            "UPDATE workflow_planning_requests SET body_json=? "
+            "WHERE planning_operation_id=? AND attempt=?",
+            (canonical_json_bytes(payload).decode(), operation_id, attempt),
+        )
+
+    def operation_session_id(self, operation_id):
+        row = self.backend.read_one(
+            "SELECT session_id FROM workflow_planning_operations WHERE planning_operation_id=?",
+            (operation_id,),
+        )
+        return row[0] if row is not None else None
 
     def next_request_sequence(self, workspace_id, planning_operation_id):
         row = self.backend.read_one(
@@ -343,7 +343,8 @@ class SqlitePlanningJournal:
         return (row[0] or 0) + 1
 
     def version(self, workspace_id, draft_id, version):
-        return self.workflows._load(
+        return load_workflow_record(
+            self.backend,
             DraftVersion,
             "SELECT body_json FROM workflow_draft_versions WHERE workspace_id=? AND draft_id=? AND version=?",
             (workspace_id, draft_id, version),
@@ -381,31 +382,141 @@ class SqlitePlanningJournal:
             )
         )
 
-    def operations(self, workspace_id, session_id, *, after="", limit=50):
-        if type(limit) is not int or not 1 <= limit <= 100:
-            raise ValueError("invalid operation page")
+    def active_operations(self, workspace_id, session_id=None, *, binding_id=None):
+        """Read all open operations in scope."""
+        scope = "workspace_id=?"
+        params = (workspace_id,)
+        if session_id is not None:
+            scope += " AND session_id=?"
+            params += (session_id,)
+        if binding_id is not None:
+            scope += " AND planning_binding_id=?"
+            params += (binding_id,)
         return tuple(
-            PlanningOperation.model_validate_json(row[0])
-            for row in self.backend.read_all(
-                "SELECT body_json FROM workflow_planning_operations WHERE workspace_id=? AND session_id=? "
-                "AND planning_operation_id>? ORDER BY planning_operation_id LIMIT ?",
-                (workspace_id, session_id, after, limit),
+            PlanningOperation.model_validate_json(body)
+            for (body,) in self.backend.read_all(
+                f"SELECT body_json FROM workflow_planning_operations WHERE {scope} "
+                "AND status IN ('queued','running') ORDER BY rowid DESC",
+                params,
             )
         )
 
+    def terminal_operations_with_open_requests(self, workspace_id):
+        return tuple(
+            PlanningOperation.model_validate_json(body)
+            for (body,) in self.backend.read_all(
+                "SELECT o.body_json FROM workflow_planning_operations o "
+                "WHERE o.workspace_id=? AND o.status NOT IN ('queued','running') AND EXISTS ("
+                "SELECT 1 FROM workflow_planning_requests r "
+                "WHERE r.planning_operation_id=o.planning_operation_id "
+                "AND json_extract(r.body_json,'$.status')='running')",
+                (workspace_id,),
+            )
+        )
+
+    def recovery_failure_id(self, workspace_id, session_id):
+        row = self.backend.read_one(
+            "SELECT planning_operation_id FROM workflow_planning_operations WHERE workspace_id=? "
+            "AND session_id=? AND status='failed' "
+            "AND json_extract(body_json, '$.error_code')='needs_recovery' "
+            "AND rowid > COALESCE((SELECT MAX(rowid) FROM workflow_planning_operations "
+            "WHERE workspace_id=? AND session_id=? AND status='succeeded' "
+            "AND json_extract(body_json, '$.operation') IN ('generate','revise','repair')),0) "
+            "ORDER BY rowid DESC LIMIT 1",
+            (workspace_id, session_id, workspace_id, session_id),
+        )
+        return row[0] if row else None
+
+    def latest_operation_for_binding(self, workspace_id, session_id, binding_id):
+        return load_workflow_record(
+            self.backend,
+            PlanningOperation,
+            "SELECT body_json FROM workflow_planning_operations WHERE workspace_id=? "
+            "AND session_id=? AND planning_binding_id=? ORDER BY rowid DESC LIMIT 1",
+            (workspace_id, session_id, binding_id),
+        )
+
+    def operation_page(self, workspace_id, session_id, *, before=None, limit=50):
+        """Return the latest page in insertion order with a cursor for older rows."""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("invalid operation page")
+        if before is not None and (type(before) is not int or before < 1):
+            raise ValueError("invalid operation cursor")
+        scope = "workspace_id=? AND session_id=?"
+        params = (workspace_id, session_id)
+        if before is not None:
+            scope += " AND rowid<?"
+            params += (before,)
+        rows = self.backend.read_all(
+            f"SELECT rowid, body_json FROM workflow_planning_operations WHERE {scope} "
+            "ORDER BY rowid DESC LIMIT ?",
+            (*params, limit + 1),
+        )
+        operations = tuple(
+            PlanningOperation.model_validate_json(body) for _, body in reversed(rows[:limit])
+        )
+        return operations, rows[limit - 1][0] if len(rows) > limit else None
+
+    def operations(self, workspace_id, session_id, *, limit=50):
+        return self.operation_page(workspace_id, session_id, limit=limit)[0]
+
     def event(self, workspace_id, session_id, payload):
-        self.backend.executor().execute(
-            "INSERT INTO workflow_planning_events(workspace_id,session_id,body_json) VALUES(?,?,?)",
+        ((sequence,),) = self.backend.executor().execute(
+            "INSERT INTO workflow_planning_events(workspace_id,session_id,body_json) VALUES(?,?,?) "
+            "RETURNING sequence",
             (workspace_id, session_id, json.dumps(payload)),
         )
         # Optional display-only hook (master plan P3.6): the durable fact above
         # stays the only owner; a listener failure never affects planning.
         listener = getattr(self, "activity_listener", None)
         if listener is not None:
-            try:
-                listener(workspace_id, session_id, payload)
-            except Exception:
-                pass
+            self.backend.after_commit(lambda: listener(workspace_id, session_id, payload, sequence))
+
+    def has_terminal_event_before(self, workspace_id, session_id, operation_id, sequence):
+        scope = (workspace_id, session_id, operation_id)
+        # A live operation cannot have terminal evidence. Avoid scanning the
+        # session's event history on ordinary request admission.
+        if self.backend.read_one(
+            "SELECT 1 FROM workflow_planning_operations WHERE workspace_id=? AND session_id=? "
+            "AND planning_operation_id=? AND status IN ('queued', 'running')",
+            scope,
+        ):
+            return False
+        return (
+            self.backend.read_one(
+                "SELECT 1 FROM workflow_planning_events WHERE workspace_id=? AND session_id=? "
+                f"AND {_EVENT_OPERATION_ID}=? AND sequence<? "
+                "AND CASE WHEN json_valid(body_json) THEN json_extract(body_json, '$.stage') "
+                "END='operation_terminal' LIMIT 1",
+                (*scope, sequence),
+            )
+            is not None
+        )
+
+    def replay_events(self, workspace_id, session_id, *, limit):
+        """Select recent activity, including the prior facts for the selected operations."""
+        if limit < 1:
+            return ()
+        scope = (workspace_id, session_id)
+        recent = self.backend.read_all(
+            "SELECT sequence, body_json FROM workflow_planning_events "
+            "WHERE workspace_id=? AND session_id=? ORDER BY sequence DESC LIMIT ?",
+            (*scope, limit + 1),
+        )
+        events = tuple(json.loads(body) for _, body in reversed(recent[:limit]))
+        if len(recent) <= limit:
+            return events
+        operation_ids = sorted(
+            {identity for event in events if isinstance(identity := event.get("operation_id"), str)}
+        )
+        prior = self.backend.read_all(
+            "SELECT body_json FROM workflow_planning_events "
+            "WHERE workspace_id=? AND session_id=? "
+            f"AND {_EVENT_OPERATION_ID} IN (SELECT value FROM json_each(?)) "
+            "AND sequence<? ORDER BY sequence",
+            (*scope, json.dumps(operation_ids), recent[limit - 1][0]),
+        )
+        return (*(json.loads(body) for (body,) in prior), *events)
 
     def events(self, workspace_id, session_id, *, after=0, limit=100):
         if not 1 <= limit <= 100 or after < 0:
@@ -420,7 +531,8 @@ class SqlitePlanningJournal:
         )
 
     def get_binding(self, workspace_id, binding_id):
-        return self.workflows._load(
+        return load_workflow_record(
+            self.backend,
             PlanningBinding,
             "SELECT body_json FROM workflow_planning_bindings "
             "WHERE workspace_id=? AND planning_binding_id=?",
@@ -428,7 +540,8 @@ class SqlitePlanningJournal:
         )
 
     def decision(self, workspace_id, identity):
-        return self.workflows._load(
+        return load_workflow_record(
+            self.backend,
             PlanDecision,
             "SELECT body_json FROM workflow_plan_decisions "
             "WHERE workspace_id=? AND plan_decision_id=?",
@@ -436,10 +549,20 @@ class SqlitePlanningJournal:
         )
 
     def decision_command(self, workspace_id, command_id):
-        return self.workflows._load(
+        return load_workflow_record(
+            self.backend,
             PlanDecision,
             "SELECT body_json FROM workflow_plan_decisions WHERE workspace_id=? AND command_id=?",
             (workspace_id, command_id),
+        )
+
+    def accepted_change(self, workspace_id, result_run_id):
+        return load_workflow_record(
+            self.backend,
+            PlanDecision,
+            "SELECT body_json FROM workflow_plan_decisions "
+            "WHERE workspace_id=? AND result_id=? AND decision='accept_change'",
+            (workspace_id, result_run_id),
         )
 
     def save_decision(self, value: PlanDecision):
@@ -476,11 +599,24 @@ class SqlitePlanningJournal:
         return self.backend.transact(work)
 
     def provenance(self, workspace_id, revision_id):
-        return self.workflows._load(
+        return load_workflow_record(
+            self.backend,
             TaskPlanProvenance,
             "SELECT body_json FROM workflow_task_plan_provenance "
             "WHERE workspace_id=? AND workflow_revision_id=?",
             (workspace_id, revision_id),
+        )
+
+    def binding_has_started(self, workspace_id, binding_id):
+        # Older non-isolated runs left their bindings active after Start.
+        return (
+            self.backend.read_one(
+                "SELECT 1 FROM workflow_task_plan_provenance "
+                "WHERE workspace_id=? AND planning_binding_id=? AND origin IN ('initial','repair') "
+                "LIMIT 1",
+                (workspace_id, binding_id),
+            )
+            is not None
         )
 
     def decisions(self, workspace_id, session_id):
@@ -491,3 +627,20 @@ class SqlitePlanningJournal:
         )
         values = tuple(PlanDecision.model_validate_json(row[0]) for row in rows)
         return tuple(sorted(values, key=lambda item: item.created_at, reverse=True))
+
+    def current_run_id(self, workspace_id, session_id):
+        row = self.backend.read_one(
+            "SELECT d.result_id FROM workflow_plan_decisions d JOIN workflow_runs r "
+            "ON r.workflow_run_id=d.result_id AND r.workspace_id=d.workspace_id "
+            "WHERE d.workspace_id=? AND d.session_id=? AND d.decision IN ('start','accept_change') "
+            "ORDER BY d.rowid DESC LIMIT 1",
+            (workspace_id, session_id),
+        )
+        return row[0] if row else None
+
+    def event_head(self, workspace_id, session_id):
+        return self.backend.read_one(
+            "SELECT coalesce(max(sequence),0) FROM workflow_planning_events "
+            "WHERE workspace_id=? AND session_id=?",
+            (workspace_id, session_id),
+        )[0]

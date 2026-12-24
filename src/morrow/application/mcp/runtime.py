@@ -796,6 +796,7 @@ def register_mcp_tools(
                 refs = artifact_references(normalized)
                 return ToolHandlerOutcome(
                     payload=normalized.model_dump(mode="json"),
+                    reported_failure=normalized.is_error,
                     artifact_refs=refs,
                     mcp_result_artifact_refs=refs,
                 )

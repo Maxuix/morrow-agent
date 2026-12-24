@@ -18,6 +18,8 @@ export type AssetCommandResult =
 export interface AssetCommandEntry {
   name: string
   label: string
+  shortcut?: boolean
+  acceptsArguments?: boolean
 }
 
 const PREFERENCE_FOCUS: Record<string, KnowledgeFocus> = {
@@ -116,6 +118,9 @@ export function resolveAssetCommand(text: string): AssetCommandResult | null {
     )
   }
 
+  if (trimmed === '/tools') return { kind: 'navigate', location: { kind: 'tools', section: 'catalog' } }
+  if (trimmed === '/workflows') return { kind: 'navigate', location: { kind: 'editor', target: 'workflows' } }
+
   if (root === '/skills') {
     const rest = trimmed.slice('/skills'.length).trim()
     return {
@@ -165,12 +170,14 @@ export function applyAssetCommand(
 /** Composer menu entries. Labels describe the new left-page destinations. */
 export const knowledgeCommands: Record<string, { label: string }> = {}
 const catalog: AssetCommandEntry[] = [
-  { name: '/preferences', label: '打开行为偏好' },
-  { name: '/workspace', label: '打开项目画像' },
-  { name: '/learn', label: '本轮学习审阅' },
-  { name: '/memory', label: '打开知识库' },
-  { name: '/skills', label: '打开 Skills' },
-  { name: '/mcp', label: '打开 MCP 服务' },
+  { name: '/preferences', acceptsArguments: true, label: '打开行为偏好' },
+  { name: '/workspace', acceptsArguments: true, label: '打开项目画像' },
+  { name: '/learn', acceptsArguments: true, label: '本轮学习审阅' },
+  { name: '/memory', acceptsArguments: true, label: '打开知识库' },
+  { name: '/tools', shortcut: true, label: '工具目录' },
+  { name: '/skills', shortcut: true, acceptsArguments: true, label: '技能' },
+  { name: '/mcp', shortcut: true, acceptsArguments: true, label: 'MCP 服务' },
+  { name: '/workflows', shortcut: true, label: '打开工作流模板管理' },
 ]
 for (const sub of ['list', 'show', 'add', 'replace', 'remove', 'enable', 'disable']) {
   catalog.push({ name: `/preferences ${sub}`, label: '打开行为偏好' })

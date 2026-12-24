@@ -111,6 +111,8 @@ class LearningCommandMixin:
                 value=saved,
             )
         if operation == "status":
+            if len(parts) > 2:
+                return CommandResult(["用法：/learn status"])
             status = self.api.learning_status()
             return CommandResult(
                 [
@@ -121,6 +123,8 @@ class LearningCommandMixin:
                 value=status,
             )
         if operation in {"inbox", "list"}:
+            if len(parts) > 2:
+                return CommandResult(["用法：/learn inbox"])
             page = self.api.list_learning_candidate_views(
                 status=LearningCandidateStatus.PROPOSED,
                 limit=50,
@@ -136,6 +140,8 @@ class LearningCommandMixin:
                 )
             return CommandResult(lines, value=page)
         if operation == "reviews":
+            if len(parts) > 2:
+                return CommandResult(["用法：/learn reviews"])
             page = self.api.list_learning_review_views(limit=50)
             lines = [f"Learning Reviews：{len(page.items)} 个"]
             lines.extend(
@@ -157,7 +163,7 @@ class LearningCommandMixin:
                 value=review.review_id,
             )
         if operation == "promotions":
-            if len(parts) >= 4:
+            if len(parts) == 4:
                 action = parts[3].casefold()
                 if action not in {"retry", "finalize", "cancel", "abort"}:
                     raise ApplicationError(ApplicationErrorCode.INVALID, "配置恢复动作无效")
@@ -173,6 +179,10 @@ class LearningCommandMixin:
                     action="learning_promotion_recovery_preview",
                     value=LearningPromotionRecoveryRequest(operation_id, action),
                 )
+            if len(parts) != 2:
+                return CommandResult(
+                    ["用法：/learn promotions [<operation-id> <retry|finalize|cancel|abort>]"]
+                )
             items = self.api.list_learning_promotions()
             lines = [f"配置 promotions：{len(items)} 个"]
             lines.extend(
@@ -182,7 +192,7 @@ class LearningCommandMixin:
             )
             return CommandResult(lines, value=items)
         if operation == "undo":
-            if len(parts) < 3:
+            if len(parts) != 3:
                 return CommandResult(["用法：/learn undo <activation-id>"])
             activation = self.api.get_learning_activation(parts[2])
             if activation is None:
@@ -194,7 +204,7 @@ class LearningCommandMixin:
                 value=parts[2],
             )
         if operation == "show":
-            if len(parts) < 3:
+            if len(parts) != 3:
                 return CommandResult(["用法：/learn show <candidate-id>"])
             view = self.api.get_learning_candidate_view(parts[2])
             if view is None:
@@ -203,11 +213,13 @@ class LearningCommandMixin:
         if operation in {"accept", "edit", "reject"}:
             if len(parts) < 3:
                 return CommandResult([f"用法：/learn {operation} <candidate-id>"])
-            view = self.api.get_learning_candidate_view(parts[2])
-            if view is None:
-                return CommandResult(["Learning Candidate 不存在。"])
             if operation == "reject":
-                never_suggest = "--never-suggest" in parts[3:]
+                if parts[3:] not in ([], ["--never-suggest"]):
+                    return CommandResult(["用法：/learn reject <candidate-id> [--never-suggest]"])
+                view = self.api.get_learning_candidate_view(parts[2])
+                if view is None:
+                    return CommandResult(["Learning Candidate 不存在。"])
+                never_suggest = parts[3:] == ["--never-suggest"]
                 decision_intent = (
                     LearningCandidateDecisionKind.REJECT_AND_SUPPRESS
                     if never_suggest
@@ -227,6 +239,9 @@ class LearningCommandMixin:
                     ),
                 )
             scope, resolution = self._parse_learning_options(parts[3:])
+            view = self.api.get_learning_candidate_view(parts[2])
+            if view is None:
+                return CommandResult(["Learning Candidate 不存在。"])
             preview = self.api.preview_learning_candidate_decision(
                 view.candidate.candidate_id,
                 edit=(view.candidate.proposed_payload if operation == "edit" else None),
@@ -338,7 +353,7 @@ class LearningCommandMixin:
             )
             return CommandResult(lines, value=page)
         if operation == "show":
-            if len(parts) < 3:
+            if len(parts) != 3:
                 return CommandResult(["用法：/memory show <knowledge-id>"])
             value = self.api.get_project_knowledge(parts[2])
             if value is None:
@@ -355,7 +370,7 @@ class LearningCommandMixin:
                 value=value,
             )
         if operation in {"disable", "enable", "dispute", "delete"}:
-            if len(parts) < 3:
+            if len(parts) != 3:
                 return CommandResult([f"用法：/memory {operation} <knowledge-id>"])
             value = self.api.get_project_knowledge(parts[2])
             if value is None:

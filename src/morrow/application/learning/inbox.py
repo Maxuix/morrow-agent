@@ -102,8 +102,9 @@ class LearningApplicationService:
     def policy_status(self) -> LearningPolicyStatus:
         return self.policy.get_status()
 
-    def status(self) -> LearningStatusView:
-        self._expire_due_candidates()
+    def status(self, *, expire_due: bool = True) -> LearningStatusView:
+        if expire_due:
+            self._expire_due_candidates()
         policy = self.policy_status()
         return LearningStatusView(
             policy=policy.policy,
@@ -198,7 +199,13 @@ class LearningApplicationService:
                 offset=offset,
             )
         )
-        page = tuple(LearningCandidateSummary.from_candidate(candidate) for candidate in candidates)
+        now = _now(self.context)
+        page = tuple(
+            LearningCandidateSummary.from_candidate(candidate).model_copy(
+                update={"expired": candidate.status == "proposed" and candidate.expires_at <= now}
+            )
+            for candidate in candidates
+        )
         next_cursor = str(offset + len(page)) if len(page) == limit else None
         return QueryPage(page, next_cursor)
 

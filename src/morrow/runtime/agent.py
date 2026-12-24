@@ -20,6 +20,7 @@ from morrow.core.application import ApplicationError
 from morrow.core.capabilities import ToolRunContext
 from morrow.core.compaction import CompactionSummary, TokenAccountingBasis
 from morrow.core.diagnostics import PublicDiagnosticError
+from morrow.core.domain import CONVERSATION_RECORD_MAX_BYTES
 from morrow.core.events import completion_payload, make_event
 from morrow.core.execution import (
     DurableToolExecution,
@@ -46,22 +47,26 @@ from morrow.core.models import (
     ModelProviderError,
     ModelRef,
     ModelUsage,
+    OutputLimitCause,
     ProtocolModel,
     ToolDefinition,
     UserMessage,
+    provider_error_message,
     sanitize_text,
     utc_now,
 )
+from morrow.core.observability import ObservationPoint, ObservationSpan
 from morrow.core.ports import Clock, IdSource, ModelContentObserver, ModelProvider
 from morrow.runtime.completion_check import (
     MAX_COMPLETION_REVIEWS,
     check_completion,
     completion_review_prompt,
+    completion_work_count,
     has_acceptance_cues,
 )
 from morrow.runtime.conversation import ConversationLogError
 from morrow.runtime.deadline import RunDeadline, RunDeadlineExceeded
-from morrow.runtime.durable_log import durable_call_id
+from morrow.runtime.durable_log import assistant_fits_storage, durable_call_id
 from morrow.runtime.ids import RandomIdSource
 from morrow.runtime.provider_retry import RetryWait, next_provider_retry_delay
 from morrow.runtime.reasoning_filter import ReasoningRedactor
@@ -114,6 +119,7 @@ MODEL_ERROR_STOPS = {
     ModelErrorCode.RATE_LIMIT: AgentStopCode.PROVIDER_RATE_LIMIT,
     ModelErrorCode.TIMEOUT: AgentStopCode.PROVIDER_TIMEOUT,
     ModelErrorCode.INVALID_RESPONSE: AgentStopCode.INVALID_RESPONSE,
+    ModelErrorCode.TOOL_REPLAY_UNAVAILABLE: AgentStopCode.PROVIDER_TOOL_REPLAY,
     ModelErrorCode.CONTEXT_OVERFLOW: AgentStopCode.CONTEXT_BUDGET,
     ModelErrorCode.INTERNAL: AgentStopCode.INTERNAL,
 }
@@ -171,6 +177,7 @@ class ModelCallRunner:
                     self._outcome = self._classify_completion(model_event)
                 elif model_event.kind == "error":
                     self._outcome = ModelCallOutcome(
+                        finish_reason=model_event.finish_reason,
                         failure=model_event.failure
                         or ModelFailure(
                             code=ModelErrorCode.INTERNAL,
@@ -208,7 +215,7 @@ class ModelCallRunner:
                         message="模型服务发生未预期错误",
                     )
                 ),
-                usage=self._outcome.usage,
+                usage=exc.usage if isinstance(exc, ModelProviderError) else self._outcome.usage,
                 cost=self._outcome.cost,
             )
 
@@ -281,9 +288,19 @@ def _pending_cancellation() -> bool:
 
 def _consume_cancellation_request() -> None:
     task = asyncio.current_task()
-    if task is not None:
-        while task.cancelling():
-            task.uncancel()
+    if task is not None and task.cancelling():
+        task.uncancel()
+
+
+async def _yield_if_cancelled() -> None:
+    """Deliver a pending cancellation through a real await boundary.
+
+    In CPython 3.12, calling ``task.uncancel()`` after a synchronous
+    ``cancelling()`` check leaves the task's pending cancellation flag armed,
+    so the parent awaiting the task still receives ``CancelledError``.
+    """
+    if _pending_cancellation():
+        await asyncio.sleep(0)
 
 
 async def _next_stream_event(stream):
@@ -413,7 +430,6 @@ class _AgentRunState:
     paused_generation: int | None = None
     internal_phase: str = "run_setup"
     stop_detail: str | None = None
-    pending_steering_text: str | None = None
     failure_streak_key: tuple[str, str, str, str, str] | None = None
     failure_streak_count: int = 0
     success_streak_key: tuple[str, str, str] | None = None
@@ -494,11 +510,13 @@ class _RunEventEmitter:
         stop_code: AgentStopCode,
         *,
         interrupted: tuple[str, ...] = (),
+        output_limit_cause: OutputLimitCause | None = None,
     ) -> tuple[AgentEvent, AgentEvent]:
         self.session.finish_turn(
             FinishReason.ERROR,
             interrupted_call_ids=interrupted,
             stop_code=stop_code,
+            output_limit_cause=output_limit_cause,
         )
         self.retain_facts(FinishReason.ERROR.value)
         return self.fatal(message, stop_code)
@@ -571,18 +589,6 @@ class AgentLoop:
         # exact existing path — no control reads, no wake tasks, no new events.
         self.pause_control = pause_control
         self.monotonic_clock = monotonic_clock
-        self.tool_cycle = (
-            ToolCycleExecutor(
-                tool_executor,
-                self.run_policy,
-                wall_now=self._wall_now,
-                activity_listener=self._tool_activity_listener,
-                output_listener_factory=self._tool_output_listener_factory,
-                pause_control=pause_control,
-            )
-            if tool_executor is not None
-            else None
-        )
 
     def _tool_output_listener_factory(self, call):
         """Bounded realtime stdout/stderr sink for one tool call (P4.3)."""
@@ -754,16 +760,6 @@ class AgentLoop:
             result = await result
         return result is not None
 
-    async def _take_steering(self, session: Session):
-        """Atomically consume one pending steering entry (P6.3 inject mode)."""
-        control = self.runtime_control
-        if control is None:
-            return None
-        result = control.consume_first_steering(session.session_id)
-        if inspect.isawaitable(result):
-            result = await result
-        return result
-
     async def _compact_context(
         self,
         session: Session,
@@ -787,6 +783,10 @@ class AgentLoop:
         )
         if candidate is None:
             return False
+        source_log = session.log
+        source_id = session.session_id
+        source_snapshot = source_log.snapshot()
+        source_boundary = session.compaction_boundary_sequence
         session.compaction_in_progress = True
         try:
             try:
@@ -835,6 +835,13 @@ class AgentLoop:
                     cause_phase="summary_request",
                     cause_code="internal_error",
                 ) from exc
+            if (
+                session.session_id != source_id
+                or session.log is not source_log
+                or session.log.snapshot() != source_snapshot
+                or session.compaction_boundary_sequence != source_boundary
+            ):
+                raise ContextBudgetError("压缩期间会话已变化，已放弃过期摘要")
             # Persistence and in-memory installation are outside the summary
             # fallback boundary. A failed commit must not become an omission.
             durable_runtime = session.durable_runtime
@@ -935,6 +942,7 @@ class AgentLoop:
                         failure.failure,
                         cause_phase=phase,
                         http_status_class=failure.http_status_class,
+                        usage=failure.usage,
                     )
             finally:
                 if admission is not None and request_settler is not None:
@@ -949,7 +957,9 @@ class AgentLoop:
                         if completion and not cancelled
                         else None,
                         error_code=failure.code if failure else None,
-                        usage=completion.usage if completion else ModelUsage.unavailable(),
+                        usage=completion.usage
+                        if completion
+                        else (failure.usage if failure else None),
                         cost=completion.cost if completion else ModelCost.unavailable(),
                     )
             if failure is None:
@@ -982,7 +992,9 @@ class AgentLoop:
                 retry_observer(delay)
             await self.retry_sleep(delay)
 
-    async def compact_idle(self, session: Session, *, instructions: str = "") -> bool:
+    async def compact_idle(
+        self, session: Session, *, instructions: str = "", prepared=None
+    ) -> bool:
         """Run the manual Pi-style compaction command only while the Session is idle."""
 
         if session.read_only:
@@ -991,9 +1003,9 @@ class AgentLoop:
             raise ContextBudgetError("手动上下文压缩只能在 Session 空闲时执行")
         return await self._compact_context(
             session,
-            self.runner.provider,
-            self.runner.model,
-            self.context_builder,
+            prepared.provider if prepared else self.runner.provider,
+            prepared.model if prepared else self.runner.model,
+            prepared.context_builder if prepared else self.context_builder,
             instructions=instructions,
         )
 
@@ -1034,6 +1046,7 @@ class AgentLoop:
             session.latest_model_usage_message_count = None
         if not resume_current_turn:
             session.pending_prompt_projection = None
+            session.project_context = None
         prompt_projection = None
         if not resume_current_turn and startup_error is None:
             prepare_prompt = getattr(context_builder, "prepare_prompt_projection", None)
@@ -1066,11 +1079,7 @@ class AgentLoop:
                     ),
                 }
             )
-        runner = ModelCallRunner(
-            provider,
-            model,
-            prepared.spec.provider_runtime.generation if prepared is not None else None,
-        )
+        generation = prepared.spec.provider_runtime.generation if prepared is not None else None
         tool_cycle = (
             ToolCycleExecutor(
                 tool_executor,
@@ -1078,6 +1087,7 @@ class AgentLoop:
                 wall_now=self._wall_now,
                 activity_listener=self._tool_activity_listener,
                 output_listener_factory=self._tool_output_listener_factory,
+                pause_control=self.pause_control,
             )
             if tool_executor is not None
             else None
@@ -1098,7 +1108,7 @@ class AgentLoop:
             agent_run_id=initial_agent_run_id,
         )
         completion_review_count = 0
-        completion_review_tool_calls = 0
+        completion_review_work_count = 0
         pending_completion_review: str | None = None
 
         observation_runtime = (
@@ -1107,6 +1117,12 @@ class AgentLoop:
             and callable(getattr(durable_runtime, "admit_model_request", None))
             else None
         )
+
+        def observation_point() -> ObservationPoint:
+            wall = self.clock.now if self.clock is not None else utc_now
+            return ObservationPoint.capture(self.monotonic_clock, wall)
+
+        run_started = observation_point() if observation_runtime is not None else None
 
         def install_agent_run(agent_run_id: str | None) -> None:
             if agent_run_id is None:
@@ -1131,9 +1147,15 @@ class AgentLoop:
             requests = observation.requests
             latest = observation.requests[-1]
             latest_is_open = latest.state.value == "admitted"
+            reusable_open = latest_is_open and latest.context_manifest is None
+            if latest_is_open and not reusable_open:
+                # Resuming reprojects current rules into a new revision. Close the
+                # interrupted wait with unknown usage; never reuse its request ID
+                # for different source evidence or bypass the next budget admission.
+                settle_model_request(latest, state_name="cancelled")
             state.model_attempts = max(
                 0,
-                max(item.attempt_ordinal for item in requests) - (1 if latest_is_open else 0),
+                max(item.attempt_ordinal for item in requests) - (1 if reusable_open else 0),
             )
             state.max_estimated_request_chars = max(
                 item.estimated_request_chars for item in requests
@@ -1162,14 +1184,9 @@ class AgentLoop:
                 state.total_retry_count = retry_progress.total_retry_count
                 state.retry_count = retry_progress.consecutive_model_retries
                 state.summary_retry_count = retry_progress.summary_retry_count
-                if retry_progress.total_retry_wait_seconds is not None:
-                    state.retry_wait.seconds = retry_progress.retry_wait_seconds or 0.0
-                    state.retry_wait.total_seconds = retry_progress.total_retry_wait_seconds
-                    state.retry_wait.started_at = retry_progress.retry_window_started_at
-                else:
-                    # Older rows lack delays; do not grant a fresh budget on resume.
-                    state.retry_wait.seconds = min(state.retry_count * 60.0, 120.0)
-                    state.retry_wait.total_seconds = min(state.total_retry_count * 60.0, 600.0)
+                state.retry_wait.seconds = retry_progress.retry_wait_seconds
+                state.retry_wait.total_seconds = retry_progress.total_retry_wait_seconds
+                state.retry_wait.started_at = retry_progress.retry_window_started_at
                 if state.retry_count and state.retry_wait.started_at is None:
                     state.retry_wait.started_at = self._wall_now(session) - timedelta(seconds=120)
                 return
@@ -1201,22 +1218,27 @@ class AgentLoop:
             error_code: ModelErrorCode | None = None,
             usage: ModelUsage | None = None,
             cost: ModelCost | None = None,
+            first_response: ObservationPoint | None = None,
         ) -> None:
             if admission is None or observation_runtime is None:
                 return
-            try:
-                observation_runtime.settle_model_request(
-                    admission.model_request_id,
-                    state=state_name,
-                    finish_reason=finish_reason,
-                    error_code=error_code,
-                    usage=usage or ModelUsage.unavailable(),
-                    cost=cost or ModelCost.unavailable(),
-                )
-            except Exception:
-                # A failed observation write remains visible as an open request;
-                # it must never replace the existing public terminal lifecycle.
-                return
+            facts = dict(
+                state=state_name,
+                finish_reason=finish_reason,
+                error_code=error_code,
+                usage=usage or ModelUsage.unavailable(),
+                cost=cost or ModelCost.unavailable(),
+                ended=observation_point(),
+                first_response=first_response,
+            )
+            # Retry only the idempotent journal write, with identical timing facts.
+            for attempt in range(2):
+                try:
+                    observation_runtime.settle_model_request(admission.model_request_id, **facts)
+                    return
+                except Exception as exc:
+                    if attempt:
+                        logger.warning("request settlement incomplete: %s", type(exc).__name__)
 
         def persist_retry_progress() -> None:
             if (
@@ -1267,6 +1289,7 @@ class AgentLoop:
                 keep_recent_tokens=policy.keep_recent_tokens,
                 accounting_basis=TokenAccountingBasis.PI_ESTIMATOR,
                 compaction_required=True,
+                started=observation_point(),
             )
 
         def finalize_observation() -> None:
@@ -1307,6 +1330,9 @@ class AgentLoop:
                     validation_outcome=run_metrics.validation_outcome,
                     execution_finished=run_metrics.execution_finished,
                     goal_verification=run_metrics.goal_verification,
+                    timing=ObservationSpan(start=run_started, end=observation_point())
+                    if run_started is not None
+                    else None,
                 )
             except Exception:
                 # Observation persistence must never leak raw storage details into
@@ -1339,6 +1365,7 @@ class AgentLoop:
             interrupted: tuple[str, ...] = (),
             cause_phase: str | None = None,
             cause_code: str | None = None,
+            output_limit_cause: OutputLimitCause | None = None,
         ) -> tuple[AgentEvent, ...]:
             state.terminal_finish_reason = FinishReason.ERROR
             state.stop_code = stop_code
@@ -1356,7 +1383,15 @@ class AgentLoop:
                 if cause_phase is not None and cause_code is not None
                 else ()
             )
-            return (*diagnostic, *emit_terminal_error(message, stop_code, interrupted=interrupted))
+            return (
+                *diagnostic,
+                *emit_terminal_error(
+                    message,
+                    stop_code,
+                    interrupted=interrupted,
+                    output_limit_cause=output_limit_cause,
+                ),
+            )
 
         def compaction_failure_event(exc: ContextBudgetError) -> AgentEvent:
             return event(
@@ -1384,7 +1419,12 @@ class AgentLoop:
             )
 
         async def finish_interrupted(
-            signal, *, partial_text: str = "", stop_code=AgentStopCode.USER_PAUSE
+            signal,
+            *,
+            partial_text: str = "",
+            stop_code=AgentStopCode.USER_PAUSE,
+            message: str | None = None,
+            output_limit_cause: OutputLimitCause | None = None,
         ):
             """Typed user-pause terminal: close this turn, never the task.
 
@@ -1408,6 +1448,7 @@ class AgentLoop:
                 "用户已暂停，未开始的工具调用不再执行",
                 tool_executor=tool_executor,
                 result_limit=state.active_result_limit,
+                preserve_approval=stop_code is AgentStopCode.USER_PAUSE,
             )
             for status_event in synthetic_statuses(
                 unresolved,
@@ -1421,6 +1462,7 @@ class AgentLoop:
                         FinishReason.INTERRUPTED,
                         interrupted_call_ids=interrupted,
                         stop_code=stop_code,
+                        output_limit_cause=output_limit_cause,
                     )
                 except ConversationLogError:
                     pass
@@ -1435,12 +1477,45 @@ class AgentLoop:
                     pass
             payload = completion_payload(FinishReason.INTERRUPTED, fragment, stop_code=stop_code)
             payload["reason"] = reason
+            if stop_code is AgentStopCode.PROVIDER_TOOL_REPLAY:
+                message = provider_error_message(ModelErrorCode.TOOL_REPLAY_UNAVAILABLE)
+            if message is not None:
+                payload["message"] = message
             if signal is not None:
                 payload["control_generation"] = signal.control_generation
             if interrupted:
                 payload["interrupted_call_ids"] = list(interrupted)
             yield event("status.changed", {"status": "paused", "reason": reason})
             yield event("turn.completed", payload)
+
+        async def stop_at_output_limit(
+            cause: OutputLimitCause, message: str, *, partial_text: str = ""
+        ):
+            yield event(
+                "status.changed",
+                {
+                    "status": "terminal_cause",
+                    "cause_phase": "output_limit",
+                    "cause_code": cause.value,
+                },
+            )
+            if self.pause_control is not None and (
+                cause is OutputLimitCause.PROVIDER_LENGTH
+                or getattr(durable_runtime, "workflow_leaf", None) is not None
+            ):
+                async for item in finish_interrupted(
+                    None,
+                    partial_text=partial_text,
+                    stop_code=AgentStopCode.MODEL_OUTPUT_LIMIT,
+                    message=message,
+                    output_limit_cause=cause,
+                ):
+                    yield item
+            else:
+                for item in terminal_error(
+                    message, AgentStopCode.MODEL_OUTPUT_LIMIT, output_limit_cause=cause
+                ):
+                    yield item
 
         try:
             if startup_error is not None:
@@ -1605,13 +1680,16 @@ class AgentLoop:
             # Freeze the run's authority before the first model request. Local
             # resource activation may create a grant only before this boundary.
             freeze_permissions()
+            replay_check = (
+                getattr(provider, "check_replay_before_resume", None)
+                if resume_current_turn and not session.log.unresolved_call_ids
+                else None
+            )
             while True:
                 state.internal_phase = "run_control"
                 if deadline is not None:
                     deadline.require_work()
-                if _pending_cancellation():
-                    _consume_cancellation_request()
-                    raise asyncio.CancelledError
+                await _yield_if_cancelled()
                 pause_signal = self._pause_signal(session)
                 if pause_signal is not None:
                     # Durable pause accepted: no new model/tool admission may
@@ -1619,21 +1697,25 @@ class AgentLoop:
                     async for interrupted_event in finish_interrupted(pause_signal):
                         yield interrupted_event
                     return
-                steering_entry = None
+                if callable(replay_check):
+                    failure = replay_check(model, session.log.messages_view())
+                    replay_check = None
+                    if failure is not None:
+                        stop_code = MODEL_ERROR_STOPS[failure.code]
+                        if self.pause_control is not None:
+                            async for item in finish_interrupted(None, stop_code=stop_code):
+                                yield item
+                        else:
+                            for item in terminal_error(failure.message, stop_code):
+                                yield item
+                        return
+                steering_batch = ()
                 if await self._steering_pending(session):
                     if self.steering_mode == "inject":
-                        # Leaf drive: consume atomically (at-most-once) and
-                        # inject into THIS request; the turn stays open.
-                        steering_entry = await self._take_steering(session)
-                        if steering_entry is not None:
-                            yield event(
-                                "status.changed",
-                                {
-                                    "status": "steered",
-                                    "receipt": "applied",
-                                    "client_message_id": steering_entry["client_message_id"],
-                                },
-                            )
+                        # Keep input pending across compaction, pause and budget failures.
+                        steering_batch = self.runtime_control.pending_steering_batch(
+                            session.session_id
+                        )
                     else:
                         session.finish_turn(FinishReason.STEERED)
                         state.settled = True
@@ -1649,9 +1731,37 @@ class AgentLoop:
                 try:
                     state.internal_phase = "context_build"
 
-                    def build_model_context():
-                        return context_builder.build(
+                    extras = []
+                    extras.extend(UserMessage(content=item["text"]) for item in steering_batch)
+                    if pending_completion_review is not None:
+                        extras.append(UserMessage(content=pending_completion_review))
+                    if deadline is not None:
+                        remaining = deadline.require_work()
+                        if remaining <= 120:
+                            extras.append(
+                                UserMessage(
+                                    content=(
+                                        f"本次运行还可用于工作的时间约 {remaining:.0f} 秒。"
+                                        "请优先验证和保存已有成果，并尽快给出可用结论。"
+                                    )
+                                )
+                            )
+
+                    def build_model_context(steering_batch=steering_batch, extras=extras):
+                        refresh_project = getattr(context_builder, "refresh_project_context", None)
+                        if callable(refresh_project):
+                            refresh_project(
+                                session,
+                                state.agent_run_id or state.run_context.run_id,
+                                extra_input="\n".join(item["text"] for item in steering_batch),
+                            )
+                        pack = context_builder.build(
                             session, tools=tools, omission_floor=state.omission_floor
+                        )
+                        return (
+                            context_builder.with_extra_messages(session, pack, extras)
+                            if extras
+                            else pack
                         )
 
                     context = build_model_context()
@@ -1702,7 +1812,10 @@ class AgentLoop:
                             yield event("status.changed", {"status": "compacted"})
                             continue
                         degraded = context_builder.degrade_model_input(
-                            session, tools=tools, omission_floor=state.omission_floor
+                            session,
+                            tools=tools,
+                            omission_floor=state.omission_floor,
+                            **({"extras": extras} if extras else {}),
                         )
                         if degraded is None:
                             raise ContextBudgetError(compact_error)
@@ -1724,30 +1837,13 @@ class AgentLoop:
                             )
                         break
                     call_messages = list(context.messages)
-                    injected_steering = (
-                        steering_entry["text"]
-                        if steering_entry is not None
-                        else state.pending_steering_text
-                    )
-                    if injected_steering:
-                        # The correction rides the next model request (P6.3);
-                        # the durable receipt is the consumed control row.
-                        call_messages.append(UserMessage(content=injected_steering))
-                        state.pending_steering_text = None
-                    if pending_completion_review is not None:
-                        call_messages.append(UserMessage(content=pending_completion_review))
-                    if deadline is not None:
-                        remaining = deadline.require_work()
-                        if remaining <= 120:
-                            call_messages.append(
-                                UserMessage(
-                                    content=(
-                                        f"本次运行还可用于工作的时间约 {remaining:.0f} 秒。"
-                                        "请优先验证和保存已有成果，并尽快给出可用结论。"
-                                    )
-                                )
-                            )
                     estimated_chars = context_builder.validate_request(call_messages, tools)
+                    manifest_builder = getattr(context_builder, "project_context_manifest", None)
+                    context_manifest = (
+                        manifest_builder(session, call_messages, context)
+                        if callable(manifest_builder)
+                        else None
+                    )
                 except ContextBudgetError as exc:
                     if self.pause_control is not None:
                         async for item in finish_interrupted(
@@ -1798,6 +1894,8 @@ class AgentLoop:
                         if session.run_context_projection is not None
                         else getattr(session, "pending_prompt_projection", None)
                     )
+                    if session.project_context is not None:
+                        request_projection = session.project_context.projection
                     admission = observation_runtime.admit_model_request(
                         agent_run_id=state.agent_run_id,
                         attempt_ordinal=state.model_attempts,
@@ -1817,13 +1915,23 @@ class AgentLoop:
                         accounting_basis=context.accounting_basis,
                         compaction_required=context.compaction_required,
                         purpose="agent",
+                        started=observation_point(),
                         prompt_evidence=(
                             request_projection.evidence if request_projection is not None else None
                         ),
+                        **(
+                            {"context_manifest": context_manifest}
+                            if context_manifest is not None
+                            else {}
+                        ),
                     )
+                mark_project = getattr(context_builder, "mark_project_context_admitted", None)
+                if callable(mark_project):
+                    mark_project(session)
                 candidate_chunks: list[str] = []
                 candidate_bytes = 0
                 response_overflow = False
+                message = None
                 text_projection = TextStreamProjection()
                 # The request may stream nothing for a long time (reasoning-only
                 # responses, slow providers). "awaiting_model" is the factual
@@ -1835,8 +1943,10 @@ class AgentLoop:
                 responding_reported = False
                 thinking_reported = False
                 reasoning_redactor = ReasoningRedactor()
+                runner = ModelCallRunner(provider, model, generation)
                 stream = runner.attempt(call_messages, tools)
                 model_started_at = self.monotonic_clock()
+                first_response = None
                 activity_counts: dict[str, int] = {}
                 last_activity_kind: str | None = None
                 attempt_timed_out = False
@@ -1862,6 +1972,13 @@ class AgentLoop:
                             attempt_timed_out = True
                             break
                         if step_kind == "stop":
+                            message = runner.outcome.message
+                            if message is not None:
+                                if message.content:
+                                    message = message.model_copy(
+                                        update={"content": project_text(message.content)}
+                                    )
+                                response_overflow = not assistant_fits_storage(message)
                             break
                         if step_kind == "pause":
                             pause_signal = step_value
@@ -1884,6 +2001,12 @@ class AgentLoop:
                             else None
                         )
                         if activity_kind is not None:
+                            if (
+                                admission is not None
+                                and first_response is None
+                                and (activity_kind != "text" or model_event.text)
+                            ):
+                                first_response = observation_point()
                             last_activity_kind = activity_kind
                             count = activity_counts.get(activity_kind, 0) + 1
                             activity_counts[activity_kind] = count
@@ -1964,7 +2087,7 @@ class AgentLoop:
                                     },
                                 )
                             candidate_bytes += len(model_event.text.encode("utf-8"))
-                            if candidate_bytes > 256 * 1024:
+                            if candidate_bytes > CONVERSATION_RECORD_MAX_BYTES:
                                 response_overflow = True
                                 break
                             candidate_chunks.append(model_event.text)
@@ -1987,28 +2110,37 @@ class AgentLoop:
                             await close()
                     finally:
                         if admission is not None:
+                            attempt_outcome = runner.outcome
                             if _pending_cancellation() or pause_signal is not None:
                                 settle_model_request(
                                     admission,
                                     state_name="cancelled",
+                                    usage=attempt_outcome.usage,
+                                    cost=attempt_outcome.cost,
+                                    first_response=first_response,
                                 )
                             elif attempt_timed_out:
                                 settle_model_request(
                                     admission,
                                     state_name="failed",
+                                    usage=attempt_outcome.usage,
+                                    cost=attempt_outcome.cost,
+                                    first_response=first_response,
                                     error_code=ModelErrorCode.TIMEOUT,
                                 )
                             elif response_overflow:
-                                # The stream was closed before a provider completion. A
-                                # completed request without a finish reason is invalid and
-                                # leaves the whole run without terminal metrics.
+                                # The local message boundary rejected the reply. An
+                                # early stream close may have no upstream finish reason.
                                 settle_model_request(
                                     admission,
                                     state_name="failed",
+                                    usage=attempt_outcome.usage,
+                                    cost=attempt_outcome.cost,
+                                    first_response=first_response,
                                     error_code=ModelErrorCode.INVALID_RESPONSE,
+                                    finish_reason=attempt_outcome.finish_reason,
                                 )
                             else:
-                                attempt_outcome = runner.outcome
                                 if attempt_outcome.failure is not None:
                                     settled_state = "failed"
                                 else:
@@ -2016,6 +2148,7 @@ class AgentLoop:
                                 settle_model_request(
                                     admission,
                                     state_name=settled_state,
+                                    first_response=first_response,
                                     finish_reason=attempt_outcome.finish_reason,
                                     error_code=(
                                         attempt_outcome.failure.code
@@ -2055,8 +2188,10 @@ class AgentLoop:
                         fragment=tail,
                     )
                 if response_overflow:
-                    for item in terminal_error(
-                        "回复超过单条消息存储上限", AgentStopCode.MODEL_OUTPUT_LIMIT
+                    async for item in stop_at_output_limit(
+                        OutputLimitCause.MESSAGE_STORAGE_LIMIT,
+                        "回复超过单条消息存储上限。请把交付内容分成更短的部分。",
+                        partial_text=project_text("".join(candidate_chunks)[:8192]),
                     ):
                         yield item
                     return
@@ -2069,13 +2204,26 @@ class AgentLoop:
                     ):
                         yield interrupted_event
                     return
-                if _pending_cancellation():
-                    _consume_cancellation_request()
-                    raise asyncio.CancelledError
+                await _yield_if_cancelled()
                 outcome = runner.outcome
                 if outcome.failure is None and outcome.message is not None:
                     # A review belongs to the logical request, not one network
                     # attempt. Keep it through transient and malformed responses.
+                    # Failed attempts leave the durable batch pending for retry or resume.
+                    if steering_batch:
+                        self.runtime_control.consume_steering_batch(
+                            session.session_id, steering_batch
+                        )
+                        sent, steering_batch = steering_batch, ()
+                        for entry in sent:
+                            yield event(
+                                "status.changed",
+                                {
+                                    "status": "steered",
+                                    "receipt": "applied",
+                                    "client_message_id": entry["client_message_id"],
+                                },
+                            )
                     pending_completion_review = None
                     session.latest_model_usage = outcome.usage
                     context_digest = getattr(context_builder, "context_digest", None)
@@ -2087,6 +2235,14 @@ class AgentLoop:
                     )
                     session.latest_model_usage_message_count = len(usage_messages)
                     session.latest_model_usage_model = model
+                if outcome.finish_reason == ModelFinishReason.LENGTH:
+                    async for item in stop_at_output_limit(
+                        OutputLimitCause.PROVIDER_LENGTH,
+                        "模型服务截断了回复。请缩小本次任务范围，或核对所用模型的输出限制。",
+                        partial_text=project_text("".join(candidate_chunks)[:8192]),
+                    ):
+                        yield item
+                    return
                 if outcome.failure is not None:
                     failure = outcome.failure
                     if failure.code is ModelErrorCode.CONTEXT_OVERFLOW:
@@ -2143,7 +2299,11 @@ class AgentLoop:
                             yield event("status.changed", {"status": "compacted"})
                             continue
                     delay = None
-                    if policy.retry_enabled and _can_retry_provider_failure(failure):
+                    if (
+                        policy.retry_enabled
+                        and outcome.finish_reason != ModelFinishReason.CONTENT_FILTER
+                        and _can_retry_provider_failure(failure)
+                    ):
                         state.retry_wait.begin(self._wall_now(session))
                         delay = next_provider_retry_delay(
                             policy=policy,
@@ -2184,9 +2344,7 @@ class AgentLoop:
                         else:
                             await self.retry_sleep(payload["retry_delay_seconds"])
                         continue
-                    if outcome.finish_reason == ModelFinishReason.LENGTH:
-                        stop_code = AgentStopCode.MODEL_OUTPUT_LIMIT
-                    elif outcome.finish_reason == ModelFinishReason.CONTENT_FILTER:
+                    if outcome.finish_reason == ModelFinishReason.CONTENT_FILTER:
                         stop_code = AgentStopCode.CONTENT_FILTERED
                     else:
                         stop_code = MODEL_ERROR_STOPS[failure.code]
@@ -2211,7 +2369,9 @@ class AgentLoop:
                     # resume from.
                     if stop_code in INTERRUPT_STOP_CODES and self.pause_control is not None:
                         async for item in finish_interrupted(
-                            None, partial_text="".join(candidate_chunks), stop_code=stop_code
+                            None,
+                            partial_text="".join(candidate_chunks),
+                            stop_code=stop_code,
                         ):
                             yield item
                     else:
@@ -2221,9 +2381,6 @@ class AgentLoop:
                 state.retry_count = 0
                 state.retry_wait.reset_window()
                 persist_retry_progress()
-                message = outcome.message
-                if message is not None and message.content:
-                    message = message.model_copy(update={"content": project_text(message.content)})
                 is_final_text = (
                     outcome.finish_reason == ModelFinishReason.STOP
                     and message is not None
@@ -2244,8 +2401,9 @@ class AgentLoop:
                         )
                         return
                     completion_check = check_completion(state.run_context)
+                    work_count = completion_work_count(state.run_context)
                     needs_review = (
-                        state.tool_calls > 0
+                        work_count > 0
                         and getattr(durable_runtime, "workflow_leaf", None) is None
                         and (
                             (
@@ -2254,7 +2412,7 @@ class AgentLoop:
                             )
                             or (
                                 completion_check.issues
-                                and state.tool_calls > completion_review_tool_calls
+                                and work_count > completion_review_work_count
                             )
                         )
                     )
@@ -2269,7 +2427,7 @@ class AgentLoop:
                         and (deadline is None or deadline.remaining_seconds() > 15)
                     ):
                         completion_review_count += 1
-                        completion_review_tool_calls = state.tool_calls
+                        completion_review_work_count = work_count
                         pending_completion_review = completion_review_prompt(
                             user_input,
                             completion_check,
@@ -2308,10 +2466,11 @@ class AgentLoop:
                         return
                     state.visible = candidate_text
                     state.final_committed = True
-                    current = asyncio.current_task()
-                    if current is not None:
-                        while current.cancelling():
-                            current.uncancel()
+                    if _pending_cancellation():
+                        try:
+                            await asyncio.sleep(0)
+                        except asyncio.CancelledError:
+                            _consume_cancellation_request()
                     session.finish_turn(FinishReason.STOP)
                     state.terminal_finish_reason = FinishReason.STOP
                     state.stop_code = None
@@ -2350,12 +2509,25 @@ class AgentLoop:
                     return
                 per_call_result_limit = self._cycle_result_limit(policy)
                 if per_call_result_limit is None:
-                    for item in terminal_error(
-                        "模型工具调用输出超过 Cycle 预算",
-                        AgentStopCode.MODEL_OUTPUT_LIMIT,
+                    async for item in stop_at_output_limit(
+                        OutputLimitCause.TOOL_CYCLE_RESULT_BUDGET,
+                        "工具周期的结果预算不足以保存工具回复。请检查运行策略中的工具结果上限。",
                     ):
                         yield item
                     return
+
+                workspace_gate = session.workspace_tool_gate
+                busy_error = (
+                    ToolErrorCode.WORKSPACE_BUSY,
+                    "Workspace is busy. The tool did not execute and may be retried.",
+                )
+                state.run_context.workspace_busy_calls = (
+                    frozenset(
+                        call.id for call in calls if tool_executor.needs_workspace_gate(call.name)
+                    )
+                    if workspace_gate is not None and not workspace_gate.permits_now()
+                    else frozenset()
+                )
 
                 try:
                     state.internal_phase = "conversation_commit"
@@ -2410,12 +2582,49 @@ class AgentLoop:
                 state.tool_calls += len(calls)
                 state.tool_rounds += 1
                 state.internal_phase = "tool_cycle"
+                task_run_id = getattr(durable_runtime, "current_task_run_id", None)
+                if isinstance(task_run_id, str) and task_run_id.strip():
+                    state.run_context.owner_task_id = task_run_id
+                if workspace_gate is not None and not workspace_gate.permits_now():
+                    state.run_context.workspace_busy_calls |= frozenset(
+                        call.id for call in calls if tool_executor.needs_workspace_gate(call.name)
+                    )
+                preflight_project = getattr(context_builder, "preflight_project_tools", None)
+
+                def check_project(
+                    selected_calls,
+                    *,
+                    record_access=True,
+                    preflight_project=preflight_project,
+                    limit=per_call_result_limit,
+                ):
+                    if not callable(preflight_project) or not selected_calls:
+                        return {}
+                    return preflight_project(
+                        session,
+                        state.agent_run_id or state.run_context.run_id,
+                        tool_executor,
+                        selected_calls,
+                        state.run_context,
+                        limit,
+                        record_access=record_access,
+                    )
+
+                project_errors = check_project(
+                    tuple(
+                        call
+                        for call in calls
+                        if call.id not in state.run_context.workspace_busy_calls
+                        and (
+                            workspace_gate is None or tool_executor.needs_workspace_gate(call.name)
+                        )
+                    ),
+                    record_access=workspace_gate is None,
+                )
                 for index, call in enumerate(calls, start=1):
                     if deadline is not None:
                         deadline.require_work()
-                    if _pending_cancellation():
-                        _consume_cancellation_request()
-                        raise asyncio.CancelledError
+                    await _yield_if_cancelled()
                     tool_pause = self._pause_signal(session)
                     if tool_pause is not None:
                         # Pause beats tool admission: everything not yet
@@ -2428,41 +2637,31 @@ class AgentLoop:
                         # correction applies before each not-yet-admitted call;
                         # the rest close through the existing cancellation
                         # closure so no tool call is left dangling.
-                        steering_entry = await self._take_steering(session)
-                        if steering_entry is not None:
-                            state.pending_steering_text = steering_entry["text"]
-                            yield event(
-                                "status.changed",
-                                {
-                                    "status": "steered",
-                                    "receipt": "applied",
-                                    "client_message_id": steering_entry["client_message_id"],
-                                },
+                        # Stop dispatch now, consume only at the next request.
+                        remaining = calls[index - 1 :]
+                        remaining_durable = (
+                            state.durable_executions[index - 1 :]
+                            if state.durable_executions
+                            else ()
+                        )
+                        self._close_unresolved(
+                            session,
+                            remaining,
+                            remaining_durable,
+                            ToolErrorCode.CANCELLED,
+                            "已收到纠偏，剩余工具调用未执行",
+                            tool_executor=tool_executor,
+                            result_limit=per_call_result_limit,
+                        )
+                        for remaining_call in remaining:
+                            yield tool_status(
+                                remaining_call,
+                                "cancelled",
+                                calls.index(remaining_call) + 1,
+                                len(calls),
+                                error_code=ToolErrorCode.CANCELLED,
                             )
-                            remaining = calls[index - 1 :]
-                            remaining_durable = (
-                                state.durable_executions[index - 1 :]
-                                if state.durable_executions
-                                else ()
-                            )
-                            self._close_unresolved(
-                                session,
-                                remaining,
-                                remaining_durable,
-                                ToolErrorCode.CANCELLED,
-                                "纠偏已生效，剩余工具调用未执行",
-                                tool_executor=tool_executor,
-                                result_limit=per_call_result_limit,
-                            )
-                            for remaining_call in remaining:
-                                yield tool_status(
-                                    remaining_call,
-                                    "cancelled",
-                                    calls.index(remaining_call) + 1,
-                                    len(calls),
-                                    error_code=ToolErrorCode.CANCELLED,
-                                )
-                            break
+                        break
                     state.active_running_id = call.id
                     yield tool_status(call, "running", index, len(calls))
                     durable = (
@@ -2477,15 +2676,27 @@ class AgentLoop:
                         async with asyncio.timeout(
                             deadline.require_work() if deadline is not None else None
                         ):
-                            call_execution = await tool_cycle.execute_call(
-                                session,
-                                call,
+                            kwargs = dict(
                                 durable_execution=durable,
                                 run_context=state.run_context,
                                 ordinal=index,
                                 total=len(calls),
                                 result_limit=per_call_result_limit,
+                                preflight_error=(
+                                    busy_error
+                                    if call.id in state.run_context.workspace_busy_calls
+                                    else project_errors.get(call.id)
+                                ),
                             )
+                            if workspace_gate is not None:
+                                kwargs["workspace_gate"] = workspace_gate
+                                if tool_executor.needs_workspace_gate(call.name):
+                                    kwargs["handler_preflight"] = (
+                                        lambda call=call, check=check_project: check((call,)).get(
+                                            call.id
+                                        )
+                                    )
+                            call_execution = await tool_cycle.execute_call(session, call, **kwargs)
                     except TimeoutError as exc:
                         if deadline is not None and deadline.remaining_seconds() <= 0:
                             raise RunDeadlineExceeded(
@@ -2493,9 +2704,8 @@ class AgentLoop:
                             ) from exc
                         raise
                     except ToolPauseRequested as pause_exc:
-                        # The approval wait was interrupted: the durable
-                        # approval row stays pending (never auto-approved or
-                        # denied); the call closes as not-executed.
+                        # Keep the approval decision as recorded. The call
+                        # closes without consuming an approval or running.
                         async for interrupted_event in finish_interrupted(pause_exc.signal):
                             yield interrupted_event
                         return
@@ -2574,6 +2784,15 @@ class AgentLoop:
                             call.id, result.envelope, visual_refs=result.visual_refs
                         )
                     state.run_context.note_tool_outcome(ok=result.ok, error_code=result.error_code)
+                    observe_project = getattr(context_builder, "observe_project_tool_result", None)
+                    if callable(observe_project):
+                        observe_project(
+                            session,
+                            state.agent_run_id or state.run_context.run_id,
+                            tool_executor.tool_set.tools.get(call.name),
+                            result,
+                            durable.tool_execution_id if durable is not None else None,
+                        )
                     state.active_running_id = None
                     yield tool_status(
                         call,
@@ -2618,6 +2837,22 @@ class AgentLoop:
                     yield event(
                         "turn.completed",
                         completion_payload(FinishReason.STEERED, state.visible),
+                    )
+                    return
+                guard = state.run_context.tool_guard
+                if guard is not None and (stop_message := guard.finish_cycle()) is not None:
+                    # The host has an answer for the user. The refused tool
+                    # remains a failure, and the chat can accept a new task.
+                    session.append_assistant(AssistantMessage(content=stop_message))
+                    session.finish_turn(FinishReason.STOP)
+                    state.visible = stop_message
+                    state.final_committed = True
+                    state.terminal_finish_reason = FinishReason.STOP
+                    state.stop_code = None
+                    retain_facts(FinishReason.STOP.value)
+                    yield event("text.delta", {"text": stop_message})
+                    yield event(
+                        "turn.completed", completion_payload(FinishReason.STOP, stop_message)
                     )
                     return
         except InjectedFault:
@@ -2809,6 +3044,7 @@ class AgentLoop:
         *,
         tool_executor,
         result_limit: int | None,
+        preserve_approval: bool = False,
     ) -> tuple[str, ...]:
         """One synthetic envelope per unresolved call, in original order."""
         interrupted = session.log.unresolved_call_ids
@@ -2848,7 +3084,7 @@ class AgentLoop:
                 ToolExecutionState.AWAITING_APPROVAL,
             }:
                 durable = durable_runtime.cancel_execution_before_handler(
-                    durable, now=self._wall_now(session)
+                    durable, now=self._wall_now(session), preserve_approval=preserve_approval
                 )
             elif durable.state is ToolExecutionState.EXECUTING:
                 durable = durable_runtime.record_handler_completed(
@@ -2946,5 +3182,7 @@ class AgentRuntime:
             run_timeout_seconds=run_timeout_seconds,
         )
 
-    async def compact_idle(self, session: Session, *, instructions: str = "") -> bool:
-        return await self._loop.compact_idle(session, instructions=instructions)
+    async def compact_idle(
+        self, session: Session, *, instructions: str = "", prepared=None
+    ) -> bool:
+        return await self._loop.compact_idle(session, instructions=instructions, prepared=prepared)

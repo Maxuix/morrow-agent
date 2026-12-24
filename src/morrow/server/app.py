@@ -20,6 +20,7 @@ from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 from pydantic import ValidationError
 from starlette.applications import Starlette
@@ -31,10 +32,11 @@ from starlette.websockets import WebSocket
 from morrow.application.html_preview import PreviewRegistry
 from morrow.application.management import COMMAND_MODELS
 from morrow.application.workflows.compiler import WorkflowCompilationError
+from morrow.application.workflows.replan import dispatch_replans
 from morrow.core.application import ApplicationError, ApplicationErrorCode
 from morrow.core.execution import StaleRowVersionError
 
-from .commands import ServerCommands
+from .commands import CommandOutcome, ServerCommands
 from .host import CommandBackpressureError, CoreHost, CoreHostUnavailableError
 from .preview_server import PreviewHttpServer
 from .protocol import (
@@ -61,6 +63,7 @@ from .protocol import (
 from .static import make_gui_static_handler
 from .workspace_change_routes import workspace_change_routes
 from .workspace_file_routes import workspace_file_routes
+from .workspaces import WorkspacePreparation
 
 
 # Applied to every HTTP response. The CSP assumes the prebuilt GUI bundle:
@@ -120,8 +123,11 @@ _ERROR_STATUS = {
 }
 
 
-def _error_body(code: str, message: str) -> dict[str, Any]:
-    return {"error": {"code": code, "message": message}}
+def _error_body(code: str, message: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if details:
+        error["details"] = details
+    return {"error": error}
 
 
 class LocalApiSecurityMiddleware:
@@ -141,14 +147,12 @@ class LocalApiSecurityMiddleware:
         token: str,
         gui_enabled: bool = False,
         listen_port=None,
-        workspace_id=None,
         preview_origin=None,
     ) -> None:
         self.app = app
         self.token = token
         self.gui_enabled = gui_enabled
         self.listen_port = listen_port
-        self.workspace_id = workspace_id
         self._preview_origin = preview_origin or (lambda: None)
 
     async def __call__(self, scope, receive, send) -> None:
@@ -508,6 +512,8 @@ def create_asgi_app(
                 session_id=request.query_params.get("session_id"),
                 task_run_id=request.query_params.get("task_run_id"),
                 agent_run_id=request.query_params.get("agent_run_id"),
+                model_request_id=request.query_params.get("model_request_id"),
+                paths=tuple(request.query_params.getlist("path")),
                 page=page,
             )
         )
@@ -527,8 +533,22 @@ def create_asgi_app(
 
     # Meta / event stream ------------------------------------------------------
 
+    instance_id = uuid4().hex
+
     async def meta(request: Request) -> Response:
-        return await _query(lambda: commands.meta())
+        def read():
+            context = host.context
+            result = commands.meta()
+            if "workspace_id" not in request.path_params and context.workspaces is not None:
+                # Discovery identifies the Core even when its startup folder is no
+                # longer registered. Do not advertise a removed workspace or cursor.
+                if context.application.workspace_service.get(context.workspace_id) is None:
+                    result.update(
+                        core_workspace_id=context.workspace_id, workspace_id="", latest_cursor=0
+                    )
+            return {**result, "instance_id": instance_id}
+
+        return await _query(read)
 
     async def snapshot(request: Request) -> Response:
         return await _query(lambda: commands.snapshot())
@@ -538,9 +558,18 @@ def create_asgi_app(
         return await _query(lambda: commands.events_page(after=after, limit=limit))
 
     async def events_stream(websocket: WebSocket) -> None:
-        await websocket.accept()
         loop = asyncio.get_running_loop()
-        token, queue = host.context.hub.subscribe(loop)
+
+        def subscribe():
+            hub = host.context.hub
+            return hub, *hub.subscribe(loop)
+
+        try:
+            hub, token, queue = await host.execute_query(subscribe)
+        except ApplicationError:
+            await websocket.close(4400)
+            return
+        watcher = None
         disconnected = asyncio.Event()
 
         async def watch_disconnect() -> None:
@@ -554,20 +583,24 @@ def create_asgi_app(
             finally:
                 disconnected.set()
 
-        watcher = asyncio.ensure_future(watch_disconnect())
         try:
+            await websocket.accept()
+            watcher = asyncio.create_task(watch_disconnect())
             latest = await host.execute_query(lambda: commands.meta()["latest_cursor"])
             await websocket.send_json({"type": "hello", "latest_cursor": latest})
             while not disconnected.is_set():
                 hint = asyncio.ensure_future(queue.get())
                 gone = asyncio.ensure_future(disconnected.wait())
-                done, pending = await asyncio.wait(
-                    {hint, gone},
-                    timeout=ws_ping_seconds,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for task in pending:
-                    task.cancel()
+                try:
+                    done, _ = await asyncio.wait(
+                        {hint, gone},
+                        timeout=ws_ping_seconds,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for task in (hint, gone):
+                        task.cancel()
+                    await asyncio.gather(hint, gone, return_exceptions=True)
                 if gone in done or disconnected.is_set():
                     break
                 if hint in done:
@@ -583,8 +616,11 @@ def create_asgi_app(
             # to drop because the durable stream remains the pull source.
             return
         finally:
-            watcher.cancel()
-            host.context.hub.unsubscribe(token)
+            if token is not None:
+                hub.unsubscribe(token)
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
 
     # Sessions / tasks ---------------------------------------------------------
 
@@ -639,7 +675,10 @@ def create_asgi_app(
 
     async def list_runs(request: Request) -> Response:
         limit, after = _page_params(request)
-        return await _query(lambda: commands.list_runs(limit=limit, after=after))
+        session_id = request.query_params.get("session_id")
+        return await _query(
+            lambda: commands.list_runs(limit=limit, after=after, session_id=session_id)
+        )
 
     async def start_run(request: Request) -> Response:
         return await _command(
@@ -648,11 +687,6 @@ def create_asgi_app(
 
     async def get_run(request: Request) -> Response:
         return await _query(lambda: commands.get_run_view(request.path_params["run_id"]))
-
-    async def recovery_eligibility(request: Request) -> Response:
-        return await _query(
-            lambda: commands.workflow_recovery_eligibility(request.path_params["run_id"])
-        )
 
     async def get_node(request: Request) -> Response:
         return await _query(
@@ -664,33 +698,40 @@ def create_asgi_app(
     async def pause_run(request: Request) -> Response:
         run_id = request.path_params["run_id"]
         return await _command(
-            request, WorkflowControlRequest, lambda body: commands.workflow_pause(run_id, body)
+            request,
+            WorkflowControlRequest,
+            lambda body: commands.workflow_pause(run_id, body),
         )
 
     async def resume_run(request: Request) -> Response:
         run_id = request.path_params["run_id"]
         return await _command(
-            request, WorkflowResumeRequest, lambda body: commands.workflow_resume(run_id, body)
+            request,
+            WorkflowResumeRequest,
+            lambda body: commands.workflow_resume(run_id, body),
         )
 
     async def cancel_run(request: Request) -> Response:
         run_id = request.path_params["run_id"]
 
-        async def invoke(body):
-            return await commands.workflow_cancel(run_id, body)
-
-        return await _command(request, WorkflowControlRequest, invoke)
+        return await _command(
+            request, WorkflowControlRequest, lambda body: commands.workflow_cancel(run_id, body)
+        )
 
     async def rerun_run(request: Request) -> Response:
         run_id = request.path_params["run_id"]
         return await _command(
-            request, WorkflowRerunRequest, lambda body: commands.workflow_rerun(run_id, body)
+            request,
+            WorkflowRerunRequest,
+            lambda body: commands.workflow_rerun(run_id, body),
         )
 
     async def abandon_run(request: Request) -> Response:
         run_id = request.path_params["run_id"]
         return await _command(
-            request, WorkflowAbandonRequest, lambda body: commands.workflow_abandon(run_id, body)
+            request,
+            WorkflowAbandonRequest,
+            lambda body: commands.workflow_abandon(run_id, body),
         )
 
     # Patches --------------------------------------------------------------------
@@ -703,11 +744,14 @@ def create_asgi_app(
 
     async def graph_plan(request: Request) -> Response:
         body = await _parse_body(request, GraphPlanRequest)
-        await host.execute_query(lambda: commands.graph_plan_check(body))
+        scope = WorkspacePreparation(host, request.path_params.get("workspace_id"))
+        await host.execute_query(lambda: ServerCommands(scope.context()).graph_plan_check(body))
         prepared = await host.execute_preparation(
-            lambda: host.context.products.graph_planner.prepare(body.planning)
+            lambda: scope.context().products.plan_draft_generator.prepare(body.planning)
         )
-        outcome = await host.execute_command(lambda: commands.graph_plan(body, prepared))
+        outcome = await host.execute_command(
+            lambda: ServerCommands(scope.context()).graph_plan(body, prepared)
+        )
         return JSONResponse(outcome.wire())
 
     async def planning_catalog(request: Request) -> Response:
@@ -792,10 +836,32 @@ def create_asgi_app(
         return await _query(lambda: commands.replan_list(request.path_params["run_id"]))
 
     async def replan_process(request: Request) -> Response:
-        return await _command(
-            request,
-            WorkflowControlRequest,
-            lambda body: commands.replan_process(request.path_params["run_id"], body),
+        body = await _parse_body(request, WorkflowControlRequest)
+        run_id = request.path_params["run_id"]
+        scope = WorkspacePreparation(host, request.path_params.get("workspace_id"))
+        prepared, receipt = await host.execute_command(
+            lambda: ServerCommands(scope.context()).replan_process(run_id, body)
+        )
+
+        async def command(work):
+            def checked():
+                scope.context()
+                return work()
+
+            return await host.execute_command(checked)
+
+        if prepared:
+            await host.execute_preparation(
+                lambda: dispatch_replans(
+                    prepared, coordinator=lambda: scope.context().runtime.replan, command=command
+                )
+            )
+        return JSONResponse(
+            await host.execute_query(
+                lambda: CommandOutcome(
+                    ServerCommands(scope.context()).replan_list(run_id), receipt
+                ).wire()
+            )
         )
 
     async def replan_decide(request: Request) -> Response:
@@ -898,9 +964,10 @@ def create_asgi_app(
         return await _query(lambda: commands.catalog_artifact_contracts())
 
     async def _application_error(request: Request, exc: ApplicationError) -> Response:
-        return JSONResponse(
-            _error_body(exc.code.value, exc.message), status_code=_ERROR_STATUS[exc.code]
-        )
+        body = _error_body(exc.code.value, exc.message, exc.details)
+        if getattr(request.state, "admission_rejected", False):
+            body["error"]["admission"] = "rejected"
+        return JSONResponse(body, status_code=_ERROR_STATUS[exc.code])
 
     async def _backpressure(request: Request, exc: CommandBackpressureError) -> Response:
         return JSONResponse(
@@ -954,14 +1021,23 @@ def create_asgi_app(
                 else "request conflicts with current state"
             )
             return JSONResponse(_error_body("conflict", message), status_code=409)
+        logger.warning("unmapped ValueError in API: %s", type(exc).__name__)
         return JSONResponse(_error_body("invalid", "request is invalid"), status_code=400)
 
     async def _internal_error(request: Request, exc: Exception) -> Response:
         logger.warning("unhandled API error: %s", type(exc).__name__)
         return JSONResponse(_error_body("internal", "internal server error"), status_code=500)
 
+    # Only the unprefixed forms are global. Explicit workspace aliases still
+    # validate the requested binding, including after an asynchronous probe.
+    global_routes = [
+        Route(f"{API_PREFIX}/meta", meta),
+        *state_routes(host, _parse_body),
+        *provider_routes(host, _parse_body),
+    ]
     app = Starlette(
         routes=[
+            *global_routes,
             *chat_routes(host, _parse_body),
             *agent_routes(host, _parse_body),
             *attachment_routes(host, _parse_body),
@@ -971,22 +1047,19 @@ def create_asgi_app(
             *mcp_routes(host, _parse_body),
             *operation_routes(host, _parse_body),
             *(preview_routes(host, _parse_body, previews) if previews is not None else []),
-            *state_routes(host, _parse_body),
             *task_artifact_routes(host),
             *workflow_output_routes(host),
+            *settings_routes(host, _parse_body),
             *workspace_routes(host, _parse_body),
             *workspace_file_routes(host, _parse_body),
             *workspace_change_routes(host, _parse_body),
             *session_routes(host, _parse_body),
-            *provider_routes(host, _parse_body),
-            *settings_routes(host, _parse_body),
             *permission_routes(host, _parse_body),
             Route(f"{API_PREFIX}/management/{{kind}}", management_query),
             Route(f"{API_PREFIX}/management/{{kind}}", management_command, methods=["POST"]),
             Route(
                 f"{API_PREFIX}/management/{{kind}}/{{target}}", management_command, methods=["POST"]
             ),
-            Route(f"{API_PREFIX}/meta", meta),
             Route(f"{API_PREFIX}/snapshot", snapshot),
             Route(f"{API_PREFIX}/events", events),
             WebSocketRoute(f"{API_PREFIX}/events/stream", events_stream),
@@ -1003,10 +1076,6 @@ def create_asgi_app(
             Route(f"{API_PREFIX}/workflow-runs", start_run, methods=["POST"]),
             Route(f"{API_PREFIX}/workflow-runs/{{run_id}}", get_run),
             Route(f"{API_PREFIX}/workflow-runs/{{run_id}}/nodes/{{node_run_id}}", get_node),
-            Route(
-                f"{API_PREFIX}/workflow-runs/{{run_id}}/recovery-eligibility",
-                recovery_eligibility,
-            ),
             Route(f"{API_PREFIX}/workflow-runs/{{run_id}}/pause", pause_run, methods=["POST"]),
             Route(f"{API_PREFIX}/workflow-runs/{{run_id}}/resume", resume_run, methods=["POST"]),
             Route(f"{API_PREFIX}/workflow-runs/{{run_id}}/cancel", cancel_run, methods=["POST"]),
@@ -1120,9 +1189,9 @@ def create_asgi_app(
     # resource. ContextVars propagate through the command bus, never global state.
     def scoped_endpoint(endpoint):
         async def invoke(request):
-            wid = request.path_params["workspace_id"]
-            context = await host.execute_query(lambda: host.context.workspaces.get(wid))
-            token = host.request_context.set(context)
+            # Resolve lazily on Core, after endpoint-specific DTO validation.
+            scope = WorkspacePreparation(host, request.path_params.get("workspace_id"))
+            token = host.request_context.set(scope)
             try:
                 return await endpoint(request)
             finally:
@@ -1130,25 +1199,45 @@ def create_asgi_app(
 
         return invoke
 
+    existing_routes = {
+        (route.path, method)
+        for route in app.routes
+        for method in (
+            ("WEBSOCKET",) if isinstance(route, WebSocketRoute) else (route.methods or ("GET",))
+        )
+    }
     aliases = []
-    for route in app.routes:
+    for index, route in enumerate(app.routes):
         if (
             not route.path.startswith("/v1/")
             or route.path.startswith("/v1/workspaces")
             or route.path == "/v1/directories"
         ):
             continue
+        # Apply the same binding checks to unprefixed startup-workspace routes.
+        wrapper = scoped_endpoint(route.endpoint)
+        if isinstance(route, WebSocketRoute):
+            app.router.routes[index] = WebSocketRoute(route.path, wrapper, name=route.name)
+        elif route not in global_routes:
+            app.router.routes[index] = Route(
+                route.path, wrapper, methods=route.methods, name=route.name
+            )
         path = "/v1/workspaces/{workspace_id}" + route.path[3:]
         if isinstance(route, WebSocketRoute):
-            aliases.append(WebSocketRoute(path, scoped_endpoint(route.endpoint)))
+            if (path, "WEBSOCKET") in existing_routes:
+                continue
+            aliases.append(WebSocketRoute(path, wrapper))
         else:
-            aliases.append(Route(path, scoped_endpoint(route.endpoint), methods=route.methods))
+            methods = [
+                method
+                for method in sorted(route.methods or ("GET",))
+                if (path, method) not in existing_routes
+            ]
+            if not methods:
+                continue
+            aliases.append(Route(path, wrapper, methods=methods))
     # Before the static catch-all, after the specialized Chat routes.
-    app.router.routes[0:0] = [
-        route
-        for route in aliases
-        if "/sessions" not in route.path and not route.path.endswith("/capabilities")
-    ]
+    app.router.routes[0:0] = [route for route in aliases if "/sessions" not in route.path]
     insertion = next(
         (i for i, route in enumerate(app.routes) if route.path == "/{path:path}"), len(app.routes)
     )
@@ -1161,7 +1250,6 @@ def create_asgi_app(
         token=auth_token,
         gui_enabled=gui_static_dir is not None,
         listen_port=listen_port,
-        workspace_id=host.context.workspace_id,
         # 每个响应按当时的监听状态取 origin；监听未启用时为 None。
         preview_origin=(lambda: previews.origin) if previews is not None else None,
     )

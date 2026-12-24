@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from morrow.adapters.computer_use.images import prepare_capture
 from morrow.application.timeline_index import TimelineIndexService
 from morrow.core.artifacts import (
@@ -225,7 +227,21 @@ class ComputerVisualService:
     def read_preview(
         self, artifact_id: str, *, session_id: str
     ) -> tuple[ToolVisualRef, TransientCapture]:
-        """Resolve a published observation through its durable execution, never a file path."""
+        reference = self._preview_reference(artifact_id)
+        return reference, self.read(reference, session_id=session_id)
+
+    async def read_preview_async(
+        self, artifact_id: str, *, session_id: str
+    ) -> tuple[ToolVisualRef, TransientCapture]:
+        reference = self._preview_reference(artifact_id)
+        self._authorize(reference, session_id)
+        read = await self.artifacts.read_async(
+            artifact_id, max_bytes=reference.byte_size, mark_integrity=False
+        )
+        return reference, await asyncio.to_thread(self._validated_capture, reference, read.content)
+
+    def _preview_reference(self, artifact_id: str) -> ToolVisualRef:
+        """Resolve a published observation through its durable execution."""
         metadata = self.artifacts.get(artifact_id)
         if metadata is None or metadata.kind is not ArtifactKind.COMPUTER_OBSERVATION:
             raise ComputerUseContractError("image_source_not_authorized")
@@ -244,8 +260,7 @@ class ComputerVisualService:
         )
         if len(references) != 1:
             raise ComputerUseContractError("image_source_not_authorized")
-        reference = references[0]
-        return reference, self.read(reference, session_id=session_id)
+        return references[0]
 
     def read(
         self,
@@ -255,13 +270,20 @@ class ComputerVisualService:
         agent_run_id: str | None = None,
     ) -> TransientCapture:
         """Provider reads require this run; previews use the durable visible trajectory."""
+        self._authorize(reference, session_id, agent_run_id)
+        data = self.artifacts.read(reference.artifact_id, max_bytes=reference.byte_size).content
+        return self._validated_capture(reference, data)
+
+    def _authorize(self, reference, session_id, agent_run_id=None):
         validate_visual_source(self.journal, self.workspace_id, reference)
         if agent_run_id is not None:
             if (reference.session_id, reference.agent_run_id) != (session_id, agent_run_id):
                 raise ComputerUseContractError("image_source_not_authorized")
         elif not self._visible(reference, session_id):
             raise ComputerUseContractError("image_source_not_authorized")
-        data = self.artifacts.read(reference.artifact_id, max_bytes=reference.byte_size).content
+
+    @staticmethod
+    def _validated_capture(reference, data):
         capture = TransientCapture(data, reference.mime, reference.width, reference.height)
         prepare_capture(capture)  # Decode actual bytes; keep the persisted hash-identical bytes.
         return capture

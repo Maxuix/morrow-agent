@@ -120,7 +120,9 @@ describe('WorkspaceKnowledgePage knowledge library', () => {
       root.render(<WorkspaceKnowledgePage client={api} workspaceId="ws_1" section="knowledge" connected onNavigate={() => {}} onBack={() => {}} />)
     })
     await user.click(await screen.findByRole('button', { name: '审阅候选' }))
-    await user.click(await screen.findByRole('button', { name: /architecture.api · project_knowledge/ }))
+    await user.click(await screen.findByRole('button', { name: /architecture.api · 项目知识 · 待审阅/ }))
+    expect(screen.getByText('本项目知识库（已记住）')).toBeDefined()
+    expect(screen.getByText(/待审阅（未生效）/)).toBeDefined()
     await user.click(await screen.findByRole('button', { name: '接受候选' }))
     await waitFor(() => expect(calls.some(call => call.method === 'POST' && call.url.includes('learning-decision/lcn_1'))).toBe(true))
     expect(screen.queryByRole('button', { name: '＋ 新增知识' })).toBeNull()
@@ -146,15 +148,16 @@ describe('WorkspaceKnowledgePage knowledge library', () => {
     await act(async () => {
       root.render(<WorkspaceKnowledgePage client={api} workspaceId="ws_1" section="knowledge" connected onNavigate={() => {}} onBack={() => {}} />)
     })
-    await waitFor(() => screen.getByRole('button', { name: '学习' }))
-    await user.click(screen.getByRole('button', { name: '学习' }))
+    await waitFor(() => screen.getByRole('button', { name: '待审阅' }))
+    await user.click(screen.getByRole('button', { name: '待审阅' }))
     await waitFor(() => screen.getByLabelText('学习模式'))
     expect(screen.getAllByText(/来源未知/).length).toBeGreaterThan(0)
-    await user.click(screen.getByRole('button', { name: /architecture.api · project_knowledge/ }))
+    await user.click(screen.getByRole('button', { name: /architecture.api · 项目知识 · 待审阅/ }))
     await waitFor(() => screen.getByRole('button', { name: '接受候选' }))
     expect(screen.getByText('建议正文')).toBeDefined()
     await user.click(screen.getByRole('button', { name: '历史' }))
-    await waitFor(() => screen.getByText(/失败：conflict/))
+    await waitFor(() => screen.getByText(/需要恢复的异常/))
+    expect(screen.getByText(/失败：conflict/)).toBeDefined()
     await user.click(screen.getByRole('button', { name: '重试推广' }))
     await user.click(screen.getByRole('button', { name: '确认执行' }))
     await waitFor(() => calls.some(call => {
@@ -181,7 +184,7 @@ describe('WorkspaceKnowledgePage knowledge library', () => {
       root.render(<WorkspaceKnowledgePage client={api} workspaceId="ws_1" section="knowledge" focus="add" connected
         registerGuard={navigation.registerDirtyGuard} onNavigate={() => {}} onBack={() => {}} />)
     })
-    await user.click(await screen.findByRole('button', { name: /architecture.api · project_knowledge/ }))
+    await user.click(await screen.findByRole('button', { name: /architecture.api · 项目知识 · 待审阅/ }))
     await user.click(await screen.findByRole('checkbox', { name: '编辑候选后接受' }))
     const blocked = navigation.navigate({ kind: 'chat' })
     await screen.findByRole('heading', { name: '候选编辑尚未提交' })
@@ -252,5 +255,59 @@ describe('WorkspaceKnowledgePage knowledge library', () => {
     })
     await waitFor(() => screen.getByText('第二工作区的知识。'))
     expect(screen.queryByText('公开接口使用 JSON。')).toBeNull()
+  })
+
+  it('hides pagination on empty knowledge list and distinguishes page-local no-match from empty library', async () => {
+    const user = userEvent.setup()
+    const { client: emptyApi } = client({ knowledge: [] })
+    await act(async () => {
+      root.render(<WorkspaceKnowledgePage client={emptyApi} workspaceId="ws_1" section="knowledge" connected onNavigate={() => {}} onBack={() => {}} />)
+    })
+    await waitFor(() => screen.getByText('知识库尚未记住任何内容。'))
+    expect(screen.queryByRole('button', { name: '下一页' })).toBeNull()
+
+    const { client: api } = client()
+    await act(async () => {
+      root.render(<WorkspaceKnowledgePage client={api} workspaceId="ws_1" section="knowledge" connected onNavigate={() => {}} onBack={() => {}} />)
+    })
+    await waitFor(() => screen.getByText('公开接口使用 JSON。'))
+    await user.type(screen.getByLabelText('检索知识'), '不存在的关键字')
+    expect(screen.getByText('本页无匹配结果，不代表全库为空。')).toBeDefined()
+  })
+
+  it('shows one single empty conclusion for empty history and previews undo target after selection', async () => {
+    const user = userEvent.setup()
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url.includes('/v1/workspaces')) return json({ items: [{ workspace_id: 'ws_1', display_name: 'Demo', path: '/tmp', available: true, last_used_at: null, git_root: null }], revision: 1 })
+      if (url.includes('/v1/knowledge-management/promotions')) return json({ items: [], next_cursor: null })
+      if (url.includes('/v1/knowledge-management/activations')) return json({ items: [], next_cursor: null })
+      return json({ items: [], next_cursor: null })
+    }
+    const emptyApi = new ApiClient({ baseUrl: '', token: '', fetchImpl })
+    await act(async () => {
+      root.render(<WorkspaceKnowledgePage client={emptyApi} workspaceId="ws_1" section="knowledge" focus="promotions" connected onNavigate={() => {}} onBack={() => {}} />)
+    })
+    await waitFor(() => screen.getByText('暂无学习历史或待恢复事项。'))
+    expect(screen.queryByRole('button', { name: '待恢复推广' })).toBeNull()
+
+    const activeFetch: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url.includes('/v1/workspaces')) return json({ items: [{ workspace_id: 'ws_1', display_name: 'Demo', path: '/tmp', available: true, last_used_at: null, git_root: null }], revision: 1 })
+      if (url.includes('/v1/knowledge-management/promotions')) return json({ items: [], next_cursor: null })
+      if (url.includes('/v1/knowledge-management/activations')) return json({ items: [{ activation_id: 'act_1', status: 'active', target: '偏好文档', created_at: '2026-12-01' }], next_cursor: null })
+      if (url.includes('/v1/knowledge-management/undo-preview')) return json({ preview: ['恢复到 r2'], expected_revision: 3 })
+      return json({ items: [], next_cursor: null })
+    }
+    const activeApi = new ApiClient({ baseUrl: '', token: '', fetchImpl: activeFetch })
+    await act(async () => {
+      root.render(<WorkspaceKnowledgePage client={activeApi} workspaceId="ws_1" section="knowledge" focus="promotions" connected onNavigate={() => {}} onBack={() => {}} />)
+    })
+    const row = await screen.findByRole('button', { name: /偏好文档 · 激活配置 · 目前生效中/ })
+    expect(screen.queryByRole('button', { name: '预览撤销此激活' })).toBeNull()
+    await user.click(row)
+    await user.click(screen.getByRole('button', { name: '预览撤销此激活' }))
+    await waitFor(() => screen.getByText('恢复到 r2'))
+    expect(screen.getByText(/停用本次激活写入的配置内容/)).toBeDefined()
   })
 })

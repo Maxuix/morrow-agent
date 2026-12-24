@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from morrow.core.application import ApplicationError, ApplicationErrorCode
+from morrow.application.api_context import request_digest
+from morrow.core.application import (
+    ApplicationCommandReceipt,
+    ApplicationError,
+    ApplicationErrorCode,
+)
 from morrow.core.workflows.runs import WorkflowRun, WorkflowStatus
 
 
@@ -24,7 +29,53 @@ class WorkflowAbandonService:
         *,
         expected_row_version: int,
         live_node_run_id: str | None = None,
+        command_id: str | None = None,
     ) -> WorkflowRun:
+        if command_id is None:
+            return self._abandon(workflow_run_id, expected_row_version, live_node_run_id)
+
+        workspace_id = self.transitions.workspace_id
+        operation = "workflow_abandon"
+        digest = request_digest(
+            operation,
+            {
+                "workflow_run_id": workflow_run_id,
+                "expected_row_version": expected_row_version,
+            },
+        )
+
+        def apply(txn):
+            receipt = txn.get_application_command_receipt(workspace_id, command_id)
+            if receipt is not None:
+                if (receipt.operation, receipt.request_digest) != (operation, digest):
+                    raise ApplicationError(
+                        ApplicationErrorCode.CONFLICT,
+                        "command ID was reused with a different request",
+                    )
+                run = txn.workflows.get_run(workspace_id, workflow_run_id)
+                if run is None:
+                    raise ApplicationError(
+                        ApplicationErrorCode.NOT_FOUND, "Workflow run is missing"
+                    )
+                return run
+            run = self._abandon(workflow_run_id, expected_row_version, live_node_run_id)
+            txn.put_application_command_receipt_in_txn(
+                workspace_id,
+                ApplicationCommandReceipt(
+                    command_id=command_id,
+                    workspace_id=workspace_id,
+                    operation=operation,
+                    request_digest=digest,
+                    result_kind="workflow_run",
+                    result_id=run.workflow_run_id,
+                    created_at=txn.now(),
+                ),
+            )
+            return run
+
+        return self.transitions.journal.transact(apply)
+
+    def _abandon(self, workflow_run_id, expected_row_version, live_node_run_id):
         run = self.transitions.get_run(workflow_run_id)
         if run is None:
             raise ValueError("WorkflowRun is missing")

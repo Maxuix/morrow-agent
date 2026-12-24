@@ -6,15 +6,16 @@ Workflow and sandbox promotion; Workflow-only output contracts remain separate.
 
 from __future__ import annotations
 
-import difflib
 import hashlib
 import stat
+from itertools import takewhile
 
 from morrow.adapters.local.filesystem import FileSystemAdapter, FileSystemMutationError
 from morrow.adapters.local.restore import identity
-from morrow.core.artifacts import TASK_ARTIFACT_MAX_BYTES, ArtifactError
+from morrow.application.restore_hunks import HunkConflict, edits, text_lines
+from morrow.core.artifacts import ArtifactBudgetError, ArtifactError
 from morrow.core.domain import refuse_secret_material
-from morrow.core.workspace_changes import WORKSPACE_SNAPSHOT_BYTES, FileManifest, WorkspaceChange
+from morrow.core.workspace_changes import FileManifest, WorkspaceChange
 from morrow.runtime.durable_log import durable_call_id
 from morrow.services.files import LocalFileError
 
@@ -34,6 +35,34 @@ def manifest(raw: bytes | None, mode: int | None = None, snapshot_id=None, file_
 
 def equivalent(a: FileManifest, b: FileManifest) -> bool:
     return (a.exists, a.sha256, a.byte_size, a.mode) == (b.exists, b.sha256, b.byte_size, b.mode)
+
+
+def change_line_counts(before: bytes, after: bytes) -> tuple[int | None, int | None]:
+    try:
+        old, new = text_lines(before)[1], text_lines(after)[1]
+        prefix = sum(
+            1 for _ in takewhile(lambda pair: pair[0] == pair[1], zip(old, new, strict=False))
+        )
+        if prefix == min(len(old), len(new)):
+            return len(new) - prefix, len(old) - prefix
+        old, new = old[prefix:], new[prefix:]
+        suffix = sum(
+            1
+            for _ in takewhile(
+                lambda pair: pair[0] == pair[1], zip(reversed(old), reversed(new), strict=False)
+            )
+        )
+        if suffix:
+            old, new = old[:-suffix], new[:-suffix]
+        if len(old) * len(new) > 2_000_000:
+            return None, None
+        changes = edits(old, new)
+    except HunkConflict:
+        return None, None
+    return (
+        sum(change.new_end - change.new_start for change in changes),
+        sum(change.end - change.start for change in changes),
+    )
 
 
 class WorkspaceChangeRecorder:
@@ -101,49 +130,38 @@ class WorkspaceChangeRecorder:
             else None
         )
         if reason is None:
-            required = bm.byte_size + (0 if structural else am.byte_size)
-            task_used = self.journal.artifact_bytes_for_task(
-                self.workspace_id, execution.task_run_id
-            )
-            workspace_used = sum(
-                a.byte_size
-                for a in self.journal.list_artifacts(self.workspace_id)
-                if a.kind.value == "workspace_snapshot"
-            )
-            if (
-                task_used + required > TASK_ARTIFACT_MAX_BYTES
-                or workspace_used + required > WORKSPACE_SNAPSHOT_BYTES
-            ):
-                raise LocalFileError("snapshot_budget", "恢复快照额度不足，未写入文件")
             try:
-                if before is not None:
-                    a = self.artifacts.publish_workspace_snapshot(
-                        before, session_id=execution.session_id, task_run_id=execution.task_run_id
-                    )
-                    bm = bm.model_copy(update={"snapshot_id": a.artifact_id})
-                if after is not None:
-                    if structural:
-                        am = am.model_copy(update={"snapshot_id": bm.snapshot_id})
-                    else:
-                        a = self.artifacts.publish_workspace_snapshot(
-                            after,
+                payloads = [
+                    raw for raw in (before, None if structural else after) if raw is not None
+                ]
+                snapshots = (
+                    iter(
+                        self.artifacts.publish_workspace_snapshots(
+                            tuple(payloads),
                             session_id=execution.session_id,
                             task_run_id=execution.task_run_id,
                         )
-                        am = am.model_copy(update={"snapshot_id": a.artifact_id})
+                    )
+                    if payloads
+                    else iter(())
+                )
+                if before is not None:
+                    bm = bm.model_copy(update={"snapshot_id": next(snapshots).artifact_id})
+                if after is not None:
+                    am = am.model_copy(
+                        update={
+                            "snapshot_id": bm.snapshot_id
+                            if structural
+                            else next(snapshots).artifact_id
+                        }
+                    )
+            except ArtifactBudgetError as exc:
+                raise LocalFileError("snapshot_budget", "恢复快照额度不足，未写入文件") from exc
             except ArtifactError as exc:
                 raise LocalFileError("capture_failed", "恢复快照未能持久化，未写入文件") from exc
-        added = removed = 0
-        if reason is None:
-            for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
-                None,
-                (before or b"").decode("utf-8-sig").splitlines(),
-                (after or b"").decode("utf-8-sig").splitlines(),
-                autojunk=False,
-            ).get_opcodes():
-                if tag != "equal":
-                    added += j2 - j1
-                    removed += i2 - i1
+        added, removed = (
+            change_line_counts(before or b"", after or b"") if reason is None else (None, None)
+        )
 
         try:
             return self.records.insert(

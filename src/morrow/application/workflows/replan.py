@@ -1,21 +1,33 @@
 """Sole automatic proposer; compilation, publication and handoff retain their owners."""
 
 from dataclasses import asdict
+from functools import partial
 
+from morrow.application.api_context import request_digest
 from morrow.application.workflows.compiler import WorkflowCompilationError
 from morrow.application.workflows.patch_preview import diff_compiled
+from morrow.application.workflows.patching import workflow_past_node_ids
 from morrow.application.workflows.planning_features import local_features
-from morrow.core.application import ApplicationError, ApplicationErrorCode
+from morrow.core.application import (
+    ApplicationCommandDisposition,
+    ApplicationCommandReceipt,
+    ApplicationError,
+    ApplicationErrorCode,
+)
 from morrow.core.domain import canonical_json_bytes, sha256_digest
 from morrow.core.orchestration import GraphPlanningRequest, OrchestrationPolicy
-from morrow.core.workflows.contracts import TaskContract
+from morrow.core.workflows.contracts import RESULT_DRIVING_KIND, TaskContract
 from morrow.core.workflows.definitions import (
     AgentNodeSource,
     WorkflowDefinitionSource,
 )
 from morrow.core.workflows.patches import FutureGraphPatch
-from morrow.core.workflows.planning import PlanWorkflowRequest, PrepareWorkflowChangeRequest
-from morrow.core.workflows.replan import ReplanProposal
+from morrow.core.workflows.planning import (
+    PlanningOperation,
+    PlanWorkflowRequest,
+    PrepareWorkflowChangeRequest,
+)
+from morrow.core.workflows.replan import ReplanProposal, ReplanSignalDisposition
 from morrow.core.workflows.runs import WorkflowStatus
 
 
@@ -35,6 +47,71 @@ def revision_source(revision):
     )
 
 
+def planning_binding_for_run(journal, run):
+    workspace_id = run.workspace_id
+    task = journal.get_task_run(workspace_id, run.root_task_run_id)
+    if task is None:
+        return None
+    session_id = run.origin_session_id or task.session_id
+    repo = journal.workflows.planning
+    candidate = repo.binding_for_parent(workspace_id, session_id, run.workflow_run_id)
+    if candidate is not None:
+        return candidate
+    revision_id = run.workflow_revision_id
+    for _ in range(32):
+        provenance = journal.workflows.get_task_plan_provenance(workspace_id, revision_id)
+        if provenance is not None:
+            return repo.binding(workspace_id, session_id, provenance.planning_binding_id)
+        revision = journal.workflows.get_revision(workspace_id, revision_id)
+        if revision is None or revision.parent_workflow_revision_id is None:
+            return None
+        revision_id = revision.parent_workflow_revision_id
+    return None
+
+
+async def dispatch_replans(prepared_plans, *, coordinator, command=None):
+    """Dispatch prepared operations with the caller's Core write guard."""
+
+    async def local_command(work):
+        return work()
+
+    def dismiss(parent_run_id, **kwargs):
+        return coordinator().dismiss_signals(parent_run_id, **kwargs)
+
+    command = command or local_command
+    results = []
+    for prepared in prepared_plans:
+        operation = prepared if isinstance(prepared, PlanningOperation) else prepared.operation
+        preparation = operation.replan_preparation
+        planning = coordinator().planning
+        try:
+            result = await planning.dispatch(prepared, command=command)
+        except ApplicationError as exc:
+            # A stale workspace binding must escape without dismissing signals.
+            coordinator()
+            if exc.code is ApplicationErrorCode.NEEDS_RECOVERY:
+                raise
+            reason = f"replan_dispatch_{exc.code.value}"
+        else:
+            results.append(result)
+            if result.status not in {"failed", "expired", "cancelled"}:
+                continue
+            reason = f"replan_{result.status}"
+        if preparation is not None and (parent_run_id := preparation.facts.get("parent_run_id")):
+            await command(
+                partial(
+                    dismiss,
+                    parent_run_id,
+                    signal_ids=preparation.signal_ids,
+                    status="dispatch_failed",
+                    reason=reason,
+                    decided_by="system",
+                    command_id=operation.command_id,
+                )
+            )
+    return tuple(results)
+
+
 class ReplanCoordinator:
     def __init__(self, patches, transitions, *, policies=None, active_model=None):
         self.patches = patches
@@ -43,10 +120,14 @@ class ReplanCoordinator:
         self.workspace_id = patches.workspace_id
         self.policies = policies
         self.active_model = active_model
-        self.on_applied = None
+        self._on_applied = None
         self.planning = None
         self.changes = None
-        self._pending_plan = None
+
+    def bind_planning(self, planning, changes, on_applied) -> None:
+        self.planning = planning
+        self.changes = changes
+        self._on_applied = on_applied
 
     def _policy(self, run_id):
         if self.policies is None:
@@ -83,43 +164,94 @@ class ReplanCoordinator:
             and policy.task_matcher == "*"
         )
 
+    def planning_binding(self, run):
+        return planning_binding_for_run(self.journal, run) if self.planning is not None else None
+
     def process_signals(self, run_id):
-        """Consume settled closure evidence only; admission remains closed until pause commits."""
+        """Prepare only this run's settled evidence under the durable pause boundary."""
         signals = self.journal.workflows.list_replan_signals(
             self.workspace_id, run_id, pending_only=True
         )
         if not signals:
             return ()
+        run = self.journal.workflows.get_run(self.workspace_id, run_id)
+        if run is None:
+            raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Replan parent is missing")
+        source_binding = planning_binding_for_run(self.journal, run)
+        if source_binding is not None and (self.planning is None or self.changes is None):
+            raise ApplicationError(
+                ApplicationErrorCode.UNAVAILABLE,
+                "Process chat replan signals through the owning Core",
+            )
         nodes = {
             n.node_run_id: n for n in self.journal.workflows.list_nodes(self.workspace_id, run_id)
         }
-        if any(nodes[s.node_run_id].status is WorkflowStatus.RUNNING for s in signals):
+        if any(nodes[signal.node_run_id].status is WorkflowStatus.RUNNING for signal in signals):
             return ()
-        run = self.journal.workflows.get_run(self.workspace_id, run_id)
         if not run.status.terminal and run.pending_terminal_intent is None:
-            run = self.transitions.request_pause(run_id)
-        if run.status is WorkflowStatus.DRAINING:
+            trigger = sha256_digest(
+                canonical_json_bytes(
+                    {
+                        "kind": "replan_signal",
+                        "run_id": run_id,
+                        "signals": sorted(signal.signal_id for signal in signals),
+                    }
+                )
+            )[:24]
+            run = self.transitions.request_pause(
+                run_id,
+                command_id=f"auto_pause_sig_{trigger}",
+                reason="node_boundary",
+            )
+        if run.status is not WorkflowStatus.PAUSED or source_binding is None:
             return ()
-        # Chat task-plans always go through the current LLM candidate path.
-        session_id = self._session_for_run(run)
-        chat_plan = (
-            self.planning is not None
-            and self.changes is not None
-            and session_id is not None
-            and self.planning.repo.binding(self.workspace_id, session_id) is not None
-        )
-        results = []
-        if chat_plan:
-            prepared = self._begin_fact_plan(run, signals)
-            if prepared is not None:
-                self._pending_plan = prepared
-                results.append(prepared)
-            return tuple(results)
-        return ()
+        try:
+            prepared = self._begin_fact_plan(run, signals, source_binding)
+        except ApplicationError as exc:
+            if exc.code is ApplicationErrorCode.NEEDS_RECOVERY:
+                raise
+            self.dismiss_signals(
+                run_id,
+                signal_ids=tuple(signal.signal_id for signal in signals),
+                status="dispatch_failed",
+                reason=f"replan_preparation_{exc.code.value}",
+                decided_by="system",
+            )
+            return ()
+        return (prepared,) if prepared is not None else ()
 
-    def _session_for_run(self, run):
-        task = self.journal.get_task_run(self.workspace_id, run.root_task_run_id)
-        return None if task is None else task.session_id
+    def dismiss_signals(
+        self,
+        run_id: str,
+        *,
+        signal_ids: tuple[str, ...] | None = None,
+        status: str = "dismissed",
+        reason: str = "dismissed",
+        decided_by: str = "user",
+        command_id: str | None = None,
+    ):
+        """Durably dispose pending ReplanSignals without writing invalid proposal refs."""
+        pending = self.journal.workflows.list_replan_signals(
+            self.workspace_id, run_id, pending_only=True
+        )
+        requested = set(signal_ids) if signal_ids is not None else None
+        targets = tuple(
+            signal.signal_id
+            for signal in pending
+            if requested is None or signal.signal_id in requested
+        )
+        if not targets:
+            return ()
+        disposition = ReplanSignalDisposition(
+            status=status,
+            reason=reason[:256] or status,
+            decided_by=decided_by,
+            command_id=command_id,
+            decided_at=self.transitions.clock(),
+        )
+        return self.journal.workflows.dispose_replan_signals(
+            self.workspace_id, run_id, targets, disposition=disposition
+        )
 
     def _fact_digest(self, run, signals):
         return sha256_digest(
@@ -133,14 +265,9 @@ class ReplanCoordinator:
             )
         )
 
-    def _replan_command_id(self, digest):
+    def _replan_command(self, digest):
         base = "cmd_replan_" + digest[:24]
-        for suffix in ("", "_2", "_3", "_4"):
-            command_id = base if not suffix else base + suffix
-            existing = self.planning.repo.command(self.workspace_id, command_id)
-            if existing is None or existing.status in {"queued", "running", "succeeded"}:
-                return command_id
-        return base + "_x"
+        return base, self.planning.repo.command(self.workspace_id, base)
 
     def _task_contract(self, run):
         artifacts = getattr(self.patches.finalizer, "artifacts", None)
@@ -153,18 +280,10 @@ class ReplanCoordinator:
             artifacts.read(artifact.artifact_id, max_bytes=artifact.byte_size).content
         )
 
-    def _begin_fact_plan(self, run, signals):
-        if self.planning is None or self.changes is None:
-            return None
-        if run.status is not WorkflowStatus.PAUSED:
-            return None
-        session_id = self._session_for_run(run)
-        if session_id is None:
-            return None
-        if self.planning.repo.binding(self.workspace_id, session_id) is None:
-            return None
+    def _begin_fact_plan(self, run, signals, source_binding):
+        session_id = source_binding.session_id
         nodes = self.journal.workflows.list_nodes(self.workspace_id, run.workflow_run_id)
-        past = tuple(sorted(self.patches._past_node_ids(run)))
+        past = tuple(sorted(workflow_past_node_ids(self.journal, run)))
         past_set = set(past)
         future = tuple(node.node_id for node in nodes if node.node_id not in past_set)
         revision = self.journal.workflows.get_revision(self.workspace_id, run.workflow_revision_id)
@@ -182,23 +301,33 @@ class ReplanCoordinator:
                     )
         digest = self._fact_digest(run, signals)
         bind_id = "cmd_replanb_" + digest[:24]
-        plan_id = self._replan_command_id(digest)
-        existing = self.planning.repo.command(self.workspace_id, plan_id)
-        if existing is not None and existing.status in {"queued", "running", "succeeded"}:
-            return existing
+        plan_id, existing = self._replan_command(digest)
+        if existing is not None:
+            return self.planning.recover_undispatched_replan(existing) or existing
         task = self._task_contract(run)
         if task is None:
+            self.dismiss_signals(
+                run.workflow_run_id,
+                signal_ids=tuple(signal.signal_id for signal in signals),
+                status="dispatch_failed",
+                reason="missing_task_contract",
+                decided_by="system",
+                command_id=plan_id,
+            )
             return None
-        self.changes.prepare(
+        prepared_change = self.changes.prepare(
             PrepareWorkflowChangeRequest(
                 command_id=bind_id,
                 session_id=session_id,
                 origin_interaction_id=run.invoking_client_message_id or "replan",
                 action_source="button",
-                expected_run_row_version=run.row_version,
-            )
+                workflow_run_id=run.workflow_run_id,
+                expected_row_version=run.row_version,
+            ),
+            exact_run=run,
+            source_binding=source_binding,
         )
-        binding = self.planning.repo.binding(self.workspace_id, session_id)
+        binding = prepared_change.binding
         draft = self.planning.drafts.get(binding.current_draft_id)
         impacts, conflict = {}, False
         for signal in signals:
@@ -209,6 +338,14 @@ class ReplanCoordinator:
                 if previous is not None and previous != fact.impact:
                     conflict = True
                 impacts[fact.node_id] = fact.impact
+        review_slots_by_node = {
+            item.node_id: {
+                slot.slot for slot in item.output_contracts if slot.kind == RESULT_DRIVING_KIND
+            }
+            for item in (revision.nodes if revision is not None else ())
+            if any(slot.kind == RESULT_DRIVING_KIND for slot in item.output_contracts)
+        }
+        node_id_by_run = {node.node_run_id: node.node_id for node in nodes}
         facts = {
             "signals": [signal.request.model_dump(mode="json") for signal in signals],
             "past_node_ids": list(past),
@@ -219,7 +356,9 @@ class ReplanCoordinator:
             "parent_row_version": run.row_version,
             "conflicting_signals": conflict,
             "review_blocking": any(
-                ref.kind == "submitted_slot" and ref.slot == "review"
+                ref.kind == "submitted_slot"
+                and ref.slot
+                in review_slots_by_node.get(node_id_by_run.get(signal.node_run_id, ""), set())
                 for signal in signals
                 for ref in signal.request.evidence_refs
             ),
@@ -245,28 +384,14 @@ class ReplanCoordinator:
             facts=facts,
         )
 
-    async def dispatch_pending(self):
-        prepared = self._pending_plan
-        self._pending_plan = None
-        if prepared is None or self.planning is None:
-            return None
-
-        async def command(work):
-            return work()
-
-        try:
-            return await self.planning.dispatch(prepared, command=command)
-        except ApplicationError:
-            return None
+    async def dispatch(self, prepared_plans, *, command=None):
+        return await dispatch_replans(prepared_plans, coordinator=lambda: self, command=command)
 
     def propose(self, run_id, source, *, signal_ids=(), invalid_reason=None):
         source = WorkflowDefinitionSource.model_validate(source.model_dump())
         run = self.journal.workflows.get_run(self.workspace_id, run_id)
         if run is None:
             raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Replan parent is missing")
-        if self.active_model is None:
-            base = self.journal.workflows.get_revision(self.workspace_id, run.workflow_revision_id)
-            self.active_model = base.nodes[0].resolved_model_ref
         policy = self._policy(run_id)
         # Explicit policy and task-class benefit are separate from patch risk.
         mode = policy.auto_replan_mode if self._automation_allowed(policy) else "approval_only"
@@ -286,6 +411,15 @@ class ReplanCoordinator:
         status = "invalid" if invalid_reason else "pending"
         try:
             validation = self.patches.validate(patch, active_model=self.active_model)
+            if validation.compilation.candidate is not None:
+                patch = patch.model_copy(
+                    update={
+                        "node_models": {
+                            node.node_id: node.resolved_model_ref
+                            for node in validation.compilation.candidate.nodes
+                        }
+                    }
+                )
             risk = validation.risk
             if validation.compilation.candidate is None:
                 status, reason = "invalid", "compile_failed"
@@ -401,35 +535,86 @@ class ReplanCoordinator:
             decided = txn.workflows.decide_replan_proposal(
                 updated, expected_row_version=expected_row_version
             )
-            if decided.child_run_id and self.on_applied is not None:
-                txn.after_commit(lambda: self.on_applied(decided))
+            notify = self._on_applied
+            if decided.child_run_id and notify is not None:
+                txn.after_commit(lambda: notify(decided))
             return decided
 
         return self.journal.transact(work)
 
-    def list(self, run_id):
-        return tuple(
-            self.view(p)
-            for p in self.journal.workflows.list_replan_proposals(self.workspace_id, run_id)
+    def decide_command(self, proposal_id, *, approved, expected_row_version, command_id):
+        digest = request_digest(
+            "replan_decide",
+            {
+                "proposal_id": proposal_id,
+                "approved": approved,
+                "expected_row_version": expected_row_version,
+            },
         )
 
-    def view(self, proposal):
-        base = self.journal.workflows.get_revision(
-            self.workspace_id, proposal.patch.base_workflow_revision_id
-        )
-        # Diff the exact source as well as its compact structural summary: review
-        # never hides task, permission or guardrail changes behind node IDs.
-        source = revision_source(base)
-        return {
-            "proposal": proposal.model_dump(mode="json"),
-            "signals": [
-                s.model_dump(mode="json")
-                for s in self.journal.workflows.list_replan_signals(
-                    self.workspace_id, proposal.patch.parent_run_id
+        def work(txn):
+            existing = txn.get_application_command_receipt(self.workspace_id, command_id)
+            if existing is not None:
+                if existing.operation != "replan_decide" or existing.request_digest != digest:
+                    raise ApplicationError(
+                        ApplicationErrorCode.CONFLICT,
+                        "command ID was reused with a different request",
+                    )
+                result = txn.workflows.get_replan_proposal(self.workspace_id, proposal_id)
+                if result is None:
+                    raise ApplicationError(
+                        ApplicationErrorCode.NEEDS_RECOVERY, "replan receipt result is missing"
+                    )
+                return result, existing.model_copy(
+                    update={"disposition": ApplicationCommandDisposition.REPLAY}
                 )
-                if s.signal_id in proposal.signal_ids
-            ],
-            "before": source.model_dump(mode="json"),
-            "after": proposal.patch.source.model_dump(mode="json"),
-            "diff": asdict(diff_compiled(source, proposal.patch.source)),
-        }
+            result = self.decide(
+                proposal_id, approved=approved, expected_row_version=expected_row_version
+            )
+            receipt = txn.put_application_command_receipt_in_txn(
+                self.workspace_id,
+                ApplicationCommandReceipt(
+                    command_id=command_id,
+                    workspace_id=self.workspace_id,
+                    operation="replan_decide",
+                    request_digest=digest,
+                    result_kind="replan_proposal",
+                    result_id=proposal_id,
+                ),
+            )
+            return result, receipt
+
+        return self.journal.transact(work)
+
+    def list(self, run_id):
+        return replan_views(self.journal, self.workspace_id, run_id)
+
+    def view(self, proposal):
+        return replan_view(self.journal, self.workspace_id, proposal)
+
+
+def replan_views(journal, workspace_id, run_id):
+    return tuple(
+        replan_view(journal, workspace_id, proposal)
+        for proposal in journal.workflows.list_replan_proposals(workspace_id, run_id)
+    )
+
+
+def replan_view(journal, workspace_id, proposal):
+    base = journal.workflows.get_revision(workspace_id, proposal.patch.base_workflow_revision_id)
+    # Diff the exact source as well as its compact structural summary: review
+    # never hides task, permission or guardrail changes behind node IDs.
+    source = revision_source(base)
+    return {
+        "proposal": proposal.model_dump(mode="json"),
+        "signals": [
+            s.model_dump(mode="json")
+            for s in journal.workflows.list_replan_signals(
+                workspace_id, proposal.patch.parent_run_id
+            )
+            if s.signal_id in proposal.signal_ids
+        ],
+        "before": source.model_dump(mode="json"),
+        "after": proposal.patch.source.model_dump(mode="json"),
+        "diff": asdict(diff_compiled(source, proposal.patch.source)),
+    }

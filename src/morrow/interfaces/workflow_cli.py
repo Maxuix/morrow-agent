@@ -6,48 +6,45 @@ import asyncio
 import json
 import sys
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import fields, is_dataclass, replace
 from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import quote, urlencode
 
 import typer
 import yaml
 
-from morrow.adapters.local.sandbox import default_sandbox_backend
+from morrow.adapters.state.artifacts import FilesystemArtifactStore
 from morrow.adapters.state.definition_yaml import (
     AgentDefinitionYamlStore,
     WorkflowDefinitionYamlStore,
 )
-from morrow.adapters.state.journal import SqliteOperationalJournal
+from morrow.adapters.state.extension_yaml import ExtensionYamlError
 from morrow.adapters.state.operational import OperationalStore
-from morrow.application.agent_definitions.builtins import builtin_definitions
-from morrow.application.agent_definitions.publication import (
-    AgentDefinitionPublicationService,
-    DefinitionCatalog,
-)
-from morrow.application.workflows.builtins import visible_builtin_workflows
-from morrow.application.workflows.consistency import WorkflowConsistencyService
-from morrow.application.workflows.finalizer import WorkflowOutcomeFinalizer
-from morrow.application.workflows.management import WorkflowManagementService
-from morrow.application.workflows.publication import WorkflowCompilationService
-from morrow.application.workflows.queries import WorkflowQueryService
-from morrow.application.workflows.recovery import WorkflowAbandonService
-from morrow.application.workflows.start import StartWorkflowCommand
-from morrow.application.workflows.transitions import WorkflowTransitionService
-from morrow.bootstrap import build_application, build_session_application
+from morrow.application.agent_runs.errors import AgentRunPreparationError
 from morrow.core.agent_definitions import AgentDefinitionSource
 from morrow.core.agent_runs import AgentDefinitionRef
+from morrow.core.application import ApplicationCommandDisposition, ApplicationError
+from morrow.core.artifacts import ArtifactError
 from morrow.core.capabilities import PermissionPreset, PermissionProfile, ProcessIsolation
-from morrow.core.models import ModelRef
 from morrow.core.store import StorageError, StorageErrorCode, StoreOpenMode
 from morrow.core.workflows.contracts import TaskContract
 from morrow.core.workflows.definitions import WorkflowDefinitionSource
 from morrow.core.workflows.patches import FutureGraphPatch
 from morrow.core.workflows.runs import WorkflowStatus
-from morrow.services.workspace import WorkspaceError
+from morrow.interfaces.cli_support import build_cli_application
+from morrow.interfaces.cli_support import resolve_registered_workspace as _identity
+from morrow.interfaces.core_client import (
+    CoreClient,
+    CoreConnectionError,
+    CoreNotRunningError,
+    CoreRequestUncertainError,
+)
+from morrow.services.workspace import WorkspaceError, WorkspaceWriterLock
 
 agent_app = typer.Typer(help="Agent definition desired state and immutable publication.")
 workflow_app = typer.Typer(help="Static Workflow definition, execution and recovery management.")
@@ -66,6 +63,25 @@ _CLI_PERMISSION_PROFILE: ContextVar[PermissionProfile | None] = ContextVar(
 )
 
 
+_CLI_CORE_WORKSPACE: ContextVar[str | None] = ContextVar(
+    "workflow_cli_core_workspace_id", default=None
+)
+
+
+_CLI_ERRORS = (
+    ApplicationError,
+    AgentRunPreparationError,
+    ArtifactError,
+    CoreConnectionError,
+    ExtensionYamlError,
+    OSError,
+    StorageError,
+    ValueError,
+    WorkspaceError,
+    yaml.YAMLError,
+)
+
+
 @agent_app.callback()
 @workflow_app.callback()
 def definition_options(
@@ -76,11 +92,16 @@ def definition_options(
         "--mode",
         help="权限预设：manual、auto-safe、auto-sandboxed 或 full-access-manual。",
     ),
+    core_workspace_id: str | None = typer.Option(
+        None, "--core-workspace-id", help="Select the running Core by startup workspace ID."
+    ),
 ) -> None:
     """Freeze one permission profile for definition publication and Workflow execution."""
 
-    del ctx
-    _CLI_PERMISSION_PROFILE.set(PermissionProfile.from_preset(permission_mode))
+    profile_token = _CLI_PERMISSION_PROFILE.set(PermissionProfile.from_preset(permission_mode))
+    core_token = _CLI_CORE_WORKSPACE.set(core_workspace_id)
+    ctx.call_on_close(lambda: _CLI_PERMISSION_PROFILE.reset(profile_token))
+    ctx.call_on_close(lambda: _CLI_CORE_WORKSPACE.reset(core_token))
 
 
 def _dump(value) -> None:
@@ -122,18 +143,6 @@ def _source(path: Path, model):
     return model.model_validate(yaml.safe_load(raw.decode("utf-8")))
 
 
-def _identity(application, workspace_id, directory):
-    if workspace_id is not None:
-        identity = application.workspace_service.get(workspace_id)
-        if identity is None:
-            raise WorkspaceError("workspace is not registered")
-        return identity
-    resolution = application.workspace_service.resolve(directory)
-    if resolution.status == "candidate":
-        raise WorkspaceError("workspace is not registered; confirm it first or use --workspace-id")
-    return resolution.identity
-
-
 def _permission_profile() -> PermissionProfile:
     return _CLI_PERMISSION_PROFILE.get() or PermissionProfile()
 
@@ -141,6 +150,8 @@ def _permission_profile() -> PermissionProfile:
 def _native_sandbox(profile: PermissionProfile) -> bool:
     if profile.process_isolation is not ProcessIsolation.NATIVE_SANDBOX:
         return False
+    from morrow.adapters.local.sandbox import default_sandbox_backend
+
     capability = default_sandbox_backend().probe()
     if not capability.supported:
         raise ValueError(
@@ -150,9 +161,45 @@ def _native_sandbox(profile: PermissionProfile) -> bool:
 
 
 @contextmanager
-def _definition_services(*, state_root, workspace_id, directory, write):
-    application = build_application(state_root=state_root)
-    identity = _identity(application, workspace_id, directory)
+def _definition_services(*, state_root, workspace_id, directory, write, target=None):
+    if target is None:
+        application = build_cli_application(state_root=state_root)
+        identity = _identity(application, workspace_id, directory)
+        expectation = (
+            application.workspace_service.capture_identity_expectation(
+                identity,
+                input_path=directory if workspace_id is None else None,
+            )
+            if write and hasattr(application.workspace_service, "capture_identity_expectation")
+            else None
+        )
+        lock = (
+            WorkspaceWriterLock(application.data_root, identity.workspace_id)
+            if write
+            else nullcontext()
+        )
+    else:
+        application, identity = target
+        expectation = None
+        lock = nullcontext()
+    with lock:
+        if expectation is not None:
+            identity = application.workspace_service.verify_locked_identity(expectation)
+        with _definition_store(application, identity, write=write) as services:
+            yield services
+
+
+@contextmanager
+def _definition_store(application, identity, *, write):
+    from morrow.adapters.state.journal import SqliteOperationalJournal
+    from morrow.application.agent_definitions.builtins import builtin_definitions
+    from morrow.application.agent_definitions.publication import AgentDefinitionPublicationService
+    from morrow.application.workflows.builtins import visible_builtin_workflows
+    from morrow.application.workflows.management import WorkflowManagementService
+    from morrow.application.workflows.publication import WorkflowCompilationService
+    from morrow.application.workflows.queries import WorkflowQueryService
+    from morrow.bootstrap import build_definition_catalog
+
     store = OperationalStore(application.data_root.root)
     try:
         handle = store.open(StoreOpenMode.READ_WRITE if write else StoreOpenMode.READ_ONLY)
@@ -165,33 +212,14 @@ def _definition_services(*, state_root, workspace_id, directory, write):
         journal = SqliteOperationalJournal(handle)
         config = application.global_store.load().value
         active_model = config.active_model if config is not None else None
-        models = tuple(
-            ModelRef(provider_id=provider_id, model_id=model_id)
-            for provider_id, provider in (config.providers.items() if config else ())
-            for model_id in provider.models
-        )
         profile = _permission_profile()
         native_sandbox = _native_sandbox(profile)
-        tool_access = {
-            "read": "read",
-            "read_artifact": "read",
-            "grep": "read",
-            "ls": "read",
-            "find": "read",
-            "edit": "write",
-            "write": "write",
-            "bash": "write",
-        }
-        if native_sandbox:
-            tool_access["promote_sandbox_changes"] = "write"
-        catalog = DefinitionCatalog(
-            models=models,
-            skill_version_ids=frozenset(
-                item.version_id
-                for item in journal.list_skill_versions(workspace_id=identity.workspace_id)
-            ),
-            tool_access=tool_access,
-            allowed_tools=frozenset(tool_access),
+        catalog = build_definition_catalog(
+            config=config,
+            journal=journal,
+            workspace_id=identity.workspace_id,
+            process_isolation=profile.process_isolation,
+            native_sandbox=native_sandbox,
         )
         agents = AgentDefinitionPublicationService(
             journal,
@@ -251,6 +279,20 @@ def _options(workspace_id, directory, state_root):
     return {"workspace_id": workspace_id, "directory": directory, "state_root": state_root}
 
 
+def _read_core(options, path, key):
+    with _workflow_target(options, write=False) as (_, _, request):
+        if request is None:
+            raise CoreConnectionError("The selected Core is unavailable")
+        payload = request("GET", path)[key]
+        typer.echo("workflow_output_format=core-v1", err=True)
+        _dump(payload)
+
+
+def _require_local_command(command):
+    if _CLI_CORE_WORKSPACE.get():
+        raise CoreConnectionError(f"{command} has no Core endpoint")
+
+
 def _fail(exc):
     typer.echo(str(exc), err=True)
     raise typer.Exit(code=2) from None
@@ -263,11 +305,17 @@ def agent_list(
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ):
     try:
+        if _CLI_CORE_WORKSPACE.get():
+            return _read_core(
+                _options(workspace_id, directory, state_root),
+                "/catalog/agent-definitions",
+                "agent_definitions",
+            )
         with _definition_services(
             write=False, **_options(workspace_id, directory, state_root)
         ) as ctx:
             _dump(ctx[4].list_agent_definitions())
-    except Exception as exc:
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
@@ -279,6 +327,12 @@ def agent_show(
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ):
     try:
+        if _CLI_CORE_WORKSPACE.get():
+            return _read_core(
+                _options(workspace_id, directory, state_root),
+                f"/catalog/agent-definitions/{quote(definition_id, safe='')}",
+                "agent_definition",
+            )
         with _definition_services(
             write=False, **_options(workspace_id, directory, state_root)
         ) as ctx:
@@ -286,15 +340,50 @@ def agent_show(
             if value is None:
                 raise ValueError("Agent definition is missing")
             _dump(value)
-    except Exception as exc:
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
-def _agent_write(operation, path, expected, workspace_id, directory, state_root):
-    with _definition_services(write=True, **_options(workspace_id, directory, state_root)) as ctx:
-        source = _source(path, AgentDefinitionSource)
-        method = getattr(ctx[3], f"{operation}_agent_source")
-        _dump(method(source, expected_source_revision=expected))
+def _write_definition(kind, operation, path, expected, options, command_id):
+    model = AgentDefinitionSource if kind == "agent" else WorkflowDefinitionSource
+    source = _source(path, model)
+    definition_id = source.definition_id if kind == "agent" else source.workflow_definition_id
+    with _workflow_target(options, write=True) as (application, identity, request):
+        cid = _command_id(application, command_id)
+        if request is not None:
+            endpoint = f"/{kind}-definitions"
+            method = "POST"
+            if operation == "update":
+                method = "PUT"
+                endpoint += "/" + quote(definition_id, safe="")
+            value = request(
+                method,
+                endpoint,
+                {
+                    "command_id": cid,
+                    "source": source.model_dump(mode="json"),
+                    "expected_source_revision": expected,
+                },
+            )
+            definition = value.get("result", value)[kind + "_definition"]
+            _dump(
+                {"source": definition["source"], "source_revision": definition["source_revision"]}
+            )
+        else:
+            with _definition_services(write=True, target=(application, identity), **options) as ctx:
+                method = getattr(ctx[3], f"{operation}_{kind}_source")
+                _dump(method(source, expected_source_revision=expected))
+
+
+def _agent_write(operation, path, expected, workspace_id, directory, state_root, command_id):
+    _write_definition(
+        "agent",
+        operation,
+        path,
+        expected,
+        _options(workspace_id, directory, state_root),
+        command_id,
+    )
 
 
 @agent_app.command("create")
@@ -304,10 +393,13 @@ def agent_create(
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
+    command_id: str | None = typer.Option(None, "--command-id"),
 ):
     try:
-        _agent_write("create", file, expected_revision, workspace_id, directory, state_root)
-    except Exception as exc:
+        _agent_write(
+            "create", file, expected_revision, workspace_id, directory, state_root, command_id
+        )
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
@@ -318,32 +410,59 @@ def agent_edit(
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
+    command_id: str | None = typer.Option(None, "--command-id"),
 ):
     try:
-        _agent_write("update", file, expected_revision, workspace_id, directory, state_root)
-    except Exception as exc:
+        _agent_write(
+            "update", file, expected_revision, workspace_id, directory, state_root, command_id
+        )
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
-def _agent_action(action, definition_id, expected, command_id, reason, opts):
-    with _definition_services(write=action != "validate", **opts) as ctx:
-        service = ctx[3]
-        if action == "validate":
-            _dump(service.validate_agent(definition_id))
-        elif action == "publish":
-            _dump(
-                service.publish_agent(
-                    definition_id, expected_head_revision=expected, command_id=command_id
-                )
-            )
-        elif action in {"enable", "disable"}:
-            _dump(
-                service.set_agent_enabled(
-                    definition_id, enabled=action == "enable", expected_head_revision=expected
-                )
-            )
+def _definition_action(kind, action, definition_id, expected, command_id, reason, options):
+    if action == "validate":
+        _require_local_command(f"{kind.capitalize()} validate")
+        with _definition_services(write=False, **options) as ctx:
+            _dump(getattr(ctx[3], f"validate_{kind}")(definition_id))
+        return
+    with _workflow_target(options, write=True) as (application, identity, request):
+        cid = _command_id(application, command_id)
+        if request is not None:
+            body = {"action": action, "command_id": cid, "include_details": True}
+            if expected is not None:
+                body["expected_head_revision"] = expected
+            encoded_id = quote(definition_id, safe="")
+            if action == "revoke":
+                body.update(version_id=definition_id, reason=reason)
+                endpoint = f"/definition-versions/{kind}/{encoded_id}/revoke"
+            else:
+                endpoint = f"/definition-actions/{kind}/{encoded_id}"
+            result = request("POST", endpoint, body)
+            _dump(result["details"])
         else:
-            _dump(service.revoke_agent_version(definition_id, reason=reason, command_id=command_id))
+            with _definition_services(write=True, target=(application, identity), **options) as ctx:
+                service = ctx[3]
+                if action == "publish":
+                    result = getattr(service, f"publish_{kind}")(
+                        definition_id, expected_head_revision=expected, command_id=cid
+                    )
+                elif action in {"enable", "disable"}:
+                    result = getattr(service, f"set_{kind}_enabled")(
+                        definition_id, enabled=action == "enable", expected_head_revision=expected
+                    )
+                else:
+                    method = (
+                        service.revoke_agent_version
+                        if kind == "agent"
+                        else service.revoke_workflow_revision
+                    )
+                    result = method(definition_id, reason=reason, command_id=cid)
+                _dump(result)
+
+
+def _agent_action(action, definition_id, expected, command_id, reason, opts):
+    _definition_action("agent", action, definition_id, expected, command_id, reason, opts)
 
 
 def _common_agent_action(
@@ -358,7 +477,7 @@ def _common_agent_action(
             reason,
             _options(workspace_id, directory, state_root),
         )
-    except Exception as exc:
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
@@ -395,12 +514,14 @@ def agent_publish(
     )
 
 
-def _agent_toggle(enabled, definition_id, expected, workspace_id, directory, state_root):
+def _agent_toggle(
+    enabled, definition_id, expected, workspace_id, directory, state_root, command_id
+):
     _common_agent_action(
         "enable" if enabled else "disable",
         definition_id,
         expected,
-        None,
+        command_id,
         None,
         workspace_id,
         directory,
@@ -415,8 +536,11 @@ def agent_enable(
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
+    command_id: str | None = typer.Option(None, "--command-id"),
 ):
-    _agent_toggle(True, definition_id, expected_head_revision, workspace_id, directory, state_root)
+    _agent_toggle(
+        True, definition_id, expected_head_revision, workspace_id, directory, state_root, command_id
+    )
 
 
 @agent_app.command("disable")
@@ -426,8 +550,17 @@ def agent_disable(
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
+    command_id: str | None = typer.Option(None, "--command-id"),
 ):
-    _agent_toggle(False, definition_id, expected_head_revision, workspace_id, directory, state_root)
+    _agent_toggle(
+        False,
+        definition_id,
+        expected_head_revision,
+        workspace_id,
+        directory,
+        state_root,
+        command_id,
+    )
 
 
 @agent_app.command("revoke")
@@ -451,11 +584,17 @@ def workflow_list(
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ):
     try:
+        if _CLI_CORE_WORKSPACE.get():
+            return _read_core(
+                _options(workspace_id, directory, state_root),
+                "/catalog/workflow-definitions",
+                "workflow_definitions",
+            )
         with _definition_services(
             write=False, **_options(workspace_id, directory, state_root)
         ) as ctx:
             _dump(ctx[4].list_workflow_definitions())
-    except Exception as exc:
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
@@ -470,11 +609,20 @@ def workflow_runs(
     """List durable Workflow runs so interrupted foreground work remains discoverable."""
 
     try:
+        if _CLI_CORE_WORKSPACE.get():
+            query = {"limit": limit}
+            if after is not None:
+                query["after"] = after
+            return _read_core(
+                _options(workspace_id, directory, state_root),
+                f"/workflow-runs?{urlencode(query)}",
+                "workflow_runs",
+            )
         with _definition_services(
             write=False, **_options(workspace_id, directory, state_root)
         ) as ctx:
             _dump(ctx[4].list_runs(limit=limit, after=after))
-    except Exception as exc:
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
@@ -499,8 +647,10 @@ def workflow_consistency(
 
     默认不执行任何业务工具，也不把已取消的运行改回 running。
     """
+    from morrow.application.workflows.consistency import WorkflowConsistencyService
 
     try:
+        _require_local_command("Workflow consistency")
         with _definition_services(
             write=settle, **_options(workspace_id, directory, state_root)
         ) as ctx:
@@ -522,7 +672,7 @@ def workflow_consistency(
                 raise typer.Exit(code=1)
     except typer.Exit:
         raise
-    except Exception as exc:
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
@@ -534,6 +684,12 @@ def workflow_show(
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ):
     try:
+        if _CLI_CORE_WORKSPACE.get():
+            return _read_core(
+                _options(workspace_id, directory, state_root),
+                f"/catalog/workflow-definitions/{quote(definition_id, safe='')}",
+                "workflow_definition",
+            )
         with _definition_services(
             write=False, **_options(workspace_id, directory, state_root)
         ) as ctx:
@@ -541,15 +697,19 @@ def workflow_show(
             if value is None:
                 raise ValueError("Workflow definition is missing")
             _dump(value)
-    except Exception as exc:
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
-def _workflow_write(operation, path, expected, workspace_id, directory, state_root):
-    with _definition_services(write=True, **_options(workspace_id, directory, state_root)) as ctx:
-        source = _source(path, WorkflowDefinitionSource)
-        method = getattr(ctx[3], f"{operation}_workflow_source")
-        _dump(method(source, expected_source_revision=expected))
+def _workflow_write(operation, path, expected, workspace_id, directory, state_root, command_id):
+    _write_definition(
+        "workflow",
+        operation,
+        path,
+        expected,
+        _options(workspace_id, directory, state_root),
+        command_id,
+    )
 
 
 @workflow_app.command("create")
@@ -559,10 +719,13 @@ def workflow_create(
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
+    command_id: str | None = typer.Option(None, "--command-id"),
 ):
     try:
-        _workflow_write("create", file, expected_revision, workspace_id, directory, state_root)
-    except Exception as exc:
+        _workflow_write(
+            "create", file, expected_revision, workspace_id, directory, state_root, command_id
+        )
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
@@ -573,10 +736,13 @@ def workflow_edit(
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
+    command_id: str | None = typer.Option(None, "--command-id"),
 ):
     try:
-        _workflow_write("update", file, expected_revision, workspace_id, directory, state_root)
-    except Exception as exc:
+        _workflow_write(
+            "update", file, expected_revision, workspace_id, directory, state_root, command_id
+        )
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
@@ -589,22 +755,41 @@ def workflow_clone(
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
+    command_id: str | None = typer.Option(None, "--command-id"),
 ):
     """Clone a visible Workflow into editable user-owned desired state."""
 
+    options = _options(workspace_id, directory, state_root)
     try:
-        with _definition_services(
-            write=True, **_options(workspace_id, directory, state_root)
-        ) as ctx:
-            _dump(
-                ctx[3].clone_workflow_source(
-                    definition_id,
-                    new_definition_id=new_definition_id,
-                    expected_source_revision=expected_revision,
-                    name=name,
+        with _workflow_target(options, write=True) as (application, identity, request):
+            cid = _command_id(application, command_id)
+            if request is not None:
+                value = request(
+                    "POST",
+                    f"/definition-actions/workflow/{quote(definition_id, safe='')}",
+                    {
+                        "action": "clone",
+                        "command_id": cid,
+                        "include_details": True,
+                        "new_definition_id": new_definition_id,
+                        "expected_source_revision": expected_revision,
+                        "name": name,
+                    },
                 )
-            )
-    except Exception as exc:
+                _dump(value["details"])
+            else:
+                with _definition_services(
+                    write=True, target=(application, identity), **options
+                ) as ctx:
+                    _dump(
+                        ctx[3].clone_workflow_source(
+                            definition_id,
+                            new_definition_id=new_definition_id,
+                            expected_source_revision=expected_revision,
+                            name=name,
+                        )
+                    )
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
@@ -612,29 +797,16 @@ def _workflow_action(
     action, identity, expected, command_id, reason, workspace_id, directory, state_root
 ):
     try:
-        with _definition_services(
-            write=action != "validate", **_options(workspace_id, directory, state_root)
-        ) as ctx:
-            service = ctx[3]
-            if action == "validate":
-                _dump(service.validate_workflow(identity))
-            elif action == "publish":
-                _dump(
-                    service.publish_workflow(
-                        identity, expected_head_revision=expected, command_id=command_id
-                    )
-                )
-            elif action in {"enable", "disable"}:
-                _dump(
-                    service.set_workflow_enabled(
-                        identity, enabled=action == "enable", expected_head_revision=expected
-                    )
-                )
-            else:
-                _dump(
-                    service.revoke_workflow_revision(identity, reason=reason, command_id=command_id)
-                )
-    except Exception as exc:
+        _definition_action(
+            "workflow",
+            action,
+            identity,
+            expected,
+            command_id,
+            reason,
+            _options(workspace_id, directory, state_root),
+        )
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
@@ -678,12 +850,13 @@ def workflow_enable(
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
+    command_id: str | None = typer.Option(None, "--command-id"),
 ):
     _workflow_action(
         "enable",
         definition_id,
         expected_head_revision,
-        None,
+        command_id,
         None,
         workspace_id,
         directory,
@@ -698,12 +871,13 @@ def workflow_disable(
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
+    command_id: str | None = typer.Option(None, "--command-id"),
 ):
     _workflow_action(
         "disable",
         definition_id,
         expected_head_revision,
-        None,
+        command_id,
         None,
         workspace_id,
         directory,
@@ -725,16 +899,24 @@ def workflow_revoke(
     )
 
 
-def _session_management(state_root, workspace_id, directory, session_id):
-    application = build_application(state_root=state_root)
+def _session_management(state_root, workspace_id, directory, session_id, *, persist_session=True):
+    from morrow.bootstrap import bind_offline_workflow_tools, build_session_application
+
+    application = build_cli_application(state_root=state_root)
     identity = _identity(application, workspace_id, directory)
     products = build_session_application(
         application,
         identity,
         resume_session_id=session_id,
         permission_profile=_permission_profile(),
+        persist_session=persist_session,
     )
-    return products
+    try:
+        bind_offline_workflow_tools(products, application, identity)
+        return products
+    except BaseException:
+        products.persistence.store_session.close()
+        raise
 
 
 @workflow_app.command("plan")
@@ -743,30 +925,41 @@ def workflow_plan(
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
+    command_id: str | None = typer.Option(
+        None, "--command-id", help="Reuse the same ID when retrying Core."
+    ),
 ):
     """Generate an editable Draft from a GraphPlanningRequest JSON/YAML file; never auto-run."""
     from morrow.core.orchestration import GraphPlanningRequest
 
-    products = None
+    options = _options(workspace_id, directory, state_root)
     try:
-        request = _source(request_file, GraphPlanningRequest)
-        products = _session_management(state_root, workspace_id, directory, None)
-        result = asyncio.run(products.graph_planner.generate(request))
-        _dump(result)
-    except Exception:
-        _fail(
-            ValueError("Workflow planning failed; check request schema, Catalog and policy state")
-        )
-    finally:
-        if products is not None:
-            products.persistence.store_session.close()
+        planning = _source(request_file, GraphPlanningRequest)
+        with _workflow_target(options, write=True) as (application, _, request):
+            if request is not None:
+                cid = _command_id(application, command_id)
+                _dump(
+                    request(
+                        "POST",
+                        "/workflow-planner",
+                        {
+                            "command_id": cid,
+                            "planning": planning.model_dump(mode="json"),
+                        },
+                    )["result"]
+                )
+            else:
+                with _workflow_session(options) as products:
+                    _dump(asyncio.run(products.plan_draft_generator.generate(planning)))
+    except _CLI_ERRORS as exc:
+        _fail(exc)
 
 
 def _orchestration_service(state_root, workspace_id, directory):
     from morrow.adapters.state.extension_yaml import ExtensionYamlStore
     from morrow.application.workflows.orchestration_policy import OrchestrationPolicyService
 
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     identity = _identity(application, workspace_id, directory)
     return OrchestrationPolicyService(
         ExtensionYamlStore(application.data_root.root), workspace_id=identity.workspace_id
@@ -780,9 +973,10 @@ def orchestration_policy_show(
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ):
     try:
+        _require_local_command("Orchestration policy show")
         _dump(_orchestration_service(state_root, workspace_id, directory).view())
-    except Exception:
-        _fail(ValueError("Orchestration policy could not be read"))
+    except _CLI_ERRORS as exc:
+        _fail(exc)
 
 
 @policy_app.command("set")
@@ -792,15 +986,32 @@ def orchestration_policy_set(
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
+    command_id: str | None = typer.Option(None, "--command-id"),
 ):
     from morrow.core.orchestration import OrchestrationPolicy
 
+    options = _options(workspace_id, directory, state_root)
     try:
         policy = _source(policy_file, OrchestrationPolicy)
-        service = _orchestration_service(state_root, workspace_id, directory)
-        _dump(service.put(policy, expected_revision=expected_revision))
-    except Exception:
-        _fail(ValueError("Orchestration policy write failed; check schema and current revision"))
+        with _workflow_target(options, write=True) as (application, _, request):
+            cid = _command_id(application, command_id)
+            if request is not None:
+                _dump(
+                    request(
+                        "PUT",
+                        "/orchestration-policies",
+                        {
+                            "command_id": cid,
+                            "policy": policy.model_dump(mode="json"),
+                            "expected_revision": expected_revision,
+                        },
+                    )["result"]
+                )
+            else:
+                service = _orchestration_service(state_root, workspace_id, directory)
+                _dump(service.put(policy, expected_revision=expected_revision))
+    except _CLI_ERRORS as exc:
+        _fail(exc)
 
 
 @workflow_app.command("run")
@@ -820,7 +1031,9 @@ def workflow_run(
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ):
-    products = None
+    from morrow.application.workflows.start import StartWorkflowCommand
+
+    resources = ExitStack()
     run_exit_code = 0
     try:
         if (task is None) == (not stdin):
@@ -837,13 +1050,16 @@ def workflow_run(
                 raise ValueError(f"stdin input exceeds the {_MAX_INPUT_CHARS}-character limit")
         else:
             text = task
+        options = _options(workspace_id, directory, state_root)
+        resources.enter_context(_workflow_target(options, write=True, foreground=True))
         products = _session_management(state_root, workspace_id, directory, session)
+        resources.callback(products.persistence.store_session.close)
         command_id = command_id or products.persistence.id_source.new_id("cmd")
-        typer.echo(f"command_id: {command_id}")
+        typer.echo(f"command_id: {command_id}", err=True)
         publication = None
         if ensure_published:
             publish_command_id = products.persistence.id_source.new_id("cmd")
-            typer.echo(f"publish_command_id: {publish_command_id}")
+            typer.echo(f"publish_command_id: {publish_command_id}", err=True)
             publication = products.workflow_management.publish_workflow(
                 definition_id,
                 expected_head_revision=expected_head_revision,
@@ -851,7 +1067,7 @@ def workflow_run(
             )
             revision = publication.revision.workflow_revision_id
             label = "published_revision" if publication.created else "reused_revision"
-            typer.echo(f"{label}: {revision}")
+            typer.echo(f"{label}: {revision}", err=True)
         if (
             products.workflow_management.requires_client_message(
                 definition_id, revision_id=revision
@@ -859,7 +1075,7 @@ def workflow_run(
             and client_message_id is None
         ):
             client_message_id = products.persistence.id_source.new_id("msg")
-            typer.echo(f"client_message_id: {client_message_id}")
+            typer.echo(f"client_message_id: {client_message_id}", err=True)
         command = StartWorkflowCommand(
             workflow_definition_id=definition_id,
             workflow_revision_id=revision,
@@ -871,27 +1087,33 @@ def workflow_run(
             client_message_id=client_message_id,
         )
         started = products.workflow_management.start_foreground(command)
-        typer.echo(f"workflow_run_id: {started.run.workflow_run_id}")
+        typer.echo(f"workflow_run_id: {started.run.workflow_run_id}", err=True)
         result = asyncio.run(products.workflow_management.drive_foreground(started))
         if publication is not None:
             result = replace(result, published=publication.created)
         _dump(result)
         run_exit_code = _workflow_run_exit_code(result.run)
-    except Exception as exc:
+    except _CLI_ERRORS as exc:
         _fail(exc)
     finally:
-        if products is not None:
-            products.persistence.store_session.close()
+        resources.close()
     if run_exit_code:
         raise typer.Exit(code=run_exit_code)
 
 
+@contextmanager
 def _runtime_for_run(state_root, workspace_id, directory, workflow_run_id):
     with _definition_services(write=False, **_options(workspace_id, directory, state_root)) as ctx:
         recovery = ctx[4].get_run_recovery_view(workflow_run_id)
         if recovery is None:
             raise ValueError("Workflow run is missing")
-    return _session_management(state_root, workspace_id, directory, recovery.session_id)
+    products = _session_management(
+        state_root, workspace_id, directory, recovery.session_id, persist_session=False
+    )
+    try:
+        yield products
+    finally:
+        products.persistence.store_session.close()
 
 
 def _patch_action(
@@ -905,51 +1127,93 @@ def _patch_action(
     workspace_id,
     directory,
     state_root,
+    command_id=None,
 ):
-    products = None
+    from morrow.application.artifacts import ArtifactService
+    from morrow.application.workflows.patching import PatchApplicationService
+    from morrow.application.workflows.run_authority import WorkflowRunAuthority
+
+    options = _options(workspace_id, directory, state_root)
     try:
-        products = _runtime_for_run(state_root, workspace_id, directory, workflow_run_id)
-        patch = FutureGraphPatch(
-            workflow_patch_id=patch_id,
-            workspace_id=products.persistence.workspace_id,
-            parent_run_id=workflow_run_id,
-            base_workflow_revision_id=base_revision,
-            expected_parent_row_version=expected_parent_version,
-            source=_source(file, WorkflowDefinitionSource),
-            requested_by=requested_by,
-        )
-        _dump(getattr(products.workflow_management, f"{action}_patch")(patch))
-    except Exception as exc:
+        source = _source(file, WorkflowDefinitionSource)
+        with _workflow_target(options, write=action != "validate") as (
+            application,
+            identity,
+            request,
+        ):
+            patch = FutureGraphPatch(
+                workflow_patch_id=patch_id,
+                workspace_id=identity.workspace_id,
+                parent_run_id=workflow_run_id,
+                base_workflow_revision_id=base_revision,
+                expected_parent_row_version=expected_parent_version,
+                source=source,
+                requested_by=requested_by,
+            )
+            cid = _command_id(application, command_id) if action != "validate" else None
+            if request is not None:
+                result = request(
+                    "POST",
+                    f"/patches/{action}",
+                    {
+                        "patch": patch.model_dump(mode="json"),
+                        "include_details": True,
+                        **({"command_id": cid} if cid else {}),
+                    },
+                )["result"]
+                _dump(result.get("details", result))
+            elif action == "validate":
+                with _definition_services(
+                    write=False, target=(application, identity), **options
+                ) as ctx:
+                    artifacts = ArtifactService(
+                        journal=ctx[2],
+                        filesystem=FilesystemArtifactStore(
+                            OperationalStore(application.data_root.root).layout
+                        ),
+                        workspace_id=identity.workspace_id,
+                        id_source=application.id_source,
+                        clock=ctx[2].now,
+                    )
+                    patches = PatchApplicationService(
+                        ctx[2],
+                        workspace_id=identity.workspace_id,
+                        catalog=ctx[3].workflow_publication.catalog,
+                        id_source=application.id_source,
+                        finalizer=None,
+                        clock=ctx[2].now,
+                        access_guard=WorkflowRunAuthority(
+                            application, ctx[2], artifacts, identity.workspace_id
+                        ).check_patch_access,
+                    )
+                    _dump(patches.validate(patch, active_model=ctx[3].active_model))
+            else:
+                with _workflow_session(options) as products:
+                    management = products.workflow_management
+                    if action == "save":
+                        value, _ = products.workflow_runtime.patches.save_command(
+                            patch, active_model=management.active_model, command_id=cid
+                        )
+                    else:
+                        value = management.apply_patch(patch, command_id=cid)
+                    _dump(value)
+    except _CLI_ERRORS as exc:
         _fail(exc)
-    finally:
-        if products is not None:
-            products.persistence.store_session.close()
 
 
-def _patch_options(
-    action,
-    workflow_run_id,
-    base_revision,
-    expected_parent_version,
-    file,
-    patch_id,
-    requested_by,
-    workspace_id,
-    directory,
-    state_root,
-):
-    _patch_action(
-        action,
-        workflow_run_id,
-        base_revision,
-        expected_parent_version,
-        file,
-        patch_id,
-        requested_by,
-        workspace_id,
-        directory,
-        state_root,
+@contextmanager
+def _workflow_session(options):
+    products = _session_management(
+        options["state_root"],
+        options["workspace_id"],
+        options["directory"],
+        None,
+        persist_session=False,
     )
+    try:
+        yield products
+    finally:
+        products.persistence.store_session.close()
 
 
 @patch_app.command("validate")
@@ -964,7 +1228,7 @@ def workflow_patch_validate(
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ):
-    _patch_options(
+    _patch_action(
         "validate",
         workflow_run_id,
         base_revision,
@@ -989,8 +1253,11 @@ def workflow_patch_save(
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
+    command_id: str | None = typer.Option(
+        None, "--command-id", help="Reuse the same ID when retrying."
+    ),
 ):
-    _patch_options(
+    _patch_action(
         "save",
         workflow_run_id,
         base_revision,
@@ -1001,6 +1268,7 @@ def workflow_patch_save(
         workspace_id,
         directory,
         state_root,
+        command_id,
     )
 
 
@@ -1015,8 +1283,11 @@ def workflow_patch_apply(
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
+    command_id: str | None = typer.Option(
+        None, "--command-id", help="Reuse the same ID when retrying."
+    ),
 ):
-    _patch_options(
+    _patch_action(
         "apply",
         workflow_run_id,
         base_revision,
@@ -1027,14 +1298,17 @@ def workflow_patch_apply(
         workspace_id,
         directory,
         state_root,
+        command_id,
     )
 
 
 @contextmanager
 def _control_service(*, state_root, workspace_id, directory):
     """Minimal Workflow control surface: the transition owner, nothing else."""
+    from morrow.adapters.state.journal import SqliteOperationalJournal
+    from morrow.application.workflows.transitions import WorkflowTransitionService
 
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     identity = _identity(application, workspace_id, directory)
     store = OperationalStore(application.data_root.root)
     try:
@@ -1055,7 +1329,12 @@ def _control_service(*, state_root, workspace_id, directory):
 
 @contextmanager
 def _abandon_service(*, state_root, workspace_id, directory):
-    application = build_application(state_root=state_root)
+    from morrow.adapters.state.journal import SqliteOperationalJournal
+    from morrow.application.workflows.finalizer import WorkflowOutcomeFinalizer
+    from morrow.application.workflows.recovery import WorkflowAbandonService
+    from morrow.application.workflows.transitions import WorkflowTransitionService
+
+    application = build_cli_application(state_root=state_root)
     identity = _identity(application, workspace_id, directory)
     store = OperationalStore(application.data_root.root)
     try:
@@ -1082,35 +1361,27 @@ def _abandon_service(*, state_root, workspace_id, directory):
         handle.close()
 
 
-@contextmanager
-def _cancel_service(*, state_root, workspace_id, directory):
-    """Cancel surface: the transition owner plus the fixed terminal mapping."""
+def _offline_run_control(transitions, action, run_id, command_id, *, management=None):
+    from morrow.application.workflows.run_controls import WorkflowRunControls
 
-    application = build_application(state_root=state_root)
-    identity = _identity(application, workspace_id, directory)
-    store = OperationalStore(application.data_root.root)
-    try:
-        handle = store.open(StoreOpenMode.READ_WRITE)
-    except StorageError as exc:
-        if exc.code is StorageErrorCode.NOT_FOUND:
-            handle = store.initialize()
-        else:
-            raise
-    try:
-        journal = SqliteOperationalJournal(handle)
-        transitions = WorkflowTransitionService(
-            journal, workspace_id=identity.workspace_id, clock=journal.now
+    runtime = (
+        management.runtime if management is not None else SimpleNamespace(transitions=transitions)
+    )
+    context = SimpleNamespace(
+        journal=transitions.journal,
+        workspace_id=transitions.workspace_id,
+        runtime=runtime,
+        management=management,
+    )
+    return WorkflowRunControls(context).command(action, run_id, command_id=command_id)
+
+
+def _report_control(receipt, stage):
+    if receipt is not None:
+        typer.echo(
+            json.dumps({"stage": stage, "command_receipt": _jsonable(receipt)}, sort_keys=True),
+            err=True,
         )
-        finalizer = WorkflowOutcomeFinalizer(
-            journal,
-            workspace_id=identity.workspace_id,
-            transitions=transitions,
-            id_source=application.id_source,
-            clock=journal.now,
-        )
-        yield journal, identity.workspace_id, transitions, finalizer
-    finally:
-        handle.close()
 
 
 @workflow_app.command("status")
@@ -1121,6 +1392,12 @@ def workflow_status(
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ):
     try:
+        if _CLI_CORE_WORKSPACE.get():
+            return _read_core(
+                _options(workspace_id, directory, state_root),
+                f"/workflow-runs/{quote(workflow_run_id, safe='')}",
+                "view",
+            )
         with _definition_services(
             write=False, **_options(workspace_id, directory, state_root)
         ) as ctx:
@@ -1128,7 +1405,7 @@ def workflow_status(
             if value is None:
                 raise ValueError("Workflow run is missing")
             _dump(value)
-    except Exception as exc:
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
@@ -1140,28 +1417,137 @@ def workflow_rerun(
         "--full",
         help="Execute the full graph without inherited outputs; otherwise retry failed nodes.",
     ),
+    command_id: str | None = typer.Option(None, "--command-id"),
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ):
-    """Create a new-budget rerun after explicitly resuming the root TaskRun."""
+    """Create a new-budget rerun and reopen an eligible root TaskRun."""
 
-    products = None
     try:
-        products = _runtime_for_run(state_root, workspace_id, directory, workflow_run_id)
-        result = products.workflow_management.rerun(workflow_run_id, full=full)
-        typer.echo(f"new_budget_root: {result.child.workflow_run_id}")
-        _dump(result)
-    except Exception as exc:
+        options = _options(workspace_id, directory, state_root)
+        with _workflow_control_target(workflow_run_id, "rerun", command_id, **options) as (
+            submit,
+            cid,
+        ):
+            if submit is not None:
+                result = submit(full=full)
+                child_id = result["child"]["workflow_run_id"]
+            else:
+                with _runtime_for_run(
+                    state_root, workspace_id, directory, workflow_run_id
+                ) as products:
+                    result = products.workflow_management.rerun(
+                        workflow_run_id, full=full, command_id=cid
+                    )
+                    child_id = result.child.workflow_run_id
+            typer.echo(f"new_budget_root: {child_id}", err=True)
+            _dump(result)
+    except _CLI_ERRORS as exc:
         _fail(exc)
-    finally:
-        if products is not None:
-            products.persistence.store_session.close()
+
+
+def _command_id(application, command_id):
+    cid = command_id or application.id_source.new_id("cmd")
+    if command_id is None:
+        typer.echo(f"command_id: {cid}", err=True)
+    return cid
+
+
+@contextmanager
+def _workflow_target(options, *, write, foreground=False):
+    application = build_cli_application(state_root=options["state_root"])
+    identity = _identity(application, options["workspace_id"], options["directory"])
+    client = None
+    selected_core = _CLI_CORE_WORKSPACE.get()
+    if selected_core and foreground:
+        raise CoreConnectionError("--core-workspace-id requires an online command")
+    if not foreground:
+        root = application.data_root.root
+        if selected_core:
+            client = CoreClient.discover(root, selected_core, identity.workspace_id)
+        else:
+            try:
+                exact = CoreClient.discover(root, identity.workspace_id)
+            except CoreNotRunningError:
+                exact = None
+            if exact is not None and exact.workspace_id == identity.workspace_id:
+                client = exact
+            else:
+                try:
+                    candidate = CoreClient.discover(root, None, identity.workspace_id)
+                except CoreNotRunningError:
+                    candidate = None
+                if candidate is not None and (
+                    candidate.workspace_id == identity.workspace_id
+                    or candidate.workspace_scoped_workflows
+                ):
+                    client = candidate
+    if client is not None:
+        prefix = "/v1"
+        if client.workspace_id != identity.workspace_id:
+            prefix += "/workspaces/" + quote(identity.workspace_id, safe="")
+
+        def request(method, path, body=None):
+            try:
+                return client.request(method, prefix + path, body)
+            except CoreRequestUncertainError:
+                cid = body and body.get("command_id")
+                if not cid:
+                    raise
+                # Reconcile against the same Core and immutable command identity.
+                try:
+                    return client.request(method, prefix + path, body)
+                except CoreRequestUncertainError as exc:
+                    raise CoreRequestUncertainError(
+                        f"Core outcome uncertain for command {cid}. Check its receipt before retrying."
+                    ) from exc
+
+        yield application, identity, request
+    else:
+        expectation = (
+            application.workspace_service.capture_identity_expectation(
+                identity,
+                input_path=options["directory"] if options["workspace_id"] is None else None,
+            )
+            if write and hasattr(application.workspace_service, "capture_identity_expectation")
+            else None
+        )
+        lock = (
+            WorkspaceWriterLock(application.data_root, identity.workspace_id)
+            if write
+            else nullcontext()
+        )
+        with lock:
+            if expectation is not None:
+                identity = application.workspace_service.verify_locked_identity(expectation)
+            yield application, identity, None
+
+
+@contextmanager
+def _workflow_control_target(workflow_run_id, action, command_id, **options):
+    with _workflow_target(options, write=True) as (application, _identity, request):
+        cid = command_id or application.id_source.new_id("cmd")
+        typer.echo(f"command_id: {cid}", err=True)
+        if request is None:
+            yield None, cid
+        else:
+            path = f"/workflow-runs/{quote(workflow_run_id, safe='')}/{action}"
+
+            def submit(**body):
+                response = request("POST", path, {"command_id": cid, **body})
+                _report_control(
+                    response.get("receipt"), "settled" if action == "abandon" else "accepted"
+                )
+                return response["result"]
+
+            yield submit, cid
 
 
 @workflow_app.command("pause")
 def workflow_pause(
     workflow_run_id: str,
+    command_id: str | None = typer.Option(None, "--command-id"),
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
@@ -1169,33 +1555,60 @@ def workflow_pause(
     """Record the durable pause fact; a running Workflow drains, then pauses."""
 
     try:
-        with _control_service(**_options(workspace_id, directory, state_root)) as transitions:
-            _dump(transitions.request_pause(workflow_run_id))
-    except Exception as exc:
+        options = _options(workspace_id, directory, state_root)
+        with _workflow_control_target(workflow_run_id, "pause", command_id, **options) as (
+            submit,
+            cid,
+        ):
+            if submit is not None:
+                _dump(submit()["run"])
+            else:
+                with _control_service(**options) as transitions:
+                    run, receipt = _offline_run_control(transitions, "pause", workflow_run_id, cid)
+                    _report_control(receipt, "accepted")
+                    _dump(run)
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
 @workflow_app.command("resume")
 def workflow_resume(
     workflow_run_id: str,
+    command_id: str | None = typer.Option(None, "--command-id"),
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ):
-    products = None
     try:
-        products = _runtime_for_run(state_root, workspace_id, directory, workflow_run_id)
-        _dump(asyncio.run(products.workflow_management.resume(workflow_run_id)))
-    except Exception as exc:
+        options = _options(workspace_id, directory, state_root)
+        with _workflow_control_target(workflow_run_id, "resume", command_id, **options) as (
+            submit,
+            cid,
+        ):
+            if submit is not None:
+                _dump(submit()["run"])
+            else:
+                with _runtime_for_run(
+                    state_root, workspace_id, directory, workflow_run_id
+                ) as products:
+                    management = products.workflow_management
+                    runtime = management.runtime
+                    run, receipt = _offline_run_control(
+                        runtime.transitions, "resume", workflow_run_id, cid, management=management
+                    )
+                    _report_control(receipt, "accepted")
+                    run = asyncio.run(runtime.scheduler.recover(run.workflow_run_id))
+                    _dump(run)
+                    if _workflow_run_exit_code(run):
+                        raise typer.Exit(code=1)
+    except _CLI_ERRORS as exc:
         _fail(exc)
-    finally:
-        if products is not None:
-            products.persistence.store_session.close()
 
 
 @workflow_app.command("cancel")
 def workflow_cancel(
     workflow_run_id: str,
+    command_id: str | None = typer.Option(None, "--command-id"),
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
@@ -1203,31 +1616,41 @@ def workflow_cancel(
     """Record the durable user-cancel intent; in-flight nodes settle in the owning process."""
 
     try:
-        with _cancel_service(**_options(workspace_id, directory, state_root)) as (
-            journal,
-            ws_id,
-            transitions,
-            finalizer,
+        options = _options(workspace_id, directory, state_root)
+        with _workflow_control_target(workflow_run_id, "cancel", command_id, **options) as (
+            submit,
+            cid,
         ):
-            run = transitions.get_run(workflow_run_id)
-            if run is None:
-                raise ValueError("Workflow run is missing")
-            if run.status.terminal:
-                raise ValueError("a terminal Workflow cannot be cancelled")
-            if run.status is WorkflowStatus.PAUSED:
-                raise ValueError("a paused Workflow must be resumed before cancellation")
-            run = transitions.set_pending_user_cancel(workflow_run_id)
-            nodes = journal.workflows.list_nodes(ws_id, workflow_run_id)
-            active = any(
-                node.status in (WorkflowStatus.RUNNING, WorkflowStatus.BLOCKED) for node in nodes
-            )
-            settled = not active
-            if settled:
-                # The fixed cancellation mapping: with nothing in flight the
-                # recorded intent owns the terminal transition immediately.
-                run = finalizer.finalize_cancel(workflow_run_id, reason="user_cancelled")
+            if submit is not None:
+                result = submit()
+                _dump(
+                    {"run": result["run"], "cancel_settled": result["run"]["status"] == "cancelled"}
+                )
+                return
+            with _abandon_service(**options) as service:
+                transitions = service.transitions
+                run, receipt = _offline_run_control(transitions, "cancel", workflow_run_id, cid)
+                _report_control(receipt, "accepted")
+                active = any(
+                    node.status in {WorkflowStatus.RUNNING, WorkflowStatus.BLOCKED}
+                    for node in transitions.journal.workflows.list_nodes(
+                        transitions.workspace_id, workflow_run_id
+                    )
+                )
+                if not active and not run.status.terminal:
+                    run = service.finalizer.finalize_cancel(workflow_run_id)
+            if active and not run.status.terminal:
+                with _runtime_for_run(
+                    state_root, workspace_id, directory, workflow_run_id
+                ) as products:
+                    run = asyncio.run(
+                        products.workflow_management.runtime.scheduler.recover(workflow_run_id)
+                    )
+            settled = run.status is WorkflowStatus.CANCELLED
             _dump({"run": run, "cancel_settled": settled})
-    except Exception as exc:
+            if not settled:
+                raise typer.Exit(code=1)
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
@@ -1235,38 +1658,70 @@ def workflow_cancel(
 def workflow_abandon(
     workflow_run_id: str,
     expected_row_version: int = typer.Option(..., "--expected-row-version", min=1),
+    command_id: str | None = typer.Option(None, "--command-id"),
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ):
     try:
-        with _abandon_service(**_options(workspace_id, directory, state_root)) as service:
-            _dump(
-                service.abandon(
-                    workflow_run_id,
-                    expected_row_version=expected_row_version,
-                )
-            )
-    except Exception as exc:
+        options = _options(workspace_id, directory, state_root)
+        with _workflow_control_target(workflow_run_id, "abandon", command_id, **options) as (
+            submit,
+            cid,
+        ):
+            if submit is not None:
+                settled = submit(expected_row_version=expected_row_version)
+                _dump(settled["run"])
+                if settled["run"]["status"] != "cancelled":
+                    raise typer.Exit(code=1)
+            else:
+                with _abandon_service(**options) as service:
+                    journal = service.transitions.journal
+                    ws = service.transitions.workspace_id
+                    replayed = journal.get_application_command_receipt(ws, cid) is not None
+                    run = service.abandon(
+                        workflow_run_id,
+                        expected_row_version=expected_row_version,
+                        command_id=cid,
+                    )
+                    receipt = journal.get_application_command_receipt(ws, cid)
+                    if replayed and receipt is not None:
+                        receipt = receipt.model_copy(
+                            update={"disposition": ApplicationCommandDisposition.REPLAY}
+                        )
+                    _report_control(receipt, "settled")
+                    _dump(run)
+                    if run.status is not WorkflowStatus.CANCELLED:
+                        raise typer.Exit(code=1)
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
 @node_app.command("show")
 def node_show(
     node_run_id: str,
+    run_id: str | None = typer.Option(None, "--run-id", help="Parent run for a Core query."),
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ):
     try:
+        if _CLI_CORE_WORKSPACE.get():
+            if run_id is None:
+                raise ValueError("Core node inspection requires --run-id")
+            return _read_core(
+                _options(workspace_id, directory, state_root),
+                f"/workflow-runs/{quote(run_id, safe='')}/nodes/{quote(node_run_id, safe='')}",
+                "view",
+            )
         with _definition_services(
             write=False, **_options(workspace_id, directory, state_root)
         ) as ctx:
             value = ctx[4].get_node_view(node_run_id)
-            if value is None:
+            if value is None or (run_id is not None and value.node.workflow_run_id != run_id):
                 raise ValueError("Workflow node is missing")
             _dump(value)
-    except Exception as exc:
+    except _CLI_ERRORS as exc:
         _fail(exc)
 
 
@@ -1278,15 +1733,30 @@ def workflow_replan_list(
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ):
     """Show exact before/after diff, risk, decisions and auto-applied history."""
-    products = None
+
+    from morrow.adapters.state.journal import SqliteOperationalJournal
+    from morrow.application.workflows.replan import replan_views
+
+    options = _options(workspace_id, directory, state_root)
     try:
-        products = _session_management(state_root, workspace_id, directory, None)
-        _dump(products.workflow_runtime.replan.list(run_id))
-    except Exception as exc:
+        with _workflow_target(options, write=False) as (application, identity, request):
+            if request is not None:
+                _dump(
+                    request("GET", f"/workflow-runs/{quote(run_id, safe='')}/replans")["proposals"]
+                )
+            else:
+                store = OperationalStore(application.data_root.root)
+                handle = store.open(StoreOpenMode.READ_ONLY)
+                try:
+                    _dump(
+                        replan_views(
+                            SqliteOperationalJournal(handle), identity.workspace_id, run_id
+                        )
+                    )
+                finally:
+                    handle.close()
+    except _CLI_ERRORS as exc:
         _fail(exc)
-    finally:
-        if products is not None:
-            products.persistence.store_session.close()
 
 
 @replan_app.command("decide")
@@ -1297,19 +1767,40 @@ def workflow_replan_decide(
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
+    command_id: str | None = typer.Option(
+        None, "--command-id", help="Reuse the same ID when retrying."
+    ),
 ):
     """Decide the displayed exact proposal; conflicts require a new proposal."""
-    products = None
+    options = _options(workspace_id, directory, state_root)
     try:
-        products = _session_management(state_root, workspace_id, directory, None)
-        c = products.workflow_runtime.replan
-        result = c.decide(proposal_id, approved=approve, expected_row_version=expected_row_version)
-        _dump(c.view(result))
-    except Exception as exc:
+        with _workflow_target(options, write=True) as (application, _, request):
+            cid = _command_id(application, command_id)
+            if request is not None:
+                path = f"/replans/{quote(proposal_id, safe='')}/decide"
+                _dump(
+                    request(
+                        "POST",
+                        path,
+                        {
+                            "command_id": cid,
+                            "approved": approve,
+                            "expected_row_version": expected_row_version,
+                        },
+                    )["result"]
+                )
+            else:
+                with _workflow_session(options) as products:
+                    coordinator = products.workflow_runtime.replan
+                    result, _ = coordinator.decide_command(
+                        proposal_id,
+                        approved=approve,
+                        expected_row_version=expected_row_version,
+                        command_id=cid,
+                    )
+                    _dump(coordinator.view(result))
+    except _CLI_ERRORS as exc:
         _fail(exc)
-    finally:
-        if products is not None:
-            products.persistence.store_session.close()
 
 
 @replan_app.command("process")
@@ -1318,15 +1809,47 @@ def workflow_replan_process(
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
+    expected_row_version: int | None = typer.Option(None, "--expected-row-version", min=1),
+    command_id: str | None = typer.Option(None, "--command-id"),
 ):
     """Consume durable settled signals after restart; obey current policy and Pause/Drain."""
-    products = None
+
+    from morrow.application.workflows.replan import replan_views
+
+    options = _options(workspace_id, directory, state_root)
     try:
-        products = _session_management(state_root, workspace_id, directory, None)
-        products.workflow_runtime.replan.process_signals(run_id)
-        _dump(products.workflow_runtime.replan.list(run_id))
-    except Exception as exc:
+        with _workflow_target(options, write=True) as (application, identity, request):
+            if request is not None:
+                path = f"/workflow-runs/{quote(run_id, safe='')}/replans/process"
+                cid = _command_id(application, command_id)
+                _dump(
+                    request(
+                        "POST",
+                        path,
+                        {"command_id": cid, "expected_row_version": expected_row_version},
+                    )["result"]["proposals"]
+                )
+                return
+
+            from morrow.application.workflows.replan import planning_binding_for_run, replan_views
+
+            with _definition_store(application, identity, write=False) as services:
+                journal = services[2]
+                wid = identity.workspace_id
+                run = journal.workflows.get_run(wid, run_id)
+                if run is None:
+                    raise ValueError("Workflow run is missing")
+                if expected_row_version is not None and run.row_version != expected_row_version:
+                    raise ValueError("Workflow run version changed; refresh and retry")
+                signals = journal.workflows.list_replan_signals(wid, run_id, pending_only=True)
+                if not signals:
+                    _dump(replan_views(journal, wid, run_id))
+                    return
+                if planning_binding_for_run(journal, run) is not None:
+                    raise CoreConnectionError("Process chat replan signals through the owning Core")
+            with _workflow_session(options) as products:
+                coordinator = products.workflow_runtime.replan
+                coordinator.process_signals(run_id)
+                _dump(coordinator.list(run_id))
+    except _CLI_ERRORS as exc:
         _fail(exc)
-    finally:
-        if products is not None:
-            products.persistence.store_session.close()

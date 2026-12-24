@@ -27,7 +27,7 @@ const settingsView: ChatSettingsView = {
 const baseState = (): ChatSettingsState => ({
   value: settingsView, catalog: {} as ProviderSettingsView, busy: false, error: '', ready: true,
   active: false, model: null, efforts: [], effort: '', permission: 'full-access-manual',
-  permissionPresets: settingsView.permission_presets, save: vi.fn(async () => {}),
+  permissionPresets: settingsView.permission_presets, reload: vi.fn(async () => null), save: vi.fn(async () => {}),
 })
 
 const permissions: ChatPermissionsView = {
@@ -41,9 +41,29 @@ function clientWithPermissions() {
   return {
     chatPermissions: vi.fn(async () => permissions),
     revokeChatPermission: vi.fn(async () => ({disposition: 'applied'})),
+    computerUseSettings: vi.fn(async () => ({
+      revision: 1,
+      settings: {
+        enabled: false,
+        mode: 'semantic',
+        max_operations: 20,
+        max_run_seconds: 120,
+        max_call_seconds: 7,
+        max_observation_bytes: 4096,
+        image_long_edge_px: 100,
+      },
+      host: {status: 'unavailable', reason: 'disabled'},
+      model: null,
+      model_capabilities: {function_tools: true, images: false},
+      model_error: null,
+      required_permission: 'full-access-manual',
+      configuration_scope: 'global',
+      applies_to: 'future_runs',
+    })),
   } as unknown as ApiClient & {
     chatPermissions: ReturnType<typeof vi.fn>
     revokeChatPermission: ReturnType<typeof vi.fn>
+    computerUseSettings: ReturnType<typeof vi.fn>
   }
 }
 
@@ -88,7 +108,7 @@ describe('ChatPermissionControl authorization popover', () => {
     await act(async () => {
       root.render(<ChatPermissionControl settings={baseState()} client={client} workspace="ws" session="session_1" focusSignal={1}/>)
     })
-    await waitFor(() => expect((screen.getByTitle('会话权限预设与授权').parentElement as HTMLDetailsElement).open).toBe(true))
+    await waitFor(() => expect(screen.getByTitle('会话权限预设与授权').getAttribute('aria-expanded')).toBe('true'))
     expect(client.chatPermissions).toHaveBeenCalled()
   })
   it('shows frozen desktop scope separately from Shell Host and revokes its own receipt', async () => {

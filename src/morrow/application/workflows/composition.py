@@ -14,7 +14,12 @@ from morrow.application.workflows.finalizer import WorkflowOutcomeFinalizer
 from morrow.application.workflows.patching import PatchApplicationService
 from morrow.application.workflows.queries import WorkflowQueryService
 from morrow.application.workflows.replan import ReplanCoordinator
-from morrow.application.workflows.scheduler import WorkflowScheduler
+from morrow.application.workflows.scheduler import (
+    LeafRuntimeDependencies,
+    SchedulerLifecycle,
+    SchedulerStorage,
+    WorkflowScheduler,
+)
 from morrow.application.workflows.start import WorkflowStartService
 from morrow.application.workflows.transitions import WorkflowTransitionService
 from morrow.core.models import utc_now
@@ -52,45 +57,30 @@ def build_workflow_runtime(
     mutation=None,
     change_capture=None,
     event_observer=None,
+    finalizer: WorkflowOutcomeFinalizer | None = None,
+    patch_access_guard=None,
+    start_access_guard=None,
 ) -> WorkflowRuntime:
-    transitions = WorkflowTransitionService(journal, workspace_id=workspace_id, clock=clock)
-    finalizer = WorkflowOutcomeFinalizer(
-        journal,
-        workspace_id=workspace_id,
-        transitions=transitions,
-        id_source=id_source,
-        clock=clock,
-        artifacts=artifacts,
-    )
+    if finalizer is None:
+        transitions = WorkflowTransitionService(journal, workspace_id=workspace_id, clock=clock)
+        finalizer = WorkflowOutcomeFinalizer(
+            journal,
+            workspace_id=workspace_id,
+            transitions=transitions,
+            id_source=id_source,
+            clock=clock,
+            artifacts=artifacts,
+        )
+    else:
+        transitions = finalizer.transitions
+    transitions.access_guard = patch_access_guard
     start = WorkflowStartService(
         journal,
+        access_guard=start_access_guard,
         workspace_id=workspace_id,
         artifacts=artifacts,
         id_source=id_source,
         clock=clock,
-    )
-    scheduler = WorkflowScheduler(
-        journal,
-        workspace_id=workspace_id,
-        id_source=id_source,
-        store_session=store_session,
-        runtime_instance_id=runtime_instance_id,
-        artifacts=artifacts,
-        transitions=transitions,
-        finalizer=finalizer,
-        agent_publication=agent_publication,
-        preparation=preparation,
-        clock=clock,
-        skill_selection=skill_selection,
-        preference_loader=preference_loader,
-        agent_preference_loader=agent_preference_loader,
-        initialize_context=initialize_context,
-        computer_request_factory=computer_request_factory,
-        retry_sleep=retry_sleep,
-        faults=faults,
-        mutation=mutation,
-        change_capture=change_capture,
-        event_observer=event_observer,
     )
     patches = PatchApplicationService(
         journal,
@@ -99,9 +89,28 @@ def build_workflow_runtime(
         id_source=id_source,
         finalizer=finalizer,
         clock=clock,
+        access_guard=patch_access_guard,
     )
     replan = ReplanCoordinator(patches, transitions)
-    scheduler.replan = replan
+    scheduler = WorkflowScheduler(
+        SchedulerStorage(journal, workspace_id, store_session, artifacts),
+        SchedulerLifecycle(transitions, finalizer, replan, id_source, clock),
+        LeafRuntimeDependencies(
+            agent_publication=agent_publication,
+            preparation=preparation,
+            runtime_instance_id=runtime_instance_id,
+            skill_selection=skill_selection,
+            preference_loader=preference_loader,
+            agent_preference_loader=agent_preference_loader,
+            initialize_context=initialize_context,
+            computer_request_factory=computer_request_factory,
+            retry_sleep=retry_sleep,
+            faults=faults,
+            mutation=mutation,
+            change_capture=change_capture,
+        ),
+        event_observer=event_observer,
+    )
     return WorkflowRuntime(
         start=start,
         scheduler=scheduler,

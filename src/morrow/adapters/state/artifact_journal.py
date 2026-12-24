@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from morrow.adapters.state.transaction import SqliteJournalBackend
 from morrow.core.artifacts import (
@@ -119,6 +120,19 @@ class SqliteArtifactJournal:
         )
         return _artifact_from_row(row) if row is not None else None
 
+    def get_many(self, workspace_id: str, artifact_ids) -> dict[str, ArtifactMetadata]:
+        if not artifact_ids:
+            return {}
+        return {
+            artifact.artifact_id: artifact
+            for row in self.backend.read_all(
+                f"SELECT {_ARTIFACT_COLUMNS} FROM artifacts WHERE workspace_id=? "
+                "AND artifact_id IN (SELECT value FROM json_each(?))",
+                (workspace_id, json.dumps(sorted(artifact_ids))),
+            )
+            for artifact in (_artifact_from_row(row),)
+        }
+
     def list(
         self,
         workspace_id: str,
@@ -214,10 +228,59 @@ class SqliteArtifactJournal:
     def bytes_for_task(self, workspace_id: str, task_run_id: str) -> int:
         row = self.backend.read_one(
             "SELECT COALESCE(SUM(byte_size), 0) FROM artifacts "
-            "WHERE workspace_id = ? AND task_run_id = ?",
+            "WHERE workspace_id = ? AND task_run_id = ? AND state != 'expired'",
             (workspace_id, task_run_id),
         )
         return int(row[0]) if row is not None else 0
+
+    def snapshot_bytes(self, workspace_id):
+        row = self.backend.read_one(
+            "SELECT COALESCE(SUM(byte_size),0) FROM artifacts WHERE workspace_id=? "
+            "AND kind='workspace_snapshot' AND state != 'expired'",
+            (workspace_id,),
+        )
+        return int(row[0])
+
+    def expired_snapshots(self, workspace_id, at):
+        return tuple(
+            _artifact_from_row(row)
+            for row in self.backend.read_all(
+                f"SELECT {_ARTIFACT_COLUMNS} FROM artifacts WHERE workspace_id=? "
+                "AND kind='workspace_snapshot' AND retention='standard' "
+                "AND state IN ('available','expired') AND created_at_unix<=? ORDER BY artifact_id",
+                (workspace_id, _unix(at - timedelta(days=30))),
+            )
+        )
+
+    def snapshot_can_expire(self, workspace_id, artifact_id, at):
+        from morrow.core.workspace_changes import RestoreOperation, WorkspaceChange
+
+        for _, owner, owner_id, _ in self.list_references(workspace_id, artifact_id):
+            if owner == "workspace_change":
+                row = self.backend.read_one(
+                    "SELECT payload_json FROM workspace_changes WHERE workspace_id=? AND change_id=?",
+                    (workspace_id, owner_id),
+                )
+                if row is None or WorkspaceChange.model_validate_json(row[0]).effect_state in {
+                    "prepared",
+                    "outcome_unknown",
+                }:
+                    return False
+                continue
+            if owner != "workspace_restore":
+                return False
+            row = self.backend.read_one(
+                "SELECT payload_json FROM workspace_restore_operations WHERE workspace_id=? AND operation_id=?",
+                (workspace_id, owner_id),
+            )
+            if row is None:
+                return False
+            operation = RestoreOperation.model_validate_json(row[0])
+            if operation.state in {"prepared", "applying", "needs_reconciliation"} or (
+                operation.state == "previewed" and operation.expires_at > at
+            ):
+                return False
+        return True
 
     def list_references(
         self, workspace_id: str, artifact_id: str | None = None
@@ -413,13 +476,19 @@ class SqliteArtifactJournal:
         owner_id: str,
         references: tuple[ArtifactReference, ...],
         created_at: datetime,
+        previous_references: tuple[ArtifactReference, ...] | None = None,
     ) -> None:
+        """Replace links for a complete old tuple, or look them up when it is unknown."""
         executor = self.backend.executor()
-        grouped: dict[str, list[dict[str, object]]] = {}
+        roles: dict[str, dict[str, None]] = {}
         for reference in references:
+            roles.setdefault(reference.artifact_id, {})[reference.role] = None
+
+        rows = []
+        for identity in roles:
             artifact = self.backend.read_one(
                 "SELECT references_json, workspace_id FROM artifacts WHERE artifact_id=?",
-                (reference.artifact_id,),
+                (identity,),
             )
             if artifact is None:
                 raise StorageError(StorageErrorCode.NOT_FOUND, "referenced Artifact is missing")
@@ -428,48 +497,61 @@ class SqliteArtifactJournal:
                     StorageErrorCode.IDENTITY_MISMATCH,
                     "referenced Artifact is outside the workspace",
                 )
-            grouped.setdefault(reference.artifact_id, []).append(
-                {
-                    "owner_kind": owner_kind,
-                    "owner_id": owner_id,
-                    "role": reference.role,
-                    "created_at_unix": _unix(created_at),
-                }
-            )
-        artifact_ids = {
-            str(row[0])
-            for row in self.backend.read_all(
-                "SELECT artifact_id FROM artifacts WHERE workspace_id=? AND references_json IS NOT NULL",
+            rows.append((identity, artifact[0]))
+
+        if previous_references is None:
+            # Callers without a complete owner payload can still replace that
+            # owner's links. This path deliberately searches only its workspace.
+            rows = self.backend.read_all(
+                "SELECT artifact_id, references_json FROM artifacts "
+                "WHERE workspace_id=? AND references_json IS NOT NULL",
                 (workspace_id,),
             )
-        }
-        artifact_ids.update(grouped)
-        for identity in artifact_ids:
-            row = self.backend.read_one(
-                "SELECT references_json FROM artifacts WHERE workspace_id=? AND artifact_id=?",
-                (workspace_id, identity),
-            )
-            if row is None:
-                continue
-            current = _embedded_list(row[0], label="artifact references")
-            current = [
-                item
-                for item in current
-                if not (
+        else:
+            for identity in dict.fromkeys(ref.artifact_id for ref in previous_references):
+                if identity in roles:
+                    continue
+                artifact = self.backend.read_one(
+                    "SELECT references_json FROM artifacts WHERE workspace_id=? AND artifact_id=?",
+                    (workspace_id, identity),
+                )
+                if artifact is not None:
+                    rows.append((identity, artifact[0]))
+
+        timestamp = _unix(created_at)
+        for identity, raw in rows:
+            owned, other = [], []
+            for item in _embedded_list(raw, label="artifact references"):
+                if (
                     isinstance(item, dict)
                     and item.get("owner_kind") == owner_kind
                     and item.get("owner_id") == owner_id
-                )
+                ):
+                    owned.append(item)
+                else:
+                    other.append(item)
+            replacement = [
+                {
+                    "owner_kind": owner_kind,
+                    "owner_id": owner_id,
+                    "role": role,
+                    "created_at_unix": timestamp,
+                }
+                for role in roles.get(identity, ())
             ]
-            current.extend(grouped.get(identity, ()))
-            # Keep one copy for a repeated ArtifactReference in a payload.
-            unique: list[object] = []
-            for item in current:
-                if item not in unique:
-                    unique.append(item)
+            # The public reference list is sorted independently. Avoid rewriting
+            # an unchanged owner just to move its entries past other owners.
+            if Counter(map(canonical_json_bytes, owned)) == Counter(
+                map(canonical_json_bytes, replacement)
+            ):
+                continue
             executor.execute(
                 "UPDATE artifacts SET references_json=? WHERE workspace_id=? AND artifact_id=?",
-                (canonical_json_bytes(unique).decode("utf-8"), workspace_id, identity),
+                (
+                    canonical_json_bytes([*other, *replacement]).decode("utf-8"),
+                    workspace_id,
+                    identity,
+                ),
             )
 
     def validate_scope(self, workspace_id: str, metadata: ArtifactMetadata) -> None:
@@ -545,9 +627,14 @@ def _validate_state(current: ArtifactState, target: ArtifactState) -> None:
             ArtifactState.MISSING,
             ArtifactState.CORRUPT,
         },
-        ArtifactState.AVAILABLE: {ArtifactState.MISSING, ArtifactState.CORRUPT},
+        ArtifactState.AVAILABLE: {
+            ArtifactState.MISSING,
+            ArtifactState.CORRUPT,
+            ArtifactState.EXPIRED,
+        },
         ArtifactState.MISSING: set(),
         ArtifactState.CORRUPT: set(),
+        ArtifactState.EXPIRED: set(),
     }
     if target not in allowed[current]:
         raise StorageError(

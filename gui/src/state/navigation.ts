@@ -14,8 +14,10 @@
  * panel visibility is shell UI state, not a navigation target.
  */
 
+import type { RunViewWire } from '../api/types'
+
 export type KnowledgeSection = 'profile' | 'preferences' | 'knowledge'
-export type ToolsSection = 'skills' | 'mcp'
+export type ToolsSection = 'skills' | 'mcp' | 'catalog'
 export type SettingsSection = 'providers' | 'agents' | 'appearance' | 'diagnostics'
 /** 工作流定义页面目标 */
 export type EditorTarget = 'workflows'
@@ -41,6 +43,12 @@ export type KnowledgeFocus =
 
 export type AppLocation =
   | { kind: 'chat' }
+  | { kind: 'patch'; runId: string; editor?: {
+    key: number
+    workspaceId: string
+    sessionId?: string | null
+    view: RunViewWire
+  } }
   | { kind: 'knowledge'; section: KnowledgeSection; focus?: KnowledgeFocus }
   | { kind: 'tools'; section: ToolsSection; item?: string }
   | { kind: 'editor'; target: EditorTarget; path?: string }
@@ -49,7 +57,7 @@ export type AppLocation =
 export const DEFAULT_LOCATION: AppLocation = { kind: 'chat' }
 
 const KNOWLEDGE_SECTIONS: readonly KnowledgeSection[] = ['profile', 'preferences', 'knowledge']
-const TOOLS_SECTIONS: readonly ToolsSection[] = ['skills', 'mcp']
+const TOOLS_SECTIONS: readonly ToolsSection[] = ['skills', 'mcp', 'catalog']
 const SETTINGS_SECTIONS: readonly SettingsSection[] = ['providers', 'agents', 'appearance', 'diagnostics']
 const KNOWLEDGE_FOCUSES: readonly KnowledgeFocus[] = [
   'edit', 'reset', 'list', 'add', 'show', 'replace', 'remove', 'enable', 'disable',
@@ -67,13 +75,32 @@ function optionalItem(value: string | null): string | undefined {
 }
 
 /** Views the shell renders directly; every location has its own container. */
-export type ShellView = 'chat' | 'knowledge' | 'tools' | 'edit' | 'settings'
+export type ShellView = 'chat' | 'patch' | 'knowledge' | 'tools' | 'edit' | 'settings'
+
+/** Build the contextual "返回…" label from the actual navigation target. */
+export function formatBackLabel(target: AppLocation | null | undefined): string {
+  if (!target || target.kind === 'chat') return '← 返回对话'
+  switch (target.kind) {
+    case 'settings':
+      return '← 返回设置'
+    case 'knowledge':
+      return '← 返回项目知识与偏好'
+    case 'tools':
+      return '← 返回技能与 MCP 工具'
+    case 'editor':
+      return '← 返回工作流模板'
+    case 'patch':
+      return '← 返回运行计划'
+  }
+}
 
 /** Map a location onto the shell view that renders it. */
 export function viewForLocation(location: AppLocation): ShellView {
   switch (location.kind) {
     case 'chat':
       return 'chat'
+    case 'patch':
+      return 'patch'
     case 'knowledge':
       return 'knowledge'
     case 'tools':
@@ -99,6 +126,18 @@ export function parseLocation(hash: string): AppLocation {
   switch (head) {
     case 'chat':
       return { kind: 'chat' }
+    case 'review': {
+      let decoded: string | null = null
+      if (section) {
+        try {
+          decoded = decodeURIComponent(section)
+        } catch {
+          decoded = null
+        }
+      }
+      const runId = optionalItem(decoded)
+      return runId ? { kind: 'patch', runId } : { kind: 'chat' }
+    }
     case 'knowledge': {
       const focus = optionalPick(KNOWLEDGE_FOCUSES, params.get('focus'))
       return focus
@@ -126,6 +165,8 @@ export function serializeLocation(location: AppLocation): string {
   switch (location.kind) {
     case 'chat':
       return '#/chat'
+    case 'patch':
+      return `#/review/${encodeURIComponent(location.runId)}`
     case 'knowledge': {
       const params = new URLSearchParams()
       if (location.focus) params.set('focus', location.focus)
@@ -168,6 +209,7 @@ export class NavigationStore {
   private guards: DirtyGuard[] = []
   private listeners = new Set<() => void>()
   private settling = false
+  private navTicket = 0
 
   constructor(hash?: string) {
     const initial = hash ?? (typeof window !== 'undefined' ? window.location.hash : '')
@@ -202,14 +244,36 @@ export class NavigationStore {
     return true
   }
 
-  /** The single navigation entry point; false means a guard cancelled. */
-  async navigate(location: AppLocation, returnTo?: AppLocation): Promise<boolean> {
-    if (returnTo === undefined && serializeLocation(location) === serializeLocation(this.state.location)) {
+  /** Commit only if the guards approve and the caller's navigation is still current. */
+  async navigate(
+    location: AppLocation,
+    returnTo?: AppLocation,
+    stillCurrent?: () => boolean,
+  ): Promise<boolean> {
+    if (
+      serializeLocation(location) === serializeLocation(this.state.location) &&
+      (returnTo === undefined ||
+        (this.state.returnTo !== null &&
+          serializeLocation(returnTo) === serializeLocation(this.state.returnTo)))
+    ) {
       return true
     }
+    const ticket = ++this.navTicket
     if (!(await this.confirmLeave())) return false
+    if (ticket !== this.navTicket) return false
+    if (stillCurrent && !stillCurrent()) return false
     this.commit({ location, returnTo: returnTo ?? null })
     return true
+  }
+
+  /** Replace the current location without consulting guards or pushing history. */
+  replace(location: AppLocation, returnTo?: AppLocation): void {
+    this.state = { location, returnTo: returnTo ?? null }
+    if (typeof window !== 'undefined') {
+      const hash = serializeLocation(location)
+      if (window.location.hash !== hash) window.history.replaceState(null, '', hash)
+    }
+    for (const listener of this.listeners) listener()
   }
 
   /**
@@ -254,8 +318,11 @@ export class NavigationStore {
     try {
       const parsed = parseLocation(window.location.hash)
       if (serializeLocation(parsed) === serializeLocation(this.state.location)) return
+      const ticket = ++this.navTicket
       if (await this.confirmLeave()) {
-        this.commit({ location: parsed, returnTo: null })
+        if (ticket === this.navTicket) {
+          this.commit({ location: parsed, returnTo: null })
+        }
       } else {
         // Cancelled: put the address bar back where the user still is. The
         // resulting hashchange matches current state and is ignored.

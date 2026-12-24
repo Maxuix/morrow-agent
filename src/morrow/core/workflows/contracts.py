@@ -21,11 +21,6 @@ ArtifactId = Annotated[str, Field(pattern=r"^art_[A-Za-z0-9_-]+$")]
 ToolExecutionId = Annotated[str, Field(pattern=r"^tex_[A-Za-z0-9_-]+$")]
 
 SUBMIT_NODE_RESULT_NAME = "submit_node_result"
-#: Protocol v1 is the frozen wire contract of already admitted runs. v2 adds
-#: explicitly registered delivery files. A Workflow revision records the
-#: version it was compiled with so recovery rebuilds the exact frozen tool
-#: schema instead of silently switching an old run to v2.
-SUBMIT_SCHEMA_V1 = 1
 SUBMIT_SCHEMA_VERSION = 2
 CAPTURE_SCHEMA_VERSION = 1
 TEXT_OUTPUT_KINDS = frozenset({"TextResult"})
@@ -377,13 +372,10 @@ class DeliveryDescriptor(ProtocolModel):
 class NodeSubmissionMarker(ProtocolModel):
     """Durable read model of the one completed submission of a NodeRun.
 
-    The v1 shape (digest/slots/replan) still parses: every v2 field defaults,
-    and a v1 run keeps writing exactly that shape. Slot attribution of
-    ordinary delivery files lives here, never in the Artifact uniqueness
-    columns.
+    Each delivery records its output slot and immutable artifact identity.
     """
 
-    schema_version: int = Field(default=SUBMIT_SCHEMA_V1, ge=1, strict=True)
+    schema_version: Literal[SUBMIT_SCHEMA_VERSION]
     digest: Digest
     slots: tuple[SlotName, ...] = Field(default=(), max_length=64)
     replan: dict[str, Any] | None = None
@@ -449,6 +441,102 @@ def workflow_payload_excerpt(payload: object) -> str:
     if isinstance(payload, ChangeCapture):
         return f"{payload.operation} {payload.path}"[:4096]
     return type(payload).__name__
+
+
+def render_workflow_handoff(
+    payload: object,
+    *,
+    artifact_id: str,
+    source_node_id: str,
+    output_slot: str,
+    max_chars: int = 8192,
+) -> str:
+    """Structured bounded handoff renderer preserving key fields and original Artifact pointer."""
+
+    kind = type(payload).__name__
+    header = (
+        f"[Upstream handoff: node='{source_node_id}', slot='{output_slot}', "
+        f"kind='{kind}', artifact_id='{artifact_id}']"
+    )
+    sections: list[str] = [header]
+
+    def add_list(title: str, items: tuple[str, ...]) -> None:
+        if items:
+            sections.append(title + ":\n" + "\n".join(f"- {item}" for item in items))
+
+    if isinstance(payload, TaskContract):
+        sections.append(f"Objective: {payload.objective}")
+        add_list("Scope", payload.scope)
+        add_list("Constraints", payload.constraints)
+    elif isinstance(payload, TextResult):
+        sections.append(payload.excerpt)
+        if not payload.content_complete:
+            sections.append(
+                f"Note: TextResult excerpt is incomplete; inspect full artifact '{artifact_id}'."
+            )
+    elif isinstance(payload, EvidenceBundle):
+        add_list("Findings", payload.findings)
+        add_list("Relevant paths", payload.relevant_paths)
+        add_list("Source refs", payload.source_refs)
+        add_list("Uncertainties", payload.uncertainties)
+    elif isinstance(payload, PlanArtifact):
+        add_list("Steps", payload.steps)
+        add_list("Target paths", payload.target_paths)
+        add_list("Validation", payload.validation)
+        add_list("Risks", payload.risks)
+    elif isinstance(payload, SynthesisReport):
+        sections.append(f"Summary: {payload.summary}")
+        add_list("Findings", payload.findings)
+        add_list("Source refs", payload.source_refs)
+        add_list("Uncertainties", payload.uncertainties)
+    elif isinstance(payload, ImplementationPatch):
+        if payload.rationale:
+            sections.append(f"Rationale: {payload.rationale}")
+        add_list("Changed paths", payload.changed_paths)
+        add_list("Change capture refs", payload.change_refs)
+        if not payload.content_complete:
+            reason = payload.omission_reason or "incomplete"
+            sections.append(
+                f"Completeness: incomplete ({reason}); full evidence in artifact '{artifact_id}'."
+            )
+    elif isinstance(payload, TestReport):
+        if payload.items:
+            lines = []
+            for item in payload.items:
+                exit_part = f" exit={item.exit_code}" if item.exit_code is not None else ""
+                ref_part = f" output_ref={item.output_ref}" if item.output_ref else ""
+                omission_part = (
+                    f" ({item.omission_reason})"
+                    if not item.content_complete and item.omission_reason
+                    else ""
+                )
+                lines.append(
+                    f"- [{item.status}] {item.validator_kind} ({item.scope}){exit_part}: "
+                    f"{item.evidence_summary}{ref_part}{omission_part}"
+                )
+            sections.append("Test items:\n" + "\n".join(lines))
+        else:
+            sections.append("Test items: none")
+        if not payload.content_complete:
+            reason = payload.omission_reason or "incomplete"
+            sections.append(
+                f"Completeness: incomplete ({reason}); full report in artifact '{artifact_id}'."
+            )
+    elif isinstance(payload, ReviewReport):
+        sections.append(f"Verdict: {payload.verdict} (severity={payload.severity})")
+        add_list("Required changes", payload.required_changes)
+        add_list("Findings", payload.findings)
+        add_list("Evidence refs", payload.evidence_refs)
+        add_list("Optional notes", payload.optional_notes)
+    else:
+        sections.append(workflow_payload_excerpt(payload))
+
+    rendered = "\n".join(sections)
+    if len(rendered) <= max_chars:
+        return rendered
+    trailer = f"\n... [truncated; full payload in artifact '{artifact_id}']"
+    keep = max(0, max_chars - len(trailer))
+    return rendered[:keep] + trailer
 
 
 def parse_workflow_payload(kind: str, content: bytes):

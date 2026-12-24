@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import logging
 import math
+import re
 from collections.abc import AsyncIterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import partial
+from itertools import groupby
+from secrets import token_bytes, token_hex
 from urllib.parse import urlsplit
 
 import httpx
@@ -18,11 +26,13 @@ from morrow.core.image_tokens import (
     select_image_token_algorithm,
 )
 from morrow.core.models import (
+    PROVIDER_EXTRA_MAX_JSON_BYTES,
     REASONING_DELTA_MAX_CHARS,
     AssistantMessage,
     FunctionToolCall,
     GenerationOptions,
     Message,
+    ModelBillingRoute,
     ModelCompletion,
     ModelCost,
     ModelErrorCode,
@@ -33,15 +43,20 @@ from morrow.core.models import (
     ModelProviderError,
     ModelRef,
     ModelUsage,
+    ModelUsageDetails,
     ToolDefinition,
     ToolMessage,
+    ToolReplayMetadata,
     UsageAvailability,
     UserMessage,
     provider_error_message,
 )
 from morrow.core.providers import DiscoveredModel
-from morrow.core.runtime_policy import REVIEW_MAX_TIMEOUT_SECONDS
+from morrow.core.runtime_policy import AGENT_MAX_REQUEST_CHARS, REVIEW_MAX_TIMEOUT_SECONDS
 
+_REPLAY_KEY = token_bytes(32)
+_REQUEST_BYTES_LIMIT = AGENT_MAX_REQUEST_CHARS * 4
+_PRIVATE_SDK_REQUEST = ContextVar("morrow_private_sdk_request", default=False)
 _PROVIDER_SAFE_INTEGER = 2**53 - 1
 _INTEGER_BOUND_KEYWORDS = frozenset({"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"})
 _NON_RETRYABLE_PROVIDER_LIMIT_MARKERS = (
@@ -59,6 +74,42 @@ _NON_RETRYABLE_PROVIDER_LIMIT_MARKERS = (
 
 class _ProviderStreamEndedEarly(RuntimeError):
     """A Provider stream closed without its required terminal signal."""
+
+
+def _allow_sdk_log(_record: logging.LogRecord) -> bool:
+    # Debug request bodies and HTTP headers can include private replay data.
+    return not _PRIVATE_SDK_REQUEST.get()
+
+
+@contextmanager
+def _private_sdk_logging():
+    token = _PRIVATE_SDK_REQUEST.set(True)
+    try:
+        yield
+    finally:
+        _PRIVATE_SDK_REQUEST.reset(token)
+
+
+def _install_sdk_filters():
+    for logger in (
+        "openai._base_client",
+        "openai._response",
+        "httpx",
+        "httpcore.connection",
+        "httpcore.http11",
+        "httpcore.http2",
+        "httpcore.proxy",
+        "httpcore.socks",
+    ):
+        logging.getLogger(logger).addFilter(_allow_sdk_log)
+
+
+_install_sdk_filters()
+
+
+async def _private_sdk_call(call, **kwargs):
+    with _private_sdk_logging():
+        return await call(**kwargs)
 
 
 def normalize_tool_schema(value):
@@ -84,17 +135,59 @@ def normalize_tool_schema(value):
     return normalized
 
 
+def _replay_identity_digest(*parts) -> str:
+    # A process-keyed digest avoids retaining endpoint, credential or tenant
+    # material in the tool call, even when the endpoint contains private routing values.
+    return hmac.digest(_REPLAY_KEY, json.dumps(parts).encode("utf-8"), "sha256").hex()
+
+
+def _endpoint_replay_key(base_url: str) -> tuple:
+    endpoint = urlsplit(base_url)
+    scheme = endpoint.scheme.lower()
+    port = endpoint.port
+    return (
+        scheme,
+        endpoint.hostname,
+        port if port is not None else {"http": 80, "https": 443}.get(scheme),
+        endpoint.path if endpoint.path.endswith("/") else f"{endpoint.path}/",
+        endpoint.username,
+        endpoint.password,
+        endpoint.query,
+        endpoint.fragment,
+    )
+
+
+def _serialize_tool_call(
+    call: FunctionToolCall, *, replay_identity: str | None, count_all_replay: bool
+) -> dict:
+    payload: dict = {
+        "id": call.id,
+        "type": "function",
+        "function": {"name": call.name, "arguments": call.arguments},
+    }
+    metadata = call.replay_metadata
+    if metadata is not None and (count_all_replay or metadata.identity == replay_identity):
+        extra = _allowed_extra_content(json.loads(metadata.payload_json))
+        if extra is not None:
+            payload["extra_content"] = extra
+    return payload
+
+
 def serialize_message(message: Message) -> dict:
-    """Explicit field whitelist; no SDK, event, reasoning or unknown fields."""
+    """Project the public wire fields without Provider-private metadata."""
+    return _serialize_message(message)
+
+
+def _serialize_message(
+    message: Message, *, replay_identity: str | None = None, count_all_replay: bool = False
+) -> dict:
     if isinstance(message, AssistantMessage):
         payload: dict = {"role": "assistant", "content": message.content}
         if message.tool_calls:
             payload["tool_calls"] = [
-                {
-                    "id": call.id,
-                    "type": "function",
-                    "function": {"name": call.name, "arguments": call.arguments},
-                }
+                _serialize_tool_call(
+                    call, replay_identity=replay_identity, count_all_replay=count_all_replay
+                )
                 for call in message.tool_calls
             ]
         return payload
@@ -123,12 +216,17 @@ def serialize_message(message: Message) -> dict:
 
 
 def serialize_messages(messages: tuple[Message, ...], *, for_estimate: bool = False) -> list[dict]:
-    """Project images after the complete assistant-call/tool-reply batch.
+    """Project complete tool batches without Provider-private metadata."""
+    return _project_messages(
+        messages,
+        _serialize_for_estimate if for_estimate else serialize_message,
+        allow_tool_suffix=for_estimate,
+    )
 
-    The inserted user role is wire-only observation data. ConversationLog,
-    durable records and public user turns keep the original messages.
-    """
-    serializer = _serialize_for_estimate if for_estimate else serialize_message
+
+def _project_messages(messages, serializer, *, allow_tool_suffix: bool = False) -> list[dict]:
+    """Place tool images after the complete assistant-call/tool-reply batch."""
+
     projected: list[dict] = []
     images: list[dict] = []
     pending: set[str] = set()
@@ -143,7 +241,7 @@ def serialize_messages(messages: tuple[Message, ...], *, for_estimate: bool = Fa
         if isinstance(message, AssistantMessage):
             pending = {call.id for call in message.tool_calls}
         if isinstance(message, ToolMessage):
-            if for_estimate and not pending:
+            if allow_tool_suffix and not pending:
                 # Usage accounting estimates a trailing tool-result suffix,
                 # whose matching assistant already belongs to the paid prefix.
                 for following in messages[index:]:
@@ -175,7 +273,7 @@ def serialize_messages(messages: tuple[Message, ...], *, for_estimate: bool = Fa
         if not pending and images:
             projected.append({"role": "user", "content": images})
             images = []
-    if images or (has_visuals and pending and not for_estimate):
+    if images or (has_visuals and pending and not allow_tool_suffix):
         raise ValueError("Tool observation requires a complete tool reply batch")
     return projected
 
@@ -199,64 +297,81 @@ def serialize_tool(tool: ToolDefinition) -> dict:
     }
 
 
-def _serialize_for_estimate(message: Message) -> dict:
-    """Estimate-only wire: unresolved attachment refs stay as text, never crash."""
-
+def _serialize_for_estimate(
+    message: Message, *, replay_identity: str | None = None, count_all_replay: bool = False
+) -> dict:
     if isinstance(message, UserMessage) and message.attachments and not message.input_parts:
         return {"role": "user", "content": message.content}
-    return serialize_message(message)
+    return _serialize_message(
+        message, replay_identity=replay_identity, count_all_replay=count_all_replay
+    )
+
+
+def _request_payload(messages, tools, serializer, *, allow_tool_suffix: bool = False) -> dict:
+    payload = {
+        "messages": _project_messages(messages, serializer, allow_tool_suffix=allow_tool_suffix)
+    }
+    if tools:
+        if len({tool.function.name for tool in tools}) != len(tools):
+            raise ValueError("duplicate tool declaration")
+        payload["tools"] = [serialize_tool(tool) for tool in tools]
+        payload["tool_choice"] = "auto"
+    return payload
+
+
+def _compact_json(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _estimate_request_json(
+    messages: tuple[Message, ...],
+    tools: tuple[ToolDefinition, ...] = (),
+    *,
+    replay_identity: str | None = None,
+    count_all_replay: bool = True,
+    allow_tool_suffix: bool = False,
+) -> str:
+    serializer = partial(
+        _serialize_for_estimate, replay_identity=replay_identity, count_all_replay=count_all_replay
+    )
+    return _compact_json(
+        _request_payload(messages, tools, serializer, allow_tool_suffix=allow_tool_suffix)
+    )
 
 
 def estimate_request_chars(
     messages: tuple[Message, ...], tools: tuple[ToolDefinition, ...] = ()
 ) -> int:
-    """Canonical size of the Adapter-owned messages/tools request wire."""
-    payload: dict = {"messages": serialize_messages(messages)}
-    if tools:
-        payload["tools"] = [serialize_tool(tool) for tool in tools]
-        payload["tool_choice"] = "auto"
-    return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    """Count the messages/tools payload, including all retained replay metadata."""
+    return len(_estimate_request_json(messages, tools))
 
 
 def estimate_request_bytes(
     messages: tuple[Message, ...], tools: tuple[ToolDefinition, ...] = ()
 ) -> int:
-    """UTF-8 bytes of the same compact messages/tools projection used to send."""
-    payload: dict = {"messages": serialize_messages(messages)}
-    if tools:
-        payload["tools"] = [serialize_tool(tool) for tool in tools]
-        payload["tool_choice"] = "auto"
-    return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    """Count the UTF-8 bytes of the same conservative payload."""
+    return len(_estimate_request_json(messages, tools).encode("utf-8"))
 
 
 def estimate_text_request_chars(
     messages: tuple[Message, ...], tools: tuple[ToolDefinition, ...] = ()
 ) -> int:
     """Wire size with image Base64 removed; used as the unknown-window text budget."""
-
     return estimate_request_chars(messages_without_image_payloads(messages), tools)
 
 
 def make_request_token_estimator(model: ModelRef):
-    """Assemble a model-aware request token estimator.
+    return _make_request_token_estimator(model, _estimate_request_json)
 
-    Text tokens are UTF-8 bytes / 4 of the OpenAI-compatible wire without image
-    payloads. Image tokens use the algorithm published for that exact model, or
-    the conservative pixel fallback when no algorithm is known.
-    """
 
+def _make_request_token_estimator(model: ModelRef, estimate_json):
+    """Combine UTF-8 text size with the exact model's image-token algorithm."""
     algorithm = select_image_token_algorithm(model)
 
     def estimate(messages: tuple[Message, ...], tools: tuple[ToolDefinition, ...]) -> int:
         stripped = messages_without_image_payloads(messages)
-        payload: dict = {"messages": serialize_messages(stripped, for_estimate=True)}
-        if tools:
-            payload["tools"] = [serialize_tool(tool) for tool in tools]
-            payload["tool_choice"] = "auto"
-        wire_bytes = len(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        )
-        text_tokens = math.ceil(wire_bytes / 4) if wire_bytes else 0
+        wire_bytes = len(estimate_json(stripped, tools, allow_tool_suffix=True).encode("utf-8"))
+        text_tokens = math.ceil(wire_bytes / 4)
         image_tokens = sum(
             estimate_image_part_tokens(part, algorithm=algorithm)
             for part in iter_image_parts(messages)
@@ -275,13 +390,59 @@ _FINISH_REASONS: dict[str, ModelFinishReason] = {
 }
 
 
+def _is_direct_openai(base_url: str) -> bool:
+    endpoint = urlsplit(base_url)
+    return (
+        endpoint.scheme == "https"
+        and endpoint.netloc == "api.openai.com"
+        and endpoint.path.rstrip("/") == "/v1"
+        and not endpoint.query
+        and not endpoint.fragment
+    )
+
+
+class _BillingObservation:
+    def __init__(self, requested_model: str, messages: list[Message]) -> None:
+        self.requested_model = requested_model
+        self.text_only = next(iter_image_parts(tuple(messages)), None) is None
+        self.served_model = None
+        self.service_tier = None
+        self.conflict = False
+
+    def observe(self, response) -> None:
+        model = getattr(response, "model", None)
+        tier = getattr(response, "service_tier", None)
+        if model is not None:
+            self.conflict |= self.served_model is not None and self.served_model != model
+            self.served_model = model
+        if tier is not None:
+            self.conflict |= self.service_tier is not None and self.service_tier != tier
+            self.service_tier = tier
+
+    def attach(self, usage: ModelUsage) -> ModelUsage:
+        if self.conflict or self.served_model is None or usage.details is None:
+            return usage
+        try:
+            route = ModelBillingRoute(
+                requested_model=self.requested_model,
+                served_model=self.served_model,
+                service_tier=self.service_tier,
+                text_only=self.text_only,
+            )
+        except (TypeError, ValueError):
+            return usage
+        return usage.model_copy(
+            update={"details": usage.details.model_copy(update={"billing_route": route})}
+        )
+
+
 def _raw_usage_value(raw_usage, name: str):
     if isinstance(raw_usage, Mapping):
         return raw_usage.get(name)
     return getattr(raw_usage, name, None)
 
 
-def _normalize_usage(raw_usage) -> ModelUsage:
+def _normalize_usage(raw_usage, *, official: bool = False, final: bool = False) -> ModelUsage:
     """Read only the stable token fields exposed by OpenAI-compatible adapters."""
 
     if raw_usage is None:
@@ -311,7 +472,33 @@ def _normalize_usage(raw_usage) -> ModelUsage:
         raise ValueError("usage payload has no supported token counts")
     if "input_tokens" in values and "output_tokens" in values and "total_tokens" not in values:
         values["total_tokens"] = values["input_tokens"] + values["output_tokens"]
-    return ModelUsage(availability=UsageAvailability.AVAILABLE, **values)
+    semantics = {
+        "source": "openai_chat_completions" if official else "openai_compatible",
+        "snapshot": "final" if final else "cumulative",
+        "cache_read_in_input": True if official else None,
+        "reasoning_in_output": True if official else None,
+        "audio_in_input": True if official else None,
+        "audio_in_output": True if official else None,
+    }
+    prompt = _raw_usage_value(raw_usage, "prompt_tokens_details")
+    completion = _raw_usage_value(raw_usage, "completion_tokens_details")
+    detail_counts = {
+        "cache_read_tokens": _raw_usage_value(prompt, "cached_tokens"),
+        "cache_write_tokens": _raw_usage_value(prompt, "cache_write_tokens"),
+        "reasoning_tokens": _raw_usage_value(completion, "reasoning_tokens"),
+        "input_audio_tokens": _raw_usage_value(prompt, "audio_tokens"),
+        "output_audio_tokens": _raw_usage_value(completion, "audio_tokens"),
+    }
+    try:
+        details = ModelUsageDetails(**semantics, **detail_counts)
+        return ModelUsage(availability=UsageAvailability.AVAILABLE, details=details, **values)
+    except ValueError:
+        # Preserve base counts and snapshot finality if only the breakdown is malformed.
+        return ModelUsage(
+            availability=UsageAvailability.AVAILABLE,
+            details=ModelUsageDetails(**semantics),
+            **values,
+        )
 
 
 def _merge_usage(current: ModelUsage, candidate: ModelUsage) -> ModelUsage:
@@ -328,13 +515,52 @@ def _merge_usage(current: ModelUsage, candidate: ModelUsage) -> ModelUsage:
     return candidate
 
 
+def _allowed_extra_content(raw) -> dict | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError("tool replay extension must be an object")
+    if "google" not in raw:
+        return None
+    google = raw["google"]
+    if not isinstance(google, Mapping):
+        raise ValueError("tool replay extension namespace must be an object")
+    if "thought_signature" not in google:
+        return None
+    signature = google["thought_signature"]
+    if not isinstance(signature, str) or not signature.strip():
+        raise ValueError("tool replay signature must be a non-empty string")
+    if len(signature) > PROVIDER_EXTRA_MAX_JSON_BYTES:
+        raise ValueError("tool replay extension exceeds size bound")
+    return {"google": {"thought_signature": signature}}
+
+
+def _extract_extra_content(fragment) -> str | None:
+    fields = getattr(fragment, "model_extra", None)
+    from_extra = (
+        _allowed_extra_content(fields.get("extra_content")) if isinstance(fields, Mapping) else None
+    )
+    from_attr = _allowed_extra_content(getattr(fragment, "extra_content", None))
+    if from_extra is not None and from_attr is not None and from_extra != from_attr:
+        raise ValueError("conflicting tool replay extensions")
+    extra = from_attr or from_extra
+    if extra is None:
+        return None
+    payload = _compact_json(extra)
+    if len(payload.encode("utf-8")) > PROVIDER_EXTRA_MAX_JSON_BYTES:
+        raise ValueError("tool replay extension exceeds size bound")
+    return payload
+
+
 class _CallFragments:
-    __slots__ = ("argument_parts", "call_id", "name_parts")
+    __slots__ = ("argument_parts", "call_id", "extra_content_json", "index", "name_parts")
 
     def __init__(self) -> None:
         self.call_id = ""
+        self.index: int | None = None
         self.name_parts: list[str] = []
         self.argument_parts: list[str] = []
+        self.extra_content_json: str | None = None
 
 
 class StreamAccumulator:
@@ -344,11 +570,15 @@ class StreamAccumulator:
     only sees the assembled AssistantMessage and the normalized finish reason.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, replay_identity: str | None = None) -> None:
         self.text = ""
         self.saw_text = False
         self.saw_tool_fragment = False
-        self._calls: dict[int, _CallFragments] = {}
+        self._replay_identity = replay_identity
+        self._replay_bytes = 0
+        self._calls: list[_CallFragments] = []
+        self._by_index: dict[int, _CallFragments] = {}
+        self._by_id: dict[str, _CallFragments] = {}
         self._finish: str | None = None
 
     @property
@@ -359,11 +589,60 @@ class StreamAccumulator:
         self.saw_text = True
         self.text += text
 
+    def _resolve_call(
+        self, index: int | None, call_id: str | None, name: str | None
+    ) -> _CallFragments:
+        by_id = self._by_id.get(call_id) if call_id else None
+        by_index = self._by_index.get(index) if index is not None else None
+        if by_id is not None and by_index is not None and by_id is not by_index:
+            raise ValueError("conflicting tool call index and id")
+        parts = by_id or by_index
+        if parts is None:
+            if index is None and not call_id and self._calls:
+                if len(self._calls) != 1:
+                    raise ValueError(
+                        "tool call fragment without an integer index or id is ambiguous"
+                    )
+                parts = self._calls[0]
+            elif call_id and not name and len(self._calls) == 1 and not self._calls[0].call_id:
+                # A late id can identify a single previously anonymous call.
+                parts = self._calls[0]
+            else:
+                parts = _CallFragments()
+                self._calls.append(parts)
+        if index is not None:
+            if parts.index is not None and parts.index != index:
+                raise ValueError("conflicting indexes for one tool call id")
+            parts.index = index
+            self._by_index[index] = parts
+        if call_id:
+            if parts.call_id and parts.call_id != call_id:
+                raise ValueError("conflicting tool call id for one vendor index")
+            parts.call_id = call_id
+            self._by_id[call_id] = parts
+        return parts
+
+    def _ordered_calls(self) -> list[_CallFragments]:
+        # Indexed calls may arrive out of order. Each unindexed call establishes
+        # a first-seen boundary that indexed calls cannot be reordered across.
+        result = []
+        last_index = -1
+        for indexed, group in groupby(self._calls, key=lambda parts: parts.index is not None):
+            if not indexed:
+                result.extend(group)
+                continue
+            for parts in sorted(group, key=lambda parts: parts.index):
+                if parts.index <= last_index:
+                    raise ValueError("conflicting order for indexed and unindexed tool calls")
+                last_index = parts.index
+                result.append(parts)
+        return result
+
     def add_tool_fragment(self, fragment) -> None:
         self.saw_tool_fragment = True
         index = getattr(fragment, "index", None)
-        if not isinstance(index, int) or isinstance(index, bool):
-            raise ValueError("tool call fragment index must be an integer")
+        if index is not None and (type(index) is not int or index < 0):
+            raise ValueError("tool call fragment index must be a non-negative integer")
         call_type = getattr(fragment, "type", None)
         if call_type not in (None, "", "function"):
             raise ValueError("only function tool call fragments are supported")
@@ -376,15 +655,34 @@ class StreamAccumulator:
         for value in (name, arguments):
             if value is not None and not isinstance(value, str):
                 raise ValueError("tool call name and arguments must be strings")
-        parts = self._calls.setdefault(index, _CallFragments())
-        if call_id:
-            if parts.call_id and parts.call_id != call_id:
-                raise ValueError("conflicting tool call id for one vendor index")
-            parts.call_id = call_id
+        if function is not None and not (
+            hasattr(function, "name") or hasattr(function, "arguments")
+        ):
+            raise ValueError("invalid function fragment")
+        extra_json = _extract_extra_content(fragment)
+        if not any((name, arguments, call_id, extra_json, call_type)):
+            if arguments != "" or index is None or index not in self._by_index:
+                raise ValueError("empty tool call fragment")
+        repeated_id = bool(call_id and call_id in self._by_id)
+        parts = self._resolve_call(index, call_id, name)
+        if (
+            name
+            and parts.name_parts
+            and (repeated_id or call_type == "function" or parts.argument_parts)
+        ):
+            raise ValueError("duplicate tool call announcement")
         if name:
             parts.name_parts.append(name)
         if arguments:
             parts.argument_parts.append(arguments)
+        if extra_json is not None:
+            if parts.extra_content_json is None:
+                self._replay_bytes += len(extra_json.encode("utf-8"))
+                if self._replay_bytes > _REQUEST_BYTES_LIMIT:
+                    raise ValueError("tool replay batch exceeds request size bound")
+                parts.extra_content_json = extra_json
+            elif parts.extra_content_json != extra_json:
+                raise ValueError("conflicting tool replay extensions")
 
     def set_finish(self, finish: str) -> None:
         if not isinstance(finish, str):
@@ -395,21 +693,19 @@ class StreamAccumulator:
 
     def _build_calls(self) -> tuple[FunctionToolCall, ...]:
         calls = []
-        for index in sorted(self._calls):
-            parts = self._calls[index]
+        for parts in self._ordered_calls():
             name = "".join(parts.name_parts)
             if not parts.call_id or not name:
                 raise ValueError("tool call is missing an id or a name")
-            calls.append(
-                FunctionToolCall(
-                    id=parts.call_id,
-                    name=name,
-                    arguments="".join(parts.argument_parts),
+            arguments = "".join(parts.argument_parts)
+            if arguments:
+                json.loads(arguments)
+            call = FunctionToolCall(id=parts.call_id, name=name, arguments=arguments)
+            if parts.extra_content_json is not None and self._replay_identity is not None:
+                call = call.with_replay_metadata(
+                    ToolReplayMetadata(self._replay_identity, parts.extra_content_json)
                 )
-            )
-        ids = [call.id for call in calls]
-        if len(ids) != len(set(ids)):
-            raise ValueError("duplicate tool call ids in one stream")
+            calls.append(call)
         return tuple(calls)
 
     def build(self) -> tuple[AssistantMessage | None, ModelFinishReason]:
@@ -419,6 +715,8 @@ class StreamAccumulator:
         reason = _FINISH_REASONS.get(self._finish)
         if reason is None:
             raise ValueError(f"unsupported finish reason: {self._finish}")
+        if reason in (ModelFinishReason.LENGTH, ModelFinishReason.CONTENT_FILTER):
+            return None, reason
         calls = self._build_calls()
         if reason == ModelFinishReason.STOP and calls:
             reason = ModelFinishReason.TOOL_CALLS
@@ -624,6 +922,74 @@ def classify_failure(error: BaseException, *, phase: str | None = None) -> Model
     )
 
 
+def _is_tool_replay_rejection(body) -> bool:
+    if isinstance(body, (list, tuple)):
+        return any(
+            _is_tool_replay_rejection(item) for item in body[:8] if isinstance(item, Mapping)
+        )
+    if isinstance(body, Mapping):
+        error = body.get("error", body)
+        if isinstance(error, Mapping):
+            if error.get("code") in ("missing_thought_signature", "invalid_thought_signature"):
+                return True
+            body = error.get("message")
+        else:
+            body = error
+    if not isinstance(body, str):
+        return False
+    message = body[:2048].casefold().replace("_", " ")
+    return (
+        "thought signature" in message
+        and re.search(r"\b(missing|invalid|required|requires?|must|expected)\b", message)
+        is not None
+    )
+
+
+def _tool_replay_failure(origin: ModelFailureOrigin) -> ModelFailure:
+    code = ModelErrorCode.TOOL_REPLAY_UNAVAILABLE
+    return ModelFailure(code=code, origin=origin, message=provider_error_message(code))
+
+
+def _request_failure(exc: Exception, *, has_tool_history: bool, phase: str | None = None):
+    if has_tool_history:
+        errors = _error_chain(exc)[:8]
+        if any(
+            _provider_status(item) in (None, 400, 422)
+            and _is_tool_replay_rejection(getattr(item, "body", None))
+            for item in errors
+        ):
+            return _tool_replay_failure(ModelFailureOrigin.PROVIDER)
+    return classify_failure(exc, phase=phase)
+
+
+def _reject_error_envelope(response, *, has_tool_history: bool = False) -> None:
+    """Some compatible servers return an error object inside HTTP 200 / SSE.
+
+    Never forward its free-form message (which can echo credentials), or accept a
+    preceding finish signal as successful completion after a later stream error.
+    """
+    error = (
+        response.get("error") if isinstance(response, Mapping) else getattr(response, "error", None)
+    )
+    if error is None:
+        return
+    if has_tool_history and _is_tool_replay_rejection(error):
+        raise ModelProviderError(_tool_replay_failure(ModelFailureOrigin.PROVIDER))
+    marker = error.get("code") if isinstance(error, Mapping) else getattr(error, "code", None)
+    code = {
+        "rate_limit_exceeded": ModelErrorCode.RATE_LIMIT,
+        "server_error": ModelErrorCode.INTERNAL,
+    }.get(marker if isinstance(marker, str) else None, ModelErrorCode.INVALID_RESPONSE)
+    raise ModelProviderError(
+        ModelFailure(
+            code=code,
+            origin=ModelFailureOrigin.PROVIDER,
+            retryable=code in {ModelErrorCode.RATE_LIMIT, ModelErrorCode.INTERNAL},
+            message=provider_error_message(code),
+        )
+    )
+
+
 async def _close_response(response) -> None:
     for name in ("aclose", "close"):
         closer = getattr(response, name, None)
@@ -699,8 +1065,20 @@ class OpenAICompatibleProvider:
         first_token_timeout: float = 45.0,
         completion_timeout: float = REVIEW_MAX_TIMEOUT_SECONDS,
         chunk_timeout_seconds: float | None = None,
+        max_output_tokens: int | None = None,
+        replay_scope: str | None = None,
+        credential_binding: str | None = None,
+        require_tool_replay: bool = False,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        if max_output_tokens is not None and (
+            isinstance(max_output_tokens, bool) or max_output_tokens <= 0
+        ):
+            raise ValueError("provider output cap must be positive")
+        self.max_output_tokens = max_output_tokens
+        self.base_url = base_url
+        self._replay_scope = replay_scope or token_hex(16)
+        self._credential_binding = credential_binding
+        self._require_tool_replay = require_tool_replay
         self.credential = credential
         self.api_model_ids = api_model_ids or {}
         self.timeout = timeout
@@ -713,8 +1091,10 @@ class OpenAICompatibleProvider:
             first_token_timeout if chunk_timeout_seconds is None else chunk_timeout_seconds
         )
         self._client = None
+        self._client_binding: str | None = None
 
     def _get_client(self):
+        binding = _replay_identity_digest(_endpoint_replay_key(self.base_url), self.credential)
         if self._client is None:
             from openai import AsyncOpenAI
 
@@ -724,18 +1104,104 @@ class OpenAICompatibleProvider:
                 timeout=httpx.Timeout(self.timeout, connect=self.connect_timeout),
                 max_retries=0,
             )
+            self._client_binding = binding
+        elif self._client_binding is not None and self._client_binding != binding:
+            raise ValueError("Provider client configuration changed")
         return self._client
 
     async def aclose(self) -> None:
         """Release an owned runtime's SDK client, including its HTTP connection pool."""
 
         client, self._client = self._client, None
+        self._client_binding = None
         if client is not None:
             await client.close()
 
-    @staticmethod
-    def _messages(messages: list[Message]) -> list[dict]:
-        return serialize_messages(messages)
+    def _replay_identity(self, model: ModelRef, api_model_id: str) -> str:
+        return _replay_identity_digest(
+            self._replay_scope,
+            _endpoint_replay_key(self.base_url),
+            self._credential_binding,
+            self.credential,
+            model.provider_id,
+            api_model_id,
+        )
+
+    def request_estimators(self, model: ModelRef):
+        """Bind the same explicit target for estimation and the eventual request."""
+
+        def estimate_json(messages, tools=(), *, allow_tool_suffix: bool = False):
+            api_model_id = self.api_model_ids.get(model.model_id, model.model_id)
+            return _estimate_request_json(
+                messages,
+                tools,
+                replay_identity=self._replay_identity(model, api_model_id),
+                count_all_replay=False,
+                allow_tool_suffix=allow_tool_suffix,
+            )
+
+        def chars(messages, tools=()):
+            return len(estimate_json(messages, tools))
+
+        def count_bytes(messages, tools=()):
+            return len(estimate_json(messages, tools).encode("utf-8"))
+
+        return chars, count_bytes, _make_request_token_estimator(model, estimate_json)
+
+    def check_replay_before_resume(self, model: ModelRef, messages: tuple[Message, ...]):
+        """Check the original open round before context compaction or steering."""
+        if not self._require_tool_replay:
+            return None
+        model_id = self.api_model_ids.get(model.model_id, model.model_id)
+        return self._tool_replay_failure(messages, self._replay_identity(model, model_id))
+
+    def _tool_replay_failure(self, messages, identity: str) -> ModelFailure | None:
+        if not self._require_tool_replay:
+            return
+        for message in reversed(messages):
+            if isinstance(message, UserMessage):
+                break
+            if not isinstance(message, AssistantMessage) or not message.tool_calls:
+                continue
+            # A signing endpoint may sign only the first call in a parallel
+            # batch. Each successive tool step has its own first call.
+            first = message.tool_calls[0].replay_metadata
+            if (
+                first is None
+                or first.identity != identity
+                or any(call.replay_redacted for call in message.tool_calls)
+            ):
+                return _tool_replay_failure(ModelFailureOrigin.ADAPTER)
+        return None
+
+    def _request(self, messages, tools, replay_identity: str) -> dict:
+        failure = self._tool_replay_failure(messages, replay_identity)
+        if failure is not None:
+            raise ModelProviderError(failure)
+        payload = _request_payload(
+            messages, tools, partial(_serialize_message, replay_identity=replay_identity)
+        )
+        wire = _compact_json(payload)
+        if len(wire) > AGENT_MAX_REQUEST_CHARS or len(wire.encode("utf-8")) > _REQUEST_BYTES_LIMIT:
+            raise ModelProviderError(
+                ModelFailure(
+                    code=ModelErrorCode.CONTEXT_OVERFLOW,
+                    origin=ModelFailureOrigin.ADAPTER,
+                    message=provider_error_message(ModelErrorCode.CONTEXT_OVERFLOW),
+                )
+            )
+        return payload
+
+    def _output_budget(self, requested: int | None = None) -> dict[str, int]:
+        caps = [cap for cap in (requested, self.max_output_tokens) if cap is not None]
+        if not caps:
+            return {}
+        field = (
+            "max_completion_tokens"
+            if urlsplit(self.base_url).hostname == "api.openai.com"
+            else "max_tokens"
+        )
+        return {field: min(caps)}
 
     async def stream(
         self,
@@ -746,6 +1212,9 @@ class OpenAICompatibleProvider:
         generation: GenerationOptions | None = None,
     ) -> AsyncIterator[ModelEvent]:
         options = generation_fields(generation)
+        official = _is_direct_openai(self.base_url)
+        model_id = self.api_model_ids.get(model.model_id, model.model_id)
+        billing = _BillingObservation(model_id, messages) if official else None
         accumulator = StreamAccumulator()
         response = None
         usage = ModelUsage.unavailable()
@@ -754,27 +1223,30 @@ class OpenAICompatibleProvider:
         finish_seen = False
         finish_signal: str | None = None
         parsing_stream = False
+        has_tool_history = any(isinstance(m, AssistantMessage) and m.tool_calls for m in messages)
         first_semantic_until = asyncio.get_running_loop().time() + self.first_token_timeout
         # One bounded activity marker per kind: fragments and reasoning stay
         # internal, only their arrival is observable progress evidence.
         emitted_activity: set[str] = set()
         try:
+            identity = self._replay_identity(model, model_id)
+            accumulator = StreamAccumulator(replay_identity=identity)
             request: dict = {
-                "model": self.api_model_ids.get(model.model_id, model.model_id),
-                "messages": serialize_messages(messages),
+                "model": model_id,
+                **self._request(messages, tools, identity),
                 "stream": True,
                 "stream_options": {"include_usage": True},
+                **self._output_budget(),
                 **options,
             }
-            if tools:
-                request["tools"] = [serialize_tool(tool) for tool in tools]
-                request["tool_choice"] = "auto"
             try:
                 # Socket connection uses the SDK's connect timeout. A reasoning
                 # model may hold response headers while thinking; creation and
                 # any non-semantic chunks share one first-semantic deadline.
                 async with asyncio.timeout_at(first_semantic_until):
-                    response = await self._get_client().chat.completions.create(**request)
+                    response = await _private_sdk_call(
+                        self._get_client().chat.completions.create, **request
+                    )
             except (TimeoutError, httpx.ConnectTimeout) as exc:
                 connect_timeout = isinstance(exc, httpx.ConnectTimeout)
                 code = ModelErrorCode.NETWORK if connect_timeout else ModelErrorCode.TIMEOUT
@@ -797,12 +1269,14 @@ class OpenAICompatibleProvider:
                 try:
                     if first:
                         async with asyncio.timeout_at(first_semantic_until):
-                            chunk = await anext(iterator)
+                            with _private_sdk_logging():
+                                chunk = await anext(iterator)
                     else:
                         # Inter-chunk idle budget: a stalled stream must not
                         # hold the turn beyond the configured chunk ceiling.
                         async with asyncio.timeout(self.chunk_timeout_seconds):
-                            chunk = await anext(iterator)
+                            with _private_sdk_logging():
+                                chunk = await anext(iterator)
                 except StopAsyncIteration:
                     break
                 except TimeoutError:
@@ -818,20 +1292,40 @@ class OpenAICompatibleProvider:
                             ),
                         ),
                         made_progress=accumulator.made_progress,
-                        usage=usage,
+                        usage=billing.attach(usage) if billing is not None else usage,
                     )
                     return
+                _reject_error_envelope(chunk, has_tool_history=has_tool_history)
+                if billing is not None:
+                    billing.observe(chunk)
+                choices = getattr(chunk, "choices", None) or []
                 raw_usage = getattr(chunk, "usage", None)
                 if raw_usage is not None:
                     try:
-                        usage = _merge_usage(usage, _normalize_usage(raw_usage))
+                        usage = _merge_usage(
+                            usage,
+                            _normalize_usage(
+                                raw_usage,
+                                official=official,
+                                final=(finish_seen and not choices)
+                                or any(
+                                    getattr(choice, "finish_reason", None) in _FINISH_REASONS
+                                    for choice in choices
+                                ),
+                            ),
+                        )
                     except (TypeError, ValueError):
                         # Usage is telemetry, not semantic response content. A
-                        # malformed snapshot must not discard otherwise valid
-                        # text, tool calls, or a terminal signal. A later valid
-                        # snapshot may restore availability.
-                        usage = ModelUsage.unavailable()
-                choices = getattr(chunk, "choices", None) or []
+                        # malformed snapshot must not discard the last known
+                        # counts or claim that they are final.
+                        if usage.details is not None:
+                            usage = usage.model_copy(
+                                update={
+                                    "details": usage.details.model_copy(
+                                        update={"snapshot": "cumulative"}
+                                    )
+                                }
+                            )
                 if not choices:
                     continue
                 if len(choices) != 1:
@@ -859,7 +1353,11 @@ class OpenAICompatibleProvider:
                         first = False
                         accumulator.add_text(text)
                         yield ModelEvent(kind="text_delta", text=text)
-                    tool_fragments = getattr(delta, "tool_calls", None) or []
+                    tool_fragments = getattr(delta, "tool_calls", None)
+                    if tool_fragments is None:
+                        tool_fragments = []
+                    if not isinstance(tool_fragments, (list, tuple)):
+                        raise ValueError("invalid tool call fragment list")
                     if tool_fragments:
                         first = False
                     if tool_fragments and "tool_call" not in emitted_activity:
@@ -901,13 +1399,13 @@ class OpenAICompatibleProvider:
                 kind="completed",
                 finish_reason=completed_reason,
                 message=completed_message,
-                usage=usage,
+                usage=billing.attach(usage) if billing is not None else usage,
                 cost=ModelCost.unavailable(),
             )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            failure = classify_failure(exc)
+            failure = _request_failure(exc, has_tool_history=has_tool_history)
             # Only a stream-read defect is retryable. Request construction and
             # HTTP 400/422 stay non-retryable even when the code is the same.
             if (
@@ -921,7 +1419,7 @@ class OpenAICompatibleProvider:
                 kind="error",
                 failure=failure,
                 made_progress=accumulator.made_progress,
-                usage=usage,
+                usage=billing.attach(usage) if billing is not None else usage,
             )
         finally:
             if response is not None:
@@ -952,23 +1450,32 @@ class OpenAICompatibleProvider:
         ):
             raise ValueError("completion output budget must be positive")
         failure_phase = "completion_request"
+        has_tool_history = any(isinstance(m, AssistantMessage) and m.tool_calls for m in messages)
+        usage = ModelUsage.unavailable()
         try:
-            # The official endpoint requires the newer field for reasoning models; compatible
-            # endpoints retain their broadly supported max_tokens wire contract.
-            budget_field = (
-                "max_completion_tokens"
-                if urlsplit(self.base_url).hostname == "api.openai.com"
-                else "max_tokens"
-            )
-            options = {budget_field: max_output_tokens} if max_output_tokens is not None else {}
-            response = await self._get_client().chat.completions.create(
-                model=self.api_model_ids.get(model.model_id, model.model_id),
-                messages=self._messages(messages),
+            options = self._output_budget(max_output_tokens)
+            model_id = self.api_model_ids.get(model.model_id, model.model_id)
+            response = await _private_sdk_call(
+                self._get_client().chat.completions.create,
+                model=model_id,
+                **self._request(messages, (), self._replay_identity(model, model_id)),
                 stream=False,
                 timeout=self.completion_timeout,
                 **options,
             )
             failure_phase = "completion_parse"
+            _reject_error_envelope(response, has_tool_history=has_tool_history)
+            official = _is_direct_openai(self.base_url)
+            try:
+                usage = _normalize_usage(
+                    getattr(response, "usage", None), official=official, final=True
+                )
+            except (TypeError, ValueError):
+                pass
+            if official:
+                billing = _BillingObservation(model_id, messages)
+                billing.observe(response)
+                usage = billing.attach(usage)
             choices = getattr(response, "choices", None) or []
             if len(choices) != 1:
                 raise ValueError("model response must contain one choice")
@@ -977,10 +1484,6 @@ class OpenAICompatibleProvider:
             finish_reason = _FINISH_REASONS.get(getattr(choices[0], "finish_reason", None))
             if finish_reason is None or (content is not None and not isinstance(content, str)):
                 raise ValueError("model completion is malformed")
-            try:
-                usage = _normalize_usage(getattr(response, "usage", None))
-            except (TypeError, ValueError):
-                usage = ModelUsage.unavailable()
             return ModelCompletion(
                 content=content or "",
                 finish_reason=finish_reason,
@@ -992,17 +1495,28 @@ class OpenAICompatibleProvider:
             status = _provider_status(exc)
             status_class = f"{status // 100}xx" if status is not None else None
             raise ModelProviderError(
-                classify_failure(exc, phase=failure_phase),
+                _request_failure(exc, has_tool_history=has_tool_history, phase=failure_phase),
                 cause_phase=failure_phase,
+                usage=usage,
                 http_status_class=status_class
                 if status_class in {"1xx", "2xx", "3xx", "4xx", "5xx"}
                 else None,
             ) from None
 
 
-def make_openai_compatible(config, credential: str) -> OpenAICompatibleProvider:
+def make_openai_compatible(
+    config, credential: str, *, replay_scope: str | None = None, require_tool_replay: bool = False
+) -> OpenAICompatibleProvider:
+    credential_binding = (
+        _replay_identity_digest(config.adapter, config.credential_ref.model_dump(mode="json"))
+        if config.credential_ref is not None
+        else None
+    )
     return OpenAICompatibleProvider(
         config.base_url,
         credential,
         api_model_ids={model_id: value.api_model_id for model_id, value in config.models.items()},
+        replay_scope=replay_scope,
+        credential_binding=credential_binding,
+        require_tool_replay=require_tool_replay,
     )

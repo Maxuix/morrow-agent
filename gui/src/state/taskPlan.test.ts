@@ -1,7 +1,8 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiClient } from '../api/client'
 import type { TaskPlanControlWire, TaskPlanViewWire } from '../api/types'
 import { TaskPlanStore } from '../state/taskPlan'
+import { planRunTopologyDefault } from '../views/lib/taskPlan'
 
 interface Call { url: string; method: string | undefined; body: unknown }
 const responses = new Map<string, unknown>()
@@ -70,6 +71,9 @@ function operationView(status: import('../api/types').PlanningOperationStatus, d
     draft,
     version,
     operations: [{ planning_operation_id: 'wop_1', workspace_id: 'w', session_id: 's', planning_binding_id: 'wplan_a', operation: 'generate', command_id: 'cmd_old', base_draft_id: null, base_draft_version: 0, status, result_draft_id: null, result_draft_version: null, error_code: null, diagnostics: [], cancelled_at: null, cancel_reason: null, row_version: 1, created_at: '', updated_at: '' }],
+    generation: status === 'running' || status === 'queued'
+      ? { planning_operation_id: 'wop_1', status }
+      : null,
     execution: { allowed: false, digest: null, draft_id: null, draft_version: null, blockers: [], frozen_selections: [] },
     run: null,
     candidate: null,
@@ -81,6 +85,51 @@ function operationView(status: import('../api/types').PlanningOperationStatus, d
 }
 
 describe('TaskPlanStore submission identity', () => {
+  it('generates a fresh draft after a run, revises it despite the old run, then starts it', async () => {
+    const consumed = operationView('succeeded', 'valid')
+    consumed.execution.binding_started = true
+    consumed.run = {workflow_run_id: 'wrun_previous', status: 'completed', result_status: 'succeeded',
+      lineage_root_run_id: null, origin: 'initial', active_node_ids: [], nodes: []}
+
+    const fresh = structuredClone(consumed)
+    fresh.binding!.planning_binding_id = 'wplan_new'
+    fresh.binding!.current_draft_id = 'wdraft_new'
+    fresh.draft!.draft.draft_id = 'wdraft_new'
+    fresh.draft!.draft.row_version = 1
+    fresh.execution = {...fresh.execution, binding_started: false,
+      allowed: true, digest: 'digest_1', draft_id: 'wdraft_new', draft_version: 1}
+    fresh.control = {...fresh.control, state: 'draft', start_available: true}
+    fresh.allowed_actions = ['start']
+
+    const path = '/v1/workspaces/w/sessions/s/task-plan'
+    responses.set(`GET ${path}`, consumed)
+    responses.set(`POST ${path}/start`, {run: {workflow_run_id: 'wrun_new'}})
+    responses.set(`POST ${path}`, {})
+    const {api, calls} = client()
+    const store = new TaskPlanStore(api, 'w', 's')
+    await store.refresh()
+    expect(planRunTopologyDefault(store.getState().view)).toBe(true)
+    responses.set(`GET ${path}`, fresh)
+    await store.submit('新目标')
+    expect(planRunTopologyDefault(store.getState().view)).toBe(false)
+    const generated = calls.find(call => call.method === 'POST')!
+    expect(generated.body).toMatchObject({operation: 'generate', base_draft_version: 0})
+    expect(generated.body).not.toHaveProperty('planning_binding_id')
+
+    const revised = structuredClone(fresh)
+    revised.draft!.draft.row_version = 2
+    revised.execution = {...revised.execution, digest: 'digest_2', draft_version: 2}
+    responses.set(`GET ${path}`, revised)
+    await store.submit('修改新目标')
+    expect(calls.filter(call => call.method === 'POST')[1]?.body).toMatchObject({
+      operation: 'revise', planning_binding_id: 'wplan_new', base_draft_version: 1,
+    })
+    await expect(store.startExecution()).resolves.toMatchObject({workflow_run_id: 'wrun_new'})
+    expect(calls.find(call => call.url.endsWith('/start'))?.body).toMatchObject({
+      draft_id: 'wdraft_new', draft_version: 2, execution_digest: 'digest_2',
+    })
+  })
+
   it('generates with the objective and replays the same command after a lost response', async () => {
     // No draft yet: both submissions are `generate` and share one retry identity.
     responses.set('GET /v1/workspaces/w/sessions/s/task-plan', operationView('succeeded'))
@@ -113,8 +162,11 @@ describe('TaskPlanStore submission identity', () => {
   })
 
   it('blocks a second submission while one is generating and cancels only planning', async () => {
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', operationView('running'))
-    responses.set('POST /v1/workspaces/w/sessions/s/task-plan/operations/wop_1', operationView('cancelled'))
+    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', {
+      ...operationView('succeeded'),
+      generation: { planning_operation_id: 'wop_2', status: 'running' },
+    })
+    responses.set('POST /v1/workspaces/w/sessions/s/task-plan/operations/wop_2', operationView('cancelled'))
     const { api, calls } = client()
     const store = new TaskPlanStore(api, 'w', 's')
     await store.refresh()
@@ -122,7 +174,7 @@ describe('TaskPlanStore submission identity', () => {
     await store.submit('另一个目标')
     expect(store.getState().error).toContain('已有生成正在进行')
     await store.cancelGeneration()
-    expect(calls.some((call) => call.method === 'POST' && call.url.includes('/task-plan/operations/wop_1'))).toBe(true)
+    expect(calls.some((call) => call.method === 'POST' && call.url.includes('/task-plan/operations/wop_2'))).toBe(true)
     expect(store.getState().notice).toContain('取消')
   })
 })
@@ -143,6 +195,82 @@ describe('TaskPlanStore node editing', () => {
     const edit = calls.find((call) => call.method === 'POST' && call.url.includes('/task-plan/nodes'))!
     expect(edit.body).toMatchObject({ binding_id: 'wplan_a', expected_version: 2, action: 'replace' })
     expect(store.undoVersion).toBe(2)
+  })
+
+  it('restores two distinct versions, keeps a failed undo, and separates draft histories', async () => {
+    const viewPath = 'GET /v1/workspaces/w/sessions/s/task-plan'
+    const nodePath = 'POST /v1/workspaces/w/sessions/s/task-plan/nodes'
+    const view = operationView('succeeded', 'valid')
+    const result = { status: 'succeeded', result_draft_version: 3 }
+    responses.set(viewPath, view)
+    responses.set(nodePath, result)
+    const { api, calls } = client()
+    const store = new TaskPlanStore(api, 'w', 's')
+    await store.refresh()
+    await store.editNode('dependencies', { nodeId: 'work', dependsOn: ['before'] })
+    view.draft!.draft.row_version = 3
+    result.result_draft_version = 4
+    await store.refresh()
+    await store.editNode('dependencies', { nodeId: 'work', dependsOn: [] })
+    view.draft!.draft.row_version = 4
+    await store.refresh()
+    expect(store.undoVersion).toBe(3)
+
+    const otherDraft = structuredClone(view)
+    otherDraft.draft!.draft.draft_id = 'wdraft_other'
+    otherDraft.binding!.current_draft_id = 'wdraft_other'
+    responses.set(viewPath, otherDraft)
+    await store.refresh()
+    expect(store.undoVersion).toBeNull()
+
+    responses.set(viewPath, view)
+    responses.set(nodePath, 'conflict409')
+    await store.refresh()
+    await store.undoEdit()
+    expect(store.undoVersion).toBe(3)
+    responses.set(nodePath, result)
+    await store.undoEdit()
+    view.draft!.draft.row_version = 5
+    await store.refresh()
+    expect(store.undoVersion).toBe(2)
+    await store.undoEdit()
+    expect(store.undoVersion).toBeNull()
+    expect(calls.filter(call => (call.body as {action?: string} | null)?.action === 'restore')
+      .map(call => (call.body as {restore_version: number}).restore_version)).toEqual([3, 3, 2])
+  })
+
+  it.each(['success', 'failure'] as const)('ignores a stale %s while the next lifecycle is busy', async (outcome) => {
+    const { api } = client()
+    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', operationView('succeeded'))
+    let finishOld!: (value: ReturnType<typeof operationView>['operations'][number]) => void
+    let failOld!: (error: Error) => void
+    const old = new Promise<ReturnType<typeof operationView>['operations'][number]>((resolve, reject) => {
+      finishOld = resolve
+      failOld = reject
+    })
+    let finishCurrent!: typeof finishOld
+    const current = new Promise<ReturnType<typeof operationView>['operations'][number]>(resolve => {
+      finishCurrent = resolve
+    })
+    const send = vi.spyOn(api, 'taskPlanGenerate').mockReturnValueOnce(old).mockReturnValueOnce(current)
+    const store = new TaskPlanStore(api, 'w', 's')
+    const inFlight = store.submit('旧目标')
+    store.stop()
+    await store.start()
+    const next = store.submit('新目标')
+    await store.submit('重复提交')
+    expect(send).toHaveBeenCalledTimes(2)
+
+    const operation = operationView('succeeded').operations[0]!
+    if (outcome === 'success') finishOld(operation)
+    else failOld(new Error('已经切换会话的请求失败'))
+    await inFlight
+    expect(store.getState().busy).toBe(true)
+    expect(store.getState().error).toBeNull()
+    finishCurrent(operation)
+    await next
+    expect(store.getState().busy).toBe(false)
+    store.stop()
   })
 
   it('surfaces a version conflict, refreshes, and offers no undo for failed edits', async () => {
@@ -214,23 +342,6 @@ describe('TaskPlanStore explicit start and control', () => {
     expect(starts[0]!.body).toMatchObject({ draft_id: 'wdraft_1', draft_version: 2, execution_digest: 'd'.repeat(64), action_source: 'button' })
   })
 
-  it('routes composer text through state-aware control and surfaces steer', async () => {
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', readyView())
-    responses.set('POST /v1/workspaces/w/sessions/s/task-plan/control', { disposition: 'answered', intent: 'clarify', message: '当前计划有两个节点。' })
-    const { api, calls } = client()
-    const store = new TaskPlanStore(api, 'w', 's')
-    await store.refresh()
-    const outcome = await store.control('这个计划是做什么的？')
-    expect(outcome).toMatchObject({ kind: 'handled', intent: 'clarify' })
-    expect(store.getState().notice).toContain('两个节点')
-    const control = calls.find((call) => call.method === 'POST' && call.url.includes('/task-plan/control'))!
-    expect(control.body).toMatchObject({ session_id: 's', text: '这个计划是做什么的？' })
-
-    responses.set('POST /v1/workspaces/w/sessions/s/task-plan/control', { disposition: 'steer', intent: 'steer', target_agent_run_id: 'arun_9' })
-    const steer = await store.control('请把输出写成表格')
-    expect(steer).toEqual({ kind: 'steer', targetAgentRunId: 'arun_9' })
-  })
-
   it('pauses with the visible run version and replays the same command', async () => {
     const value = readyView()
     value.run = {
@@ -244,16 +355,20 @@ describe('TaskPlanStore explicit start and control', () => {
     const { api, calls } = client()
     const store = new TaskPlanStore(api, 'w', 's')
     await store.refresh()
-    await store.pause()
+    await store.pause(value.run)
     expect(store.getState().error).toContain('network failure')
     responses.set('POST /v1/workspaces/w/sessions/s/task-plan/pause', {
       run: { ...value.run, status: 'draining', pause_requested: true },
       replayed: false, receipt: {},
     })
-    await store.pause()
+    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', {
+      ...value, run: { ...value.run, workflow_run_id: 'wrun_successor' },
+    })
+    await store.refresh()
+    await store.pause(value.run)
     const pauses = calls.filter((call) => call.method === 'POST' && call.url.includes('/task-plan/pause'))
     expect(pauses).toHaveLength(2)
-    expect(pauses[0]!.body).toMatchObject({ session_id: 's', expected_run_row_version: 3 })
+    expect(pauses[0]!.body).toMatchObject({ session_id: 's', workflow_run_id: 'wrun_1', expected_row_version: 3 })
     expect(String((pauses[0]!.body as Record<string, unknown>).command_id)).toBe(
       String((pauses[1]!.body as Record<string, unknown>).command_id),
     )
@@ -275,23 +390,12 @@ describe('TaskPlanStore explicit start and control', () => {
     const { api, calls } = client()
     const store = new TaskPlanStore(api, 'w', 's')
     await store.refresh()
-    await store.prepareChange()
+    await store.prepareChange(value.run)
     const change = calls.find((call) => call.method === 'POST' && call.url.includes('/task-plan/change'))!
     expect(change.body).toMatchObject({
-      session_id: 's', action_source: 'button', expected_run_row_version: 4,
+      session_id: 's', action_source: 'button', workflow_run_id: 'wrun_1', expected_row_version: 4,
     })
     expect(store.getState().notice).toContain('修改')
-  })
-
-  it('shows unresolved control outcomes as errors instead of falling back', async () => {
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', readyView())
-    responses.set('POST /v1/workspaces/w/sessions/s/task-plan/control', { disposition: 'unresolved', intent: 'start', message: '这不是明确的开始指令（含否定、条件、疑问或引用）；请直接点击右侧“开始执行”。' })
-    const { api } = client()
-    const store = new TaskPlanStore(api, 'w', 's')
-    await store.refresh()
-    const outcome = await store.control('先别开始')
-    expect(outcome).toMatchObject({ kind: 'handled', intent: 'start' })
-    expect(store.getState().error).toContain('明确的开始指令')
   })
 
   function changeView(stable: boolean) {
@@ -343,18 +447,24 @@ describe('TaskPlanStore explicit start and control', () => {
   it('resumes the original paused run', async () => {
     const value = changeView(true)
     responses.set('GET /v1/workspaces/w/sessions/s/task-plan', value)
-    responses.set('POST /v1/workspaces/w/sessions/s/task-plan/resume', {
-      run: { ...value.run, status: 'running', pause_requested: false }, replayed: false, receipt: {},
-    })
+    responses.set('POST /v1/workspaces/w/sessions/s/task-plan/resume', 'network')
     const { api, calls } = client()
     const store = new TaskPlanStore(api, 'w', 's')
     await store.refresh()
-    await store.resumeRun()
+    await store.resumeRun(value.run)
+    expect(store.getState().error).toContain('network failure')
+    responses.set('POST /v1/workspaces/w/sessions/s/task-plan/resume', {
+      run: { ...value.run, status: 'running', pause_requested: false }, replayed: true, receipt: {},
+    })
+    await store.resumeRun(value.run)
     expect(store.getState().notice).toContain('已继续原计划')
-    expect(calls.some((call) => call.method === 'POST' && call.url.includes('/task-plan/resume'))).toBe(true)
+    const resumes = calls.filter((call) => call.method === 'POST' && call.url.includes('/task-plan/resume'))
+    expect(resumes).toHaveLength(2)
+    expect(resumes[0]!.body).toMatchObject({ session_id: 's', workflow_run_id: 'wrun_1', expected_row_version: 5 })
+    expect(resumes[1]!.body).toEqual(resumes[0]!.body)
   })
 
-  it('prepares a repair draft from a terminal run', async () => {
+  it('sends the terminal run and version shown when the repair action was chosen', async () => {
     const value = readyView()
     value.run = {
       workflow_run_id: 'wrun_1', status: 'completed', result_status: 'needs_revision',
@@ -362,7 +472,9 @@ describe('TaskPlanStore explicit start and control', () => {
       active_node_ids: [], nodes: [{ node_id: 'build', status: 'completed' }, { node_id: 'audit', status: 'completed' }],
     }
     value.allowed_actions = ['repair']
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', value)
+    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', {
+      ...value, run: {...value.run, workflow_run_id: 'wrun_newer', row_version: 9},
+    })
     responses.set('POST /v1/workspaces/w/sessions/s/task-plan/repair', {
       run: value.run,
       binding: { ...value.binding!, mode: 'repair', parent_run_id: 'wrun_1' },
@@ -371,10 +483,12 @@ describe('TaskPlanStore explicit start and control', () => {
     const { api, calls } = client()
     const store = new TaskPlanStore(api, 'w', 's')
     await store.refresh()
-    await store.prepareRepair()
+    await store.prepareRepair(value.run)
     expect(store.getState().notice).toContain('修复计划已生成')
     const repair = calls.find((call) => call.method === 'POST' && call.url.includes('/task-plan/repair'))!
-    expect(repair.body).toMatchObject({ session_id: 's', action_source: 'button' })
+    expect(repair.body).toMatchObject({
+      session_id: 's', action_source: 'button', workflow_run_id: 'wrun_1', expected_row_version: 8,
+    })
   })
 })
 
@@ -384,7 +498,7 @@ describe('TaskPlanStore refresh semantics and shared unsaved state', () => {
     const api = new ApiClient({
       baseUrl: '', token: 'test',
       fetchImpl: async (url, init) => {
-        if (init?.method === 'GET' && String(url).includes('/task-plan') && !String(url).includes('/control-receipts')) {
+        if (init?.method === 'GET' && String(url).includes('/task-plan')) {
           views += 1
           await new Promise((resolve) => setTimeout(resolve, 5))
           return new Response(JSON.stringify(operationView('succeeded', 'valid')), { status: 200 })
@@ -429,206 +543,96 @@ describe('TaskPlanStore refresh semantics and shared unsaved state', () => {
   })
 })
 
-describe('control submission identity and durable receipts', () => {
-  const receipt = {
-    command_id: 'cmd_plan_ctrl_a', client_message_id: 'client.plan.a', session_id: 's',
-    text: '继续', state: 'terminal', intent: 'resume_run', status: 'unresolved' as const,
-    disposition: 'unresolved', message: '原运行已结束（已取消或失败），无法原地恢复；可生成修复计划作为新的运行。',
-    result_kind: null, result_id: null, error_code: null, outcome: {disposition: 'unresolved'},
-    revision: 2, created_at: '2026-09-09T00:00:00Z', updated_at: '2026-09-09T00:00:00Z',
-  }
 
-  it('sends one command per input and replays the same id on retry', async () => {
-    // The more specific route must be registered first: stub matching is prefix-based.
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan/control-receipts', {items: [receipt]})
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', operationView('succeeded', 'valid'))
-    responses.set('POST /v1/workspaces/w/sessions/s/task-plan/control', {
-      disposition: 'unresolved', intent: 'resume_run', message: receipt.message, next_action: 'repair',
-      state: 'terminal', control: null, deterministic: true, replayed: true,
-    })
-    const {api, calls} = client()
-    const store = new TaskPlanStore(api, 'w', 's')
-    await store.refresh()
-    expect(store.getState().receipts).toHaveLength(1)
-
-    await store.control('继续')
-    expect(store.getState().error).toContain('无法原地恢复')
-    const posts = calls.filter((call) => call.method === 'POST' && call.url.includes('/task-plan/control'))
-    expect(posts).toHaveLength(1)
-    expect(String((posts[0]!.body as Record<string, unknown>).client_message_id)).toMatch(/^client\.plan\./)
-
-    // The same text in the same target state reuses the identity: the server
-    // replays the stored receipt instead of executing a second command.
-    await store.control('继续')
-    const retries = calls.filter((call) => call.method === 'POST' && call.url.includes('/task-plan/control'))
-    expect(retries).toHaveLength(2)
-    expect(String((retries[1]!.body as Record<string, unknown>).command_id)).toBe(
-      String((retries[0]!.body as Record<string, unknown>).command_id),
-    )
-  })
-
-  it('rejects a concurrent second control input while one is in flight', async () => {
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan/control-receipts', {items: []})
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', operationView('succeeded', 'valid'))
-    responses.set('POST /v1/workspaces/w/sessions/s/task-plan/control', {
-      disposition: 'executed', intent: 'pause_run', state: 'draining', control: null, deterministic: true,
-    })
-    const {api, calls} = client()
-    const store = new TaskPlanStore(api, 'w', 's')
-    await store.refresh()
-    const [first, second] = await Promise.all([store.control('暂停'), store.control('暂停')])
-    expect(first.kind).toBe('handled')
-    expect(second.kind).toBe('handled')
-    expect(calls.filter((call) => call.method === 'POST' && call.url.includes('/task-plan/control'))).toHaveLength(1)
-    expect(store.getState().error).toContain('仍在处理中')
-  })
+it('suspends plan polling in the background and reconciles once on return', async () => {
+  vi.useFakeTimers()
+  const visibility = new EventTarget() as EventTarget & {hidden: boolean}
+  visibility.hidden = false
+  vi.stubGlobal('document', visibility)
+  const {api, calls} = client()
+  const store = new TaskPlanStore(api, 'w', 's')
+  try {
+    await store.start()
+    visibility.hidden = true
+    visibility.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(calls).toHaveLength(1)
+    visibility.hidden = false
+    visibility.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls).toHaveLength(2)
+    expect(calls.every(call => (call.method ?? 'GET') === 'GET')).toBe(true)
+  } finally {store.stop(); vi.unstubAllGlobals(); vi.useRealTimers()}
 })
 
-describe('direct-run control channel (BUG-GUI-001)', () => {
-  const directRunView = (state: 'running' | 'draining' | 'paused' | 'none'): TaskPlanViewWire => ({
-    ...operationView('succeeded'),
-    binding: null,
-    draft: null,
-    version: null,
-    control: {
-      state,
-      allowed_intents: [],
-      hint: '',
-      resume_available: state === 'paused' || state === 'draining',
-      cancel_available: state !== 'none',
-      start_available: false,
-      repair_available: false,
-      target: {
-        workflow_run_id: state === 'none' ? null : 'wrun_1',
-        run_status: state === 'none' ? null : 'running',
-        run_row_version: state === 'none' ? null : 3,
-        pause_requested: false,
-        planning_operation_id: null,
-        binding_id: null,
-        binding_mode: null,
-        draft_id: null,
-        draft_version: null,
-        execution_digest: null,
-      },
-      allowed_actions: [],
+it('uses one slow snapshot poll to recover silently missed plan notifications', async () => {
+  vi.useFakeTimers()
+  const {api} = client()
+  const view = vi.spyOn(api, 'taskPlanView')
+  const events = vi.spyOn(api, 'taskPlanEvents')
+  const store = new TaskPlanStore(api, 'w', 's')
+  try {
+    await store.start()
+    await vi.advanceTimersByTimeAsync(89_999)
+    expect(view).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(view).toHaveBeenCalledTimes(2)
+    expect(events).not.toHaveBeenCalled()
+  } finally {store.stop(); vi.useRealTimers()}
+})
+
+it('refetches workbench targets on syncExternal when summary_revision changes for queue pause and continue', async () => {
+  const baseView = operationView('succeeded')
+  let summaryRevision = 'rev_queue_1'
+  let targets: import('../api/types').ControlTargetWire[] = []
+  let workbenchReads = 0
+  let summaryReads = 0
+  const api = new ApiClient({
+    baseUrl: '',
+    token: 'test',
+    fetchImpl: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/task-plan/summary')) {
+        summaryReads += 1
+        return new Response(JSON.stringify({ revision: summaryRevision }), { status: 200 })
+      }
+      if (target.endsWith('/task-plan?view=workbench')) {
+        workbenchReads += 1
+        return new Response(
+          JSON.stringify({ ...baseView, summary_revision: summaryRevision, control_targets: targets }),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({ error: { code: 'not_found', message: 'missing' } }), { status: 404 })
     },
   })
+  const store = new TaskPlanStore(api, 'w', 's')
+  try {
+    await store.start()
+    expect(workbenchReads).toBe(1)
+    expect(store.getState().view?.control_targets).toEqual([])
 
-  it('lets a binding-less live run through control with the expected run id', async () => {
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan/control-receipts', {items: []})
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', directRunView('running'))
-    responses.set('POST /v1/workspaces/w/sessions/s/task-plan/control', {
-      disposition: 'executed', intent: 'pause_run', state: 'running', control: null, deterministic: true,
-    })
-    const {api, calls} = client()
-    const store = new TaskPlanStore(api, 'w', 's')
-    await store.refresh()
-    const outcome = await store.control('暂停')
-    expect(outcome.kind).toBe('handled')
-    const post = calls.find((call) => call.method === 'POST' && call.url.includes('/task-plan/control'))!
-    expect(post.body).toMatchObject({session_id: 's', text: '暂停', expected_workflow_run_id: 'wrun_1'})
-  })
+    // Unchanged summary revision reuses cached workbench view.
+    await store.syncExternal()
+    expect(summaryReads).toBe(1)
+    expect(workbenchReads).toBe(1)
 
-  it('stays unhandled for a binding-less session with no live run', async () => {
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan/control-receipts', {items: []})
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', directRunView('none'))
-    const {api, calls} = client()
-    const store = new TaskPlanStore(api, 'w', 's')
-    await store.refresh()
-    const outcome = await store.control('暂停')
-    expect(outcome.kind).toBe('unhandled')
-    expect(calls.filter((call) => call.method === 'POST' && call.url.includes('/task-plan/control'))).toHaveLength(0)
-  })
+    // External pause bumps summary revision -> workbench refetches and exposes queue target.
+    summaryRevision = 'rev_queue_2'
+    targets = [{ kind: 'queue', id: 's', version: 2, status: 'paused' }]
+    await store.syncExternal()
+    expect(summaryReads).toBe(2)
+    expect(workbenchReads).toBe(2)
+    expect(store.getState().view?.control_targets).toEqual(targets)
 
-  it('reuses the control command id across a run state change when the response was lost', async () => {
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan/control-receipts', {items: []})
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', directRunView('running'))
-    // The first response is lost; by the time the client retries, the run has
-    // moved running → draining. Text + run are unchanged, so one command id.
-    responses.set('POST /v1/workspaces/w/sessions/s/task-plan/control', 'network')
-    const {api, calls} = client()
-    const store = new TaskPlanStore(api, 'w', 's')
-    await store.refresh()
-    await store.control('暂停')
-    responses.set('POST /v1/workspaces/w/sessions/s/task-plan/control', {
-      disposition: 'executed', intent: 'pause_run', state: 'draining', control: null, deterministic: true,
-    })
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', directRunView('draining'))
-    const second = await store.control('暂停')
-    expect(second.kind).toBe('handled')
-    const posts = calls.filter((call) => call.method === 'POST' && call.url.includes('/task-plan/control'))
-    expect(posts).toHaveLength(2)
-    expect(String((posts[1]!.body as Record<string, unknown>).command_id)).toBe(
-      String((posts[0]!.body as Record<string, unknown>).command_id),
-    )
-  })
-})
-
-describe('generation-scoped pause/resume (B coordination, A09)', () => {
-  const generationView = (status: string): TaskPlanViewWire => ({
-    ...operationView('queued'),
-    operations: [],
-    // B's additive top-level projection; read structurally by the store.
-    generation: { planning_operation_id: 'wop_gen_1', status, pause_lifecycle: status === 'paused' ? 'suspended' : 'requested' },
-  } as unknown as TaskPlanViewWire)
-
-  function generationTransport() {
-    const calls: Array<{operation: string; body: Record<string, unknown>}> = []
-    return {
-      calls,
-      transport: {
-        pauseGeneration: async (_ws: string, _s: string, _operationId: string, body: Record<string, unknown>) => {
-          calls.push({operation: 'pause', body})
-          return {replayed: false}
-        },
-        resumeGeneration: async (_ws: string, _s: string, _operationId: string, body: Record<string, unknown>) => {
-          calls.push({operation: 'resume', body})
-          return {status: 'succeeded'}
-        },
-      },
-    }
+    // External continue bumps summary revision -> workbench refetches and removes queue target.
+    summaryRevision = 'rev_queue_3'
+    targets = []
+    await store.syncExternal()
+    expect(summaryReads).toBe(3)
+    expect(workbenchReads).toBe(3)
+    expect(store.getState().view?.control_targets).toEqual([])
+  } finally {
+    store.stop()
   }
-
-  it('pauses the planning operation via the injected transport, never the run endpoints', async () => {
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', generationView('running'))
-    responses.set('POST /v1/workspaces/w/sessions/s/task-plan', 'network')
-    const {api} = client()
-    const {calls, transport} = generationTransport()
-    const store = new TaskPlanStore(api, 'w', 's', transport)
-    await store.start()
-    await store.pauseGeneration()
-    expect(calls).toHaveLength(1)
-    expect(calls[0].operation).toBe('pause')
-    expect(calls[0].body.session_id).toBe('s')
-    expect(String(calls[0].body.command_id)).toMatch(/^cmd_plan_gen_pause_/)
-    // The run-scoped endpoints were never touched.
-    expect(store.getState().error).toBeNull()
-    expect(store.getState().notice).toContain('暂停生成')
-    store.stop()
-  })
-
-  it('resumes only a paused generation and reports the terminal operation', async () => {
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', generationView('paused'))
-    const {api} = client()
-    const {calls, transport} = generationTransport()
-    const store = new TaskPlanStore(api, 'w', 's', transport)
-    await store.start()
-    await store.resumeGeneration()
-    expect(calls).toHaveLength(1)
-    expect(calls[0].operation).toBe('resume')
-    expect(store.getState().notice).toContain('继续生成')
-    store.stop()
-  })
-
-  it('refuses wrong states and stays honest without a transport', async () => {
-    responses.set('GET /v1/workspaces/w/sessions/s/task-plan', generationView('running'))
-    const {api} = client()
-    const store = new TaskPlanStore(api, 'w', 's')
-    await store.start()
-    await store.resumeGeneration()
-    expect(store.getState().error).toContain('没有可继续的生成')
-    await store.pauseGeneration()
-    expect(store.getState().error).toContain('当前无法暂停生成')
-    store.stop()
-  })
 })

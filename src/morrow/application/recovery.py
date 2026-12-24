@@ -6,7 +6,9 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
+from morrow.core.application import ApplicationErrorCode
 from morrow.core.capabilities import ProcessIsolation
+from morrow.core.domain import SessionHealth
 from morrow.core.execution import (
     EffectClass,
     MissingCompletionPolicy,
@@ -168,6 +170,36 @@ def item_from_execution(execution, *, report_id: str, item_id: str, workspace_ro
     )
 
 
+def next_actionable_item_id(
+    journal: RecoveryJournalPort,
+    workspace_id: str,
+    report: RecoveryReport,
+    log: ConversationLog | None,
+) -> str | None:
+    """Return the first open item that can be submitted without violating call order."""
+    open_items = [item for item in report.items if item.resolution is None]
+    if not open_items:
+        return None
+    unresolved = [durable_call_id(cid) for cid in (log.unresolved_call_ids if log else ())]
+    if not unresolved:
+        return open_items[0].item_id
+    head = unresolved[0]
+    later = set(unresolved[1:])
+    fallback: str | None = None
+    for item in open_items:
+        execution = journal.get_execution(workspace_id, item.tool_execution_id)
+        if execution is None:
+            if fallback is None:
+                fallback = item.item_id
+            continue
+        call_id = durable_call_id(execution.call_id)
+        if call_id == head:
+            return item.item_id
+        if call_id not in later and fallback is None:
+            fallback = item.item_id
+    return fallback or open_items[0].item_id
+
+
 class RecoveryService:
     def __init__(
         self,
@@ -182,10 +214,13 @@ class RecoveryService:
         self.id_source = id_source
         self.workspace_root = workspace_root
 
-    def _visuals_for_recovery(self, report, log) -> dict[str, tuple[ToolVisualRef, ...]]:
+    def _visuals_for_recovery(
+        self, report, log, *, journal: RecoveryJournalPort | None = None
+    ) -> dict[str, tuple[ToolVisualRef, ...]]:
+        reader = journal or self.journal
         by_durable_call = {}
         for item in report.items:
-            execution = self.journal.get_execution(self.workspace_id, item.tool_execution_id)
+            execution = reader.get_execution(self.workspace_id, item.tool_execution_id)
             if (
                 execution is not None
                 and execution.session_id == report.session_id
@@ -200,24 +235,54 @@ class RecoveryService:
             if durable_call_id(call_id) in by_durable_call
         }
 
-    def discover(self, session_id: str, log: ConversationLog) -> RecoveryReport | None:
-        existing = self.journal.get_open_report(self.workspace_id, session_id)
+    def inspect_candidates(
+        self,
+        session_id: str,
+        *,
+        journal: RecoveryJournalPort | None = None,
+    ) -> tuple[RecoveryReport | None, tuple]:
+        """Inspect open/quarantined reports and un-reported candidates without writing."""
+        reader = journal or self.journal
+        existing = reader.get_open_report(self.workspace_id, session_id)
         if existing is not None:
-            return existing
-        candidates = self.journal.list_session_executions(self.workspace_id, session_id)
-        acknowledged = set()
-        if any(
+            return existing, ()
+        session = reader.get_session(self.workspace_id, session_id)
+        candidates = reader.list_session_executions(self.workspace_id, session_id)
+        has_closed_unknown = any(
             item.state is ToolExecutionState.CLOSED
             and item.disposition is ToolExecutionDisposition.UNKNOWN
             for item in candidates
-        ):
+        )
+        prior_reports = (
+            reader.list_recovery_reports(self.workspace_id, session_id)
+            if (
+                (session is not None and session.health is SessionHealth.QUARANTINED)
+                or has_closed_unknown
+                or candidates
+            )
+            else ()
+        )
+        quarantined = next(
+            (
+                prior
+                for prior in reversed(prior_reports)
+                if prior.status is RecoveryReportStatus.QUARANTINED
+            ),
+            None,
+        )
+        if session is not None and session.health is SessionHealth.QUARANTINED:
+            return quarantined, ()
+        if quarantined is not None:
+            return quarantined, ()
+        acknowledged = set()
+        if has_closed_unknown:
             acknowledged = {
                 item.tool_execution_id
-                for prior in self.journal.list_recovery_reports(self.workspace_id, session_id)
+                for prior in prior_reports
                 for item in prior.items
                 if item.resolution in {RecoveryResolution.ACKNOWLEDGE, RecoveryResolution.ABORT}
             }
-        executions = [
+        executions = tuple(
             item
             for item in candidates
             if item.state is not ToolExecutionState.CLOSED
@@ -225,7 +290,13 @@ class RecoveryService:
                 item.disposition is ToolExecutionDisposition.UNKNOWN
                 and item.tool_execution_id not in acknowledged
             )
-        ]
+        )
+        return None, executions
+
+    def discover(self, session_id: str, log: ConversationLog) -> RecoveryReport | None:
+        existing_or_quarantined, executions = self.inspect_candidates(session_id)
+        if existing_or_quarantined is not None:
+            return existing_or_quarantined
         if not executions:
             return None
         report_id = self.id_source.new_id(RECOVERY_REPORT_ID_PREFIX)
@@ -257,11 +328,11 @@ class RecoveryService:
         item_id: str | None,
         log: ConversationLog,
         now: datetime | None = None,
+        journal: RecoveryJournalPort | None = None,
     ) -> tuple[RecoveryReport, RecoveryReceipt, ConversationAppend | None]:
+        reader = journal or self.journal
         digest = decision_digest(report_id=report.report_id, item_id=item_id, resolution=resolution)
-        existing = self.journal.get_recovery_receipt(
-            self.workspace_id, report.session_id, command_id
-        )
+        existing = reader.get_recovery_receipt(self.workspace_id, report.session_id, command_id)
         if existing is not None:
             kind = "replay" if existing.request_digest == digest else "conflict"
             return report, existing.model_copy(update={"kind": kind}), None
@@ -283,7 +354,7 @@ class RecoveryService:
             planned = log.plan_recovery_close(
                 recovery_envelopes_for(log),
                 FinishReason.CANCELLED,
-                visual_refs_by_call=self._visuals_for_recovery(report, log),
+                visual_refs_by_call=self._visuals_for_recovery(report, log, journal=reader),
             )
         elif item_id is None and resolution is RecoveryResolution.QUARANTINE:
             updated = report.model_copy(update={"status": RecoveryReportStatus.QUARANTINED})
@@ -293,6 +364,19 @@ class RecoveryService:
             target = next((item for item in report.items if item.item_id == item_id), None)
             if target is None:
                 raise RecoveryDecisionError("recovery item is missing")
+            execution = None
+            if resolution in {RecoveryResolution.ACKNOWLEDGE, RecoveryResolution.ABORT}:
+                execution = reader.get_execution(self.workspace_id, target.tool_execution_id)
+                unresolved = [durable_call_id(cid) for cid in log.unresolved_call_ids]
+                if (
+                    execution is not None
+                    and unresolved
+                    and durable_call_id(execution.call_id) in set(unresolved[1:])
+                ):
+                    raise RecoveryDecisionError(
+                        "must resolve the earlier pending tool call first; refresh recovery status",
+                        application_code=ApplicationErrorCode.CONFLICT,
+                    )
             replaced = apply_item_resolution(target, resolution)
             items = tuple(replaced if item.item_id == item_id else item for item in report.items)
             if resolution is RecoveryResolution.QUARANTINE:
@@ -310,7 +394,6 @@ class RecoveryService:
                 updates["resolved_at"] = stamp
             updated = report.model_copy(update=updates)
             if resolution in {RecoveryResolution.ACKNOWLEDGE, RecoveryResolution.ABORT}:
-                execution = self.journal.get_execution(self.workspace_id, target.tool_execution_id)
                 call_ids = (execution.call_id,) if execution is not None else ()
                 envelopes = recovery_envelopes_for(log, call_ids)
                 reason = (
@@ -323,7 +406,7 @@ class RecoveryService:
                     planned = log.plan_recovery_close(
                         envelopes,
                         reason,
-                        visual_refs_by_call=self._visuals_for_recovery(report, log),
+                        visual_refs_by_call=self._visuals_for_recovery(report, log, journal=reader),
                     )
         receipt = RecoveryReceipt(
             session_id=report.session_id,
@@ -345,10 +428,11 @@ class RecoveryService:
         writer: DurableConversationWriter | None,
         close_all: bool,
         apply_log_projection: bool = True,
+        expected_report: RecoveryReport | None = None,
         finalize: Callable[[RecoveryJournalPort, RecoveryReport], None] | None = None,
     ) -> RecoveryReport:
         def work(txn: RecoveryJournalPort) -> RecoveryReport:
-            saved = txn.save_report(self.workspace_id, report)
+            saved = txn.save_report(self.workspace_id, report, expected_report=expected_report)
             txn.put_recovery_receipt(self.workspace_id, receipt)
             if receipt.resolution in {
                 RecoveryResolution.ACKNOWLEDGE,

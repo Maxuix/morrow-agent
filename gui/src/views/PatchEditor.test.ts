@@ -195,17 +195,14 @@ describe('diffSummaryLines', () => {
 })
 
 describe('patchResultMessage', () => {
-  it('names the continuation child and the superseded parent', () => {
+  it('explains that the new plan takes over the original run', () => {
     const message = patchResultMessage(makeApplyResult())
-    expect(message).toContain('wrun_child0')
-    expect(message).toContain('已创建并从 running 继续')
-    expect(message).toContain('superseded')
+    expect(message).toBe('原运行已被新计划接管，后续步骤继续执行。')
   })
 
   it('explains an empty execution set finishing the parent directly', () => {
     const message = patchResultMessage(makeApplyResult({ child_run: null }))
-    expect(message).toContain('执行集为空，父运行已直接收尾')
-    expect(message).toContain('superseded')
+    expect(message).toBe('没有剩余步骤，原运行已收尾。')
   })
 })
 
@@ -217,10 +214,9 @@ describe('patchApplyErrorMessage', () => {
     expect(patchApplyErrorMessage(compile)).toBe('compile failed')
   })
 
-  it('adds reopen guidance on a 409 stale-parent conflict', () => {
+  it('asks to reload on a 409 stale-parent conflict', () => {
     const stale = new ApiError(409, 'conflict', 'patch parent revision conflict')
-    expect(patchApplyErrorMessage(stale)).toContain('patch parent revision conflict')
-    expect(patchApplyErrorMessage(stale)).toContain('关闭并重新打开此流程')
+    expect(patchApplyErrorMessage(stale)).toBe('运行状态已更新，请重新读取基线。')
   })
 
   it('handles generic errors and unknown values', () => {

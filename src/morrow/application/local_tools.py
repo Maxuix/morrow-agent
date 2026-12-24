@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from morrow.application.artifacts import ArtifactService
+from morrow.application.tool_context_sources import artifact_sources, grep_sources, read_sources
 from morrow.core.artifacts import ARTIFACT_MAX_BYTES, ArtifactError, ArtifactErrorCode
 from morrow.core.capabilities import (
     OperationIntent,
@@ -17,7 +19,7 @@ from morrow.core.capabilities import (
     ToolCallContext,
     ToolHandlerOutcome,
 )
-from morrow.core.domain import ArtifactReference
+from morrow.core.domain import ArtifactReference, sha256_digest
 from morrow.core.execution import ToolExecutionDisposition, tool_declaration
 from morrow.core.local_tools import (
     WORKSPACE_MUTATION_PATH_PATTERN,
@@ -31,6 +33,7 @@ from morrow.core.local_tools import (
     WorkspaceMutationPath,
 )
 from morrow.core.models import ToolEffect
+from morrow.core.project_context import InstructionTarget
 from morrow.core.store import StorageError
 from morrow.runtime.policy import ToolApproval, ToolExecutionPolicy
 from morrow.runtime.tool_arguments import SCHEMA_DIALECT
@@ -158,6 +161,11 @@ def _simple_object_schema(
 READ_PROVIDER_SCHEMA = _simple_object_schema(
     {
         "path": {"type": "string", "description": "Path to the file to read"},
+        "start_byte": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Resume at next_start_byte in decoded UTF-8, excluding BOM. Omit offset.",
+        },
         "offset": {
             "type": "number",
             "description": "Line number to start reading from (1-indexed)",
@@ -263,6 +271,7 @@ class _CompatibilityArguments(BaseModel):
 
 class ReadArguments(_CompatibilityArguments):
     path: str
+    start_byte: int | None = None
     offset: int = 1
     limit: int = 400
 
@@ -442,12 +451,27 @@ def _intent(path: str, service: WorkspaceFileService, *, directory: bool) -> Ope
     )
 
 
+def _grep_context_paths(envelope: str) -> tuple[InstructionTarget, ...]:
+    """Only the built-in grep's bounded structured result can activate snippet scopes."""
+    payload = json.loads(envelope)
+    result = payload.get("result", {})
+    matches = result.get("matches", ()) if isinstance(result, dict) else ()
+    return tuple(
+        InstructionTarget(path=path)
+        for path in sorted(
+            {
+                match["path"]
+                for match in matches
+                if isinstance(match, dict) and isinstance(match.get("path"), str)
+            }
+        )
+    )
+
+
 def make_read_artifact_tool(artifacts: ArtifactService) -> RegisteredTool:
     async def handler(arguments: ReadArtifactArguments, context: ToolCallContext):
-        # ArtifactService shares the owner-thread SQLite handle with the foreground Session;
-        # keep its journal lookup/read on that thread rather than crossing into asyncio.to_thread.
-        metadata = artifacts.get(arguments.artifact_id)
-        if metadata is None or metadata.session_id != context.run.session_id:
+        metadata = await artifacts.for_session(context.run.session_id, arguments.artifact_id)
+        if metadata is None:
             raise ToolExecutionError(
                 ToolErrorCode.NOT_FOUND,
                 "Artifact 不存在、不可用或不属于当前会话",
@@ -461,7 +485,7 @@ def make_read_artifact_tool(artifacts: ArtifactService) -> RegisteredTool:
         lookbehind = min(3, requested_start)
         read_start = requested_start - lookbehind
         try:
-            result = artifacts.read(
+            result = await artifacts.read_async(
                 arguments.artifact_id,
                 max_bytes=min(ARTIFACT_MAX_BYTES, read_limit + lookbehind),
                 start_byte=read_start,
@@ -522,6 +546,7 @@ def make_read_artifact_tool(artifacts: ArtifactService) -> RegisteredTool:
         context_handler=handler,
         intent_resolver=resolve,
         recovery_declaration=tool_declaration("read_artifact"),
+        context_result_sources=artifact_sources,
     )
 
 
@@ -537,9 +562,12 @@ def make_mainstream_read_search_tools(
             result = await asyncio.to_thread(
                 files.read_file,
                 path,
+                start_byte=arguments.start_byte,
+                allow_partial_window=True,
                 start_line=max(1, arguments.offset),
                 line_count=_bounded(arguments.limit, minimum=1, maximum=PI_DEFAULT_MAX_LINES),
-                result_limit=context.result_limit,
+                # Reserve the enclosing {"ok":true,"result":...} as well.
+                result_limit=context.result_limit - len('{"ok":true,"result":}'),
                 max_bytes=context.truncation_max_bytes,
                 max_lines=context.truncation_max_lines,
             )
@@ -562,6 +590,10 @@ def make_mainstream_read_search_tools(
         context_handler=read_handler,
         intent_resolver=read_resolve,
         recovery_declaration=tool_declaration("read"),
+        context_result_sources=read_sources,
+        context_paths=lambda arguments, _: (
+            InstructionTarget(path=_model_path(arguments.path, files), kind="file"),
+        ),
     )
 
     async def ls_handler(arguments: LsArguments, context: ToolCallContext):
@@ -592,6 +624,9 @@ def make_mainstream_read_search_tools(
         context_handler=ls_handler,
         intent_resolver=ls_resolve,
         recovery_declaration=tool_declaration("ls"),
+        context_paths=lambda arguments, _: (
+            InstructionTarget(path=_model_path(arguments.path, files), kind="directory"),
+        ),
     )
 
     async def find_handler(arguments: FindArguments, context: ToolCallContext):
@@ -623,6 +658,9 @@ def make_mainstream_read_search_tools(
         context_handler=find_handler,
         intent_resolver=find_resolve,
         recovery_declaration=tool_declaration("find"),
+        context_paths=lambda arguments, _: (
+            InstructionTarget(path=_model_path(arguments.path, files), kind="directory"),
+        ),
     )
 
     async def grep_handler(arguments: GrepArguments, context: ToolCallContext):
@@ -662,6 +700,11 @@ def make_mainstream_read_search_tools(
         context_handler=grep_handler,
         intent_resolver=grep_resolve,
         recovery_declaration=tool_declaration("grep"),
+        context_result_paths=_grep_context_paths,
+        context_result_sources=grep_sources,
+        context_paths=lambda arguments, _: (
+            InstructionTarget(path=_model_path(arguments.path, files)),
+        ),
     )
     return read, ls, find, grep
 
@@ -690,7 +733,14 @@ def make_promote_sandbox_tool(
     ) -> OperationIntent:
         changes = selected(arguments, context)
         try:
-            plans = tuple(_promotion_plan(change, mutation, context.run) for change in changes)
+            if context.prepared_file_write is None:
+                plans = tuple(_promotion_plan(change, mutation, context.run) for change in changes)
+            else:
+                plans = mutation.cached_plans(context.run.run_id, context.call_id)
+                if not context.prepared_file_write or not plans or len(plans) != len(changes):
+                    raise LocalFileError("conflict", "沙箱变更计划已失效")
+                for plan in plans:
+                    mutation.revalidate(plan)
         except LocalFileError as exc:
             raise _tool_error(exc) from exc
         mutation.cache_plans(context.run.run_id, context.call_id, plans)
@@ -789,22 +839,25 @@ def make_promote_sandbox_tool(
 
 def _promotion_plan(change, mutation: WorkspaceMutationService, run):
     operation = change.operation
-    if operation == "created":
-        return mutation.preflight_write(
+    if operation in {"created", "modified"}:
+        if change.content is None:
+            raise LocalFileError("conflict", "沙箱文件正文缺失，无法推广")
+        content = change.content
+        if operation == "modified" and mutation.files.read_source_text(change.relative_path).bom:
+            content = content.removeprefix("\ufeff")
+        plan = mutation.preflight_write(
             change.relative_path,
-            content=change.content or "",
-            mode="create",
-            expected_sha256=None,
-            run=run,
-        )
-    if operation == "modified":
-        return mutation.preflight_write(
-            change.relative_path,
-            content=change.content or "",
-            mode="replace",
+            content=content,
+            mode="create" if operation == "created" else "replace",
             expected_sha256=change.expected_sha256,
             run=run,
         )
+        if (
+            len(plan.desired_raw) != change.after_size
+            or sha256_digest(plan.desired_raw) != change.after_sha256
+        ):
+            raise LocalFileError("conflict", "待写入字节与沙箱文件不一致")
+        return plan
     if operation == "deleted":
         return mutation.preflight_delete(
             change.relative_path,
@@ -925,7 +978,15 @@ def _mutation_tool(
 ) -> RegisteredTool:
     def resolve(arguments, context: ToolCallContext) -> OperationIntent:
         try:
-            plan = preflight(arguments, context)
+            if context.prepared_file_write is None:
+                plan = preflight(arguments, context)
+            else:
+                plan = mutation.cached_plan(context.run.run_id, context.call_id)
+                if not context.prepared_file_write or plan is None:
+                    # Repeat a failed preflight only to preserve the precise error code.
+                    preflight(arguments, context)
+                    raise LocalFileError("conflict", "未冻结可执行的文件计划，请重新提交")
+                mutation.revalidate(plan)
         except LocalFileError as exc:
             raise _tool_error(exc) from exc
         return _mutation_intent(plan, mutation, context)
@@ -956,6 +1017,9 @@ def _mutation_tool(
         context_handler=handler,
         intent_resolver=resolve,
         context_approval_preview=preview,
+        context_paths=lambda arguments, _: (
+            InstructionTarget(path=_model_path(arguments.path, mutation.files)),
+        ),
         context_cleanup=lambda context: mutation.discard_previews(
             context.run.run_id, context.call_id
         ),

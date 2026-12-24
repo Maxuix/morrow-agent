@@ -9,13 +9,10 @@ from pathlib import Path
 import typer
 from pydantic import ValidationError
 
-from morrow.adapters.state.extension_yaml import ExtensionYamlStore
-from morrow.adapters.state.journal import SqliteOperationalJournal
+from morrow.adapters.state.extension_yaml import ExtensionYamlError, ExtensionYamlStore
 from morrow.adapters.state.operational import OperationalStore
-from morrow.application.mcp.catalog import McpCatalogError, McpCatalogService
 from morrow.application.mcp.definitions import McpDefinitionError, McpDefinitionService
 from morrow.application.mcp.queries import McpQueries, McpQueryError, project_server
-from morrow.bootstrap import build_application
 from morrow.core.mcp import (
     McpApprovalMode,
     McpCwdPolicy,
@@ -27,11 +24,14 @@ from morrow.core.mcp import (
 )
 from morrow.core.models import ToolEffect
 from morrow.core.store import StorageError, StorageErrorCode, StoreOpenMode
+from morrow.interfaces.cli_support import build_cli_application
 
 mcp_app = typer.Typer(help="MCP Server desired state、Catalog 与安全映射管理。")
 
 
 def _open_journal(application):
+    from morrow.adapters.state.journal import SqliteOperationalJournal
+
     store = OperationalStore(application.data_root.root)
     try:
         handle = store.open(StoreOpenMode.READ_WRITE)
@@ -113,7 +113,7 @@ def mcp_add(
     visibility: str = typer.Option("none", "--visibility"),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     scope, scope_id = _scope(workspace)
     try:
         effects = _parse_pairs(tool_effect, label="--tool-effect")
@@ -146,11 +146,24 @@ def mcp_add(
             scope_id=scope_id,
             enabled=False,
         )
-        handle, _journal = _open_journal(application)
-        handle.close()
-        _definition_service(application, workspace).add(definition, scope=scope, scope_id=scope_id)
+        handle, journal = _open_journal(application)
+        try:
+            service = _definition_service(application, workspace)
+            change = service.prepare_add(definition, scope=scope, scope_id=scope_id)
+            service.invalidate_reused_catalog(journal, change)
+            service.apply_change(change)
+        finally:
+            handle.close()
+        if visibility != "read_write":
+            typer.echo("当前 stdio 不支持受限可见性，配置将保持停用。", err=True)
         typer.echo(f"已添加 MCP Server：{server_id}；enabled: false")
-    except (McpDefinitionError, StorageError, ValueError, typer.BadParameter) as exc:
+    except (
+        McpDefinitionError,
+        ExtensionYamlError,
+        StorageError,
+        ValueError,
+        typer.BadParameter,
+    ) as exc:
         _error(exc)
         raise typer.Exit(code=2) from None
 
@@ -159,6 +172,8 @@ def _query(
     application,
     workspace: str | None,
 ):
+    from morrow.adapters.state.journal import SqliteOperationalJournal
+
     scope, scope_id = _scope(workspace)
     definitions = _definition_service(application, workspace)
     if not definitions.list(scope, scope_id=scope_id):
@@ -183,7 +198,7 @@ def mcp_list(
     as_json: bool = typer.Option(False, "--json"),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     handle = None
     try:
         handle, queries, scope, scope_id = _query(application, workspace)
@@ -211,7 +226,7 @@ def _show_command(
     as_json: bool,
     state_root: Path | None,
 ) -> None:
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     handle = None
     try:
         handle, queries, scope, scope_id = _query(application, workspace)
@@ -262,7 +277,7 @@ def _mutate(
     state_root: Path | None,
     catalog: object | None = None,
 ) -> None:
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     handle = None
     try:
         scope, scope_id = _scope(workspace)
@@ -317,12 +332,15 @@ def mcp_refresh(
     as_json: bool = typer.Option(False, "--json"),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
+    from morrow.application.mcp.catalog import McpCatalogError, McpCatalogService
+
+    application = build_cli_application(state_root=state_root)
     handle = None
     try:
         scope, scope_id = _scope(workspace)
         handle, journal = _open_journal(application)
         service = _definition_service(application, workspace)
+        document_revision = service.load(scope, scope_id=scope_id).revision
         definition = service.show(server_id, scope, scope_id=scope_id)
         previous = journal.get_mcp_catalog(scope, server_id, scope_id=scope_id)
         catalog = asyncio.run(
@@ -330,8 +348,13 @@ def mcp_refresh(
                 workspace_root=directory.resolve(), credential_store=application.credentials
             ).refresh(definition, previous=previous)
         )
-        journal.put_mcp_server(definition, catalog=catalog)
+        if not service.commit_refresh(
+            journal, definition, previous, catalog, document_revision=document_revision
+        ):
+            raise McpDefinitionError("configuration_changed", "目录或配置已变化，请重新刷新")
         _emit(project_server(definition, catalog), as_json=as_json)
+        if catalog.status.value != "ready":
+            raise typer.Exit(code=2)
     except (McpCatalogError, McpDefinitionError, StorageError, ValueError) as exc:
         _error(exc)
         raise typer.Exit(code=2) from None

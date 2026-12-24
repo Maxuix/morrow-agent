@@ -21,6 +21,7 @@ export interface InspectorBodyProps {
   /** The one session-scoped activity stream owned by ChatWorkspace. */
   activityStore?: ActivityStore | null
   runs?: WorkflowRunProjection[]
+  composerRunIds?: ReadonlySet<string>
   showRun?: boolean
   onPreferRun?: (preferRun: boolean) => void
   onReturnToRoot?: (() => void) | null
@@ -35,6 +36,10 @@ export interface InspectorBodyProps {
   inspectorStore?: InspectorStore
   /** 草稿离开保护：注册到导航 store 的 guard 栈，覆盖切会话/切页面/刷新。 */
   registerGuard?: (guard: DirtyGuard) => () => void
+  /** 会话内最新持久证据版本号，用于驱动在途/后台失效与同步重查。 */
+  evidenceVersion?: string
+  /** 点击“返回最新证据”时的复位代次，用于清理旧选区与预览状态。 */
+  evidenceEpoch?: number
 }
 
 export type InspectorBodyExtras = Omit<InspectorBodyProps, 'target' | 'active'>

@@ -16,6 +16,8 @@ from morrow.core.capabilities import (
 )
 from morrow.core.compaction import CompactionEntry, CompactionSummary
 from morrow.core.context import ContextCheckpoint, RunContextProjection
+from morrow.core.context_manifest import ScopedContextState
+from morrow.core.context_sources import ToolContextRecord
 from morrow.core.domain import SessionHealth, SessionLifecycle
 from morrow.core.execution import (
     DurableApproval,
@@ -29,6 +31,7 @@ from morrow.core.models import (
     FinishReason,
     ModelRef,
     ModelUsage,
+    OutputLimitCause,
     Profile,
     StatePresence,
     ToolDefinition,
@@ -163,11 +166,23 @@ class DurableRunCoordinator(SessionCommitter, Protocol):
     ) -> DurableToolExecution: ...
 
     def cancel_execution_before_handler(
-        self, execution: DurableToolExecution, *, now: datetime | None = None
+        self,
+        execution: DurableToolExecution,
+        *,
+        now: datetime | None = None,
+        preserve_approval: bool = False,
     ) -> DurableToolExecution: ...
 
     def assert_handler_may_enter(
         self, execution: DurableToolExecution, *, now: datetime | None = None
+    ) -> DurableToolExecution: ...
+
+    def fail_execution_before_handler(
+        self,
+        execution: DurableToolExecution,
+        result: ToolExecutionOutcome,
+        *,
+        now: datetime | None = None,
     ) -> DurableToolExecution: ...
 
     def record_handler_completed(
@@ -201,6 +216,8 @@ class DurableRunCoordinator(SessionCommitter, Protocol):
     def synchronize_task_projection(self, task_run_id: str | None) -> None: ...
 
     def persist_compaction_entry(self, entry: CompactionEntry) -> None: ...
+
+    def collect_compaction_evidence(self, session: Session, through_sequence: int): ...
 
 
 @dataclass
@@ -241,6 +258,10 @@ class Session:
     skill_context_projection: SkillContextProjection | None = None
     # Fresh prompt bodies remain in memory until the matching AgentRun is admitted.
     pending_prompt_projection: PromptProjection | None = None
+    project_context: ScopedContextState | None = None
+    workspace_tool_gate: object | None = None
+    tool_context_records: tuple[ToolContextRecord, ...] = ()
+    omitted_tool_context_records: int = 0
     # Compaction is a model-context projection; ConversationLog remains authoritative and is not
     # rewritten when these fields advance.
     compaction_entries: tuple[CompactionEntry, ...] = ()
@@ -294,12 +315,14 @@ class Session:
         *,
         interrupted_call_ids: tuple[str, ...] = (),
         stop_code: AgentStopCode | None = None,
+        output_limit_cause: OutputLimitCause | None = None,
     ) -> None:
         self.commit_append(
             self.log.plan_finish_turn(
                 reason,
                 interrupted_call_ids=interrupted_call_ids,
                 stop_code=stop_code,
+                output_limit_cause=output_limit_cause,
                 turn_id=(
                     self.durable_runtime.current_turn_id
                     if self.durable_runtime is not None
@@ -371,6 +394,9 @@ class Session:
         self.run_context_projection = None
         self.skill_context_projection = None
         self.pending_prompt_projection = None
+        self.project_context = None
+        self.tool_context_records = ()
+        self.omitted_tool_context_records = 0
         self.compaction_entries = ()
         self.compaction_boundary_sequence = 0
         self.compaction_summary = None

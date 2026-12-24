@@ -360,6 +360,7 @@ def _configuration_tool_error(error: Exception) -> ToolExecutionError:
         ConfigurationReadOnlyError,
         ConfigurationStateError,
         ConfigurationValidationError,
+        ProfilePublicationError,
     )
 
     if isinstance(error, ConfigurationValidationError):
@@ -370,6 +371,8 @@ def _configuration_tool_error(error: Exception) -> ToolExecutionError:
         return ToolExecutionError(ToolErrorCode.EXECUTION_FAILED, "配置版本冲突")
     if isinstance(error, ConfigurationReadOnlyError):
         return ToolExecutionError(ToolErrorCode.EXECUTION_FAILED, "配置当前不可写")
+    if isinstance(error, ProfilePublicationError):
+        return ToolExecutionError(ToolErrorCode.EXECUTION_FAILED, str(error))
     if isinstance(error, ConfigurationStateError):
         return ToolExecutionError(ToolErrorCode.EXECUTION_FAILED, "配置状态操作失败")
     return ToolExecutionError(ToolErrorCode.EXECUTION_FAILED, "配置操作失败")

@@ -33,11 +33,50 @@ class InteractionJournal:
             )
         )
 
+    def display_binding(self, workspace_id, session_id, interaction_id, record_id):
+        """Bind a timeline entry to the exact source record, including fork ancestors."""
+        return self.backend.read_one(
+            "SELECT i.client_message_id,i.turn_id,i.agent_run_id,t.task_run_id "
+            "FROM chat_interactions i LEFT JOIN turns t ON t.turn_id=i.turn_id "
+            "WHERE i.workspace_id=? AND i.session_id=? AND i.interaction_id=? "
+            "AND i.user_record_id=?",
+            (workspace_id, session_id, interaction_id, record_id),
+        )
+
     def pending(self, workspace_id, session_id):
         return tuple(
             _entry(row)
             for row in self.backend.read_all(
                 f"SELECT {_COLUMNS} FROM chat_interactions WHERE workspace_id=? AND session_id=? AND status IN ('queued','blocked') ORDER BY position LIMIT 128",
+                (workspace_id, session_id),
+            )
+        )
+
+    def pending_workspace_count(self, workspace_id: str) -> int:
+        row = self.backend.read_one(
+            "SELECT COUNT(*) FROM chat_interactions ci "
+            "JOIN sessions s ON s.workspace_id = ci.workspace_id AND s.session_id = ci.session_id "
+            "WHERE ci.workspace_id=? AND s.lifecycle!='deleted' AND ci.status IN ('queued','blocked')",
+            (workspace_id,),
+        )
+        return int(row[0]) if row is not None else 0
+
+    def has_pending_workspace(self, workspace_id: str) -> bool:
+        row = self.backend.read_one(
+            "SELECT 1 FROM chat_interactions ci "
+            "JOIN sessions s ON s.workspace_id = ci.workspace_id AND s.session_id = ci.session_id "
+            "WHERE ci.workspace_id=? AND s.lifecycle!='deleted' AND ci.status IN ('queued','blocked') LIMIT 1",
+            (workspace_id,),
+        )
+        return row is not None
+
+    def unsettled_workflows(self, workspace_id, session_id):
+        return tuple(
+            _entry(row)
+            for row in self.backend.read_all(
+                f"SELECT {_COLUMNS} FROM chat_interactions "
+                "WHERE workspace_id=? AND session_id=? AND status IN ('queued','consumed') "
+                "AND json_extract(request_json,'$.intent')='explicit_workflow' ORDER BY position",
                 (workspace_id, session_id),
             )
         )
@@ -83,9 +122,18 @@ class InteractionJournal:
 
         def work():
             self.backend.executor().execute(
-                "UPDATE chat_interactions SET status=?,reason=?,revision=revision+1 WHERE interaction_id=?",
-                (status.value, reason, entry["interaction_id"]),
+                "UPDATE chat_interactions SET status=?,reason=?,revision=revision+1 WHERE interaction_id=? "
+                "AND status NOT IN ('settled','withdrawn') AND revision=?",
+                (status.value, reason, entry["interaction_id"], entry["revision"]),
             )
+
+        self.backend.transact(work)
+
+    def block_and_pause(self, entry, reason):
+        def work():
+            if entry["status"] == "queued" and entry["turn_id"] is None:
+                self.update(entry, status="blocked", reason=reason)
+            self._set_control(entry["session_id"], True)
 
         self.backend.transact(work)
 
@@ -151,6 +199,15 @@ class InteractionJournal:
             ),
         )
 
+    def by_agent_run(self, workspace_id, session_id, agent_run_id):
+        return _entry(
+            self.backend.read_one(
+                f"SELECT {_COLUMNS} FROM chat_interactions "
+                "WHERE workspace_id=? AND session_id=? AND agent_run_id=?",
+                (workspace_id, session_id, agent_run_id),
+            )
+        )
+
     def by_turn(self, workspace_id, turn_id):
         return _entry(
             self.backend.read_one(
@@ -183,13 +240,26 @@ class InteractionJournal:
         )
         return row[0] if row else None
 
-    def latest(self, workspace_id, session_id):
-        return _entry(
-            self.backend.read_one(
-                f"SELECT {_COLUMNS} FROM chat_interactions WHERE workspace_id=? AND session_id=? ORDER BY position DESC LIMIT 1",
-                (workspace_id, session_id),
-            )
+    def unfinished_chat_run(self, workspace_id, session_id):
+        # Later queued or withdrawn inputs do not own the interrupted turn,
+        # and an explicitly aborted/terminated turn (terminal record present,
+        # finish_reason != 'interrupted') is no longer resumable even without
+        # terminal_metrics_json.
+        rows = self.backend.read_all(
+            f"SELECT {_COLUMNS} FROM chat_interactions WHERE workspace_id=? AND session_id=? "
+            "AND status IN ('consumed','blocked') AND agent_run_id IS NOT NULL "
+            "AND EXISTS (SELECT 1 FROM agent_runs r WHERE r.agent_run_id=chat_interactions.agent_run_id "
+            "AND r.session_id=chat_interactions.session_id AND r.terminal_metrics_json IS NULL) "
+            "ORDER BY position DESC",
+            (workspace_id, session_id),
         )
+        for row in rows:
+            entry = _entry(row)
+            reason = self.terminal_reason(entry)
+            if reason is not None and reason != "interrupted":
+                continue
+            return entry["agent_run_id"]
+        return None
 
     def rebind_run(self, entry, agent_run_id):
         self.backend.transact(

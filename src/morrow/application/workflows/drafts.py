@@ -4,12 +4,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from morrow.application.api_context import request_digest
 from morrow.application.workflows.compiler import (
     CompileDiagnostic,
     DiagnosticSeverity,
     WorkflowCompilationError,
 )
+from morrow.core.application import (
+    ApplicationCommandDisposition,
+    ApplicationCommandReceipt,
+    ApplicationError,
+    ApplicationErrorCode,
+)
 from morrow.core.execution import StaleRowVersionError
+from morrow.core.workflows.definitions import WorkflowRevision
 from morrow.core.workflows.drafts import (
     WorkflowDraft,
     WorkflowDraftDiagnostic,
@@ -21,7 +29,8 @@ from morrow.core.workflows.drafts import (
 @dataclass(frozen=True)
 class WorkflowDraftFreeze:
     draft: WorkflowDraft
-    revision: object
+    revision: WorkflowRevision
+    receipt: ApplicationCommandReceipt
 
 
 class WorkflowDraftService:
@@ -56,6 +65,8 @@ class WorkflowDraftService:
         draft_id: str | None = None,
         planner=None,
     ) -> WorkflowDraftView:
+        if source.workflow_definition_id.startswith("task_"):
+            raise ValueError("the task_ Workflow definition prefix is reserved")
         document = self.management.workflow_sources.load(self.workspace_id)
         if document.revision != expected_source_revision:
             raise StaleRowVersionError("stale Workflow source document revision")
@@ -110,18 +121,17 @@ class WorkflowDraftService:
     def list(self, *, limit: int = 100, after: str | None = None) -> tuple[WorkflowDraftView, ...]:
         if type(limit) is not int or limit < 1 or limit > 100:
             raise ValueError("Workflow Draft limit must be between 1 and 100")
-        return tuple(
-            self._view(value)
-            for value in self.journal.workflows.draft_page(
-                self.workspace_id, after=after, limit=limit
-            )
-        )
+        drafts = self.journal.workflows.draft_page(self.workspace_id, after=after, limit=limit)
+        if not drafts:
+            return ()
+        return self._views(drafts)
 
     def update(self, draft_id: str, source, *, expected_row_version: int) -> WorkflowDraftView:
         self._require_template_draft(draft_id)
         current = self.journal.workflows.get_draft(self.workspace_id, draft_id)
         if (
             current is not None
+            and current.status in {WorkflowDraftStatus.INVALID, WorkflowDraftStatus.VALID}
             and current.row_version == expected_row_version + 1
             and current.source == source
         ):
@@ -189,42 +199,32 @@ class WorkflowDraftService:
         command_id: str,
     ) -> WorkflowDraftFreeze:
         self._require_template_draft(draft_id)
-        current = self.journal.workflows.get_draft(self.workspace_id, draft_id)
-        if current is None:
-            raise ValueError("Workflow Draft is missing")
-        if current.status is WorkflowDraftStatus.FROZEN:
-            revision = self.journal.workflows.get_revision(
-                self.workspace_id, current.frozen_workflow_revision_id
-            )
-            if revision is None:
-                raise ValueError("frozen Workflow Draft Revision is missing")
-            return WorkflowDraftFreeze(current, revision)
-        current = self._require_mutable(draft_id, expected_row_version)
-        publication_receipt = self.journal.workflows.publication(self.workspace_id, command_id)
-        if publication_receipt is not None:
-            revision = self.journal.workflows.get_revision(
-                self.workspace_id, publication_receipt[1]
-            )
-            if revision is None or (
-                revision.workflow_definition_id,
-                revision.source_hash,
-            ) != (
-                current.source.workflow_definition_id,
-                current.source_hash,
-            ):
-                raise ValueError("Workflow Draft publication receipt mismatch")
-            frozen = current.model_copy(
-                update={
-                    "status": WorkflowDraftStatus.FROZEN,
-                    "frozen_workflow_revision_id": revision.workflow_revision_id,
-                    "row_version": current.row_version + 1,
-                    "updated_at": self.journal.now(),
-                }
-            )
-            stored = self.journal.workflows.save_draft(
-                frozen, expected_row_version=expected_row_version
-            )
-            return WorkflowDraftFreeze(stored, revision)
+        operation = "workflow_draft_freeze"
+        command = ApplicationCommandReceipt(
+            command_id=command_id,
+            workspace_id=self.workspace_id,
+            operation=operation,
+            request_digest=request_digest(
+                operation, {"draft_id": draft_id, "expected_row_version": expected_row_version}
+            ),
+            result_kind="workflow_draft",
+            result_id=draft_id,
+        )
+
+        def inspect(txn):
+            current = txn.workflows.get_draft(self.workspace_id, draft_id)
+            if current is None:
+                raise ValueError("Workflow Draft is missing")
+            replay = self._freeze_replay(current, expected_row_version, command)
+            if replay is not None:
+                return current, replay
+            return self._require_mutable(draft_id, expected_row_version), None
+
+        current, replay = self.journal.transact(inspect)
+        if replay is not None:
+            return replay
+        if current.source.workflow_definition_id.startswith("task_"):
+            raise ValueError("the task_ Workflow definition prefix is reserved")
 
         result, diagnostics = self._validate(current.source)
         if result.candidate is None or self._has_errors(diagnostics):
@@ -241,59 +241,126 @@ class WorkflowDraftService:
             )
             raise WorkflowCompilationError(errors)
 
-        head = self.journal.workflows.get_head(
-            self.workspace_id, current.source.workflow_definition_id
+        self._require_freeze_head(current)
+
+        # YAML is an independently committed CAS. An interrupted invocation can
+        # adopt identical durable content on retry; divergent content is an OCC conflict.
+        def write_source(txn):
+            latest = txn.workflows.get_draft(self.workspace_id, draft_id)
+            replayed = self._freeze_replay(latest, expected_row_version, command)
+            if replayed is not None:
+                return replayed
+            if latest != current:
+                raise StaleRowVersionError("Workflow Draft changed during freeze")
+            self._require_freeze_head(current)
+            document = self.management.workflow_sources.load(self.workspace_id)
+            existing = next(
+                (
+                    item
+                    for item in document.definitions
+                    if item.workflow_definition_id == current.source.workflow_definition_id
+                ),
+                None,
+            )
+            if existing is None or existing.content_hash != current.source_hash:
+                existing_hash = existing.content_hash if existing is not None else None
+                if existing_hash != current.base_definition_source_hash:
+                    raise StaleRowVersionError("stale Workflow definition source")
+                write = (
+                    self.management.create_workflow_source
+                    if existing is None
+                    else self.management.update_workflow_source
+                )
+                write(current.source, expected_source_revision=document.revision)
+
+        replayed = self.journal.transact_once(write_source)
+        if replayed is not None:
+            return replayed
+
+        def commit(txn):
+            latest = txn.workflows.get_draft(self.workspace_id, draft_id)
+            replay = self._freeze_replay(latest, expected_row_version, command)
+            if replay is not None:
+                return replay
+            if latest != current:
+                raise StaleRowVersionError("Workflow Draft changed during freeze")
+            self._require_freeze_head(current)
+            written = self.management.workflow_sources.load_definition(
+                self.workspace_id, current.source.workflow_definition_id
+            )
+            if written.source_hash != current.source_hash:
+                raise StaleRowVersionError("Workflow definition changed during freeze")
+            publication = self.management.workflow_publication.publish(
+                current.source,
+                source_revision=written.source_revision,
+                expected_head_revision=current.base_head_row_version,
+                command_id=command_id,
+                active_model=self.management.active_model,
+            )
+            return self._commit_frozen(
+                current, publication.revision, command, diagnostics=diagnostics
+            )
+
+        return self.journal.transact(commit)
+
+    def _freeze_replay(self, current, expected_row_version, command):
+        recorded = self.journal.get_application_command_receipt(
+            self.workspace_id, command.command_id
         )
-        current_head_version = head.row_version if head else 0
-        if current_head_version != current.base_head_row_version and publication_receipt is None:
+        if recorded is not None and (
+            recorded.operation,
+            recorded.request_digest,
+            recorded.result_id,
+        ) != (command.operation, command.request_digest, command.result_id):
+            raise ApplicationError(
+                ApplicationErrorCode.CONFLICT, "command ID was reused with a different request"
+            )
+        receipt = self.journal.workflows.publication(self.workspace_id, command.command_id)
+        if current.status is not WorkflowDraftStatus.FROZEN:
+            if receipt is None and recorded is None:
+                return None
+            raise ApplicationError(ApplicationErrorCode.CONFLICT, "Workflow Draft is not frozen")
+        if expected_row_version != current.row_version - 1:
+            raise StaleRowVersionError("stale Workflow Draft row version")
+        if receipt is None or receipt[1] != current.frozen_workflow_revision_id:
+            raise StaleRowVersionError("Workflow Draft was frozen by a different command")
+        if recorded is None:
+            raise ApplicationError(ApplicationErrorCode.NEEDS_RECOVERY, "Missing freeze receipt")
+        revision = self.journal.workflows.get_revision(self.workspace_id, receipt[1])
+        if revision is None or (revision.workflow_definition_id, revision.source_hash) != (
+            current.source.workflow_definition_id,
+            current.source_hash,
+        ):
+            raise ValueError("Workflow Draft publication receipt mismatch")
+        return WorkflowDraftFreeze(
+            current,
+            revision,
+            recorded.model_copy(update={"disposition": ApplicationCommandDisposition.REPLAY}),
+        )
+
+    def _require_freeze_head(self, draft):
+        head = self.journal.workflows.get_head(
+            self.workspace_id, draft.source.workflow_definition_id
+        )
+        if (head.row_version if head else 0) != draft.base_head_row_version:
             raise StaleRowVersionError("stale Workflow head row version")
 
-        document = self.management.workflow_sources.load(self.workspace_id)
-        desired = {item.workflow_definition_id: item for item in document.definitions}
-        existing = desired.get(current.source.workflow_definition_id)
-        existing_hash = existing.content_hash if existing is not None else None
-        if existing != current.source:
-            if existing_hash != current.base_definition_source_hash:
-                raise StaleRowVersionError("stale Workflow definition source")
-            if existing is None:
-                written = self.management.create_workflow_source(
-                    current.source,
-                    expected_source_revision=document.revision,
-                )
-            else:
-                written = self.management.update_workflow_source(
-                    current.source,
-                    expected_source_revision=document.revision,
-                )
-            document = document.model_copy(update={"revision": written.source_revision})
-
-        publication = self.management.workflow_publication.publish(
-            current.source,
-            source_revision=document.revision,
-            expected_head_revision=current.base_head_row_version,
-            command_id=command_id,
-            active_model=self.management.active_model,
-        )
+    def _commit_frozen(self, current, revision, command, *, diagnostics):
         frozen = current.model_copy(
             update={
                 "status": WorkflowDraftStatus.FROZEN,
                 "diagnostics": diagnostics,
-                "frozen_workflow_revision_id": publication.revision.workflow_revision_id,
+                "frozen_workflow_revision_id": revision.workflow_revision_id,
                 "row_version": current.row_version + 1,
                 "updated_at": self.journal.now(),
             }
         )
-        stored = self.journal.workflows.save_draft(
-            frozen, expected_row_version=expected_row_version
-        )
-        return WorkflowDraftFreeze(stored, publication.revision)
+        stored = self.journal.workflows.save_draft(frozen, expected_row_version=current.row_version)
+        receipt = self.journal.put_application_command_receipt_in_txn(self.workspace_id, command)
+        return WorkflowDraftFreeze(stored, revision, receipt)
 
     def _require_template_draft(self, draft_id):
-        row = self.journal._backend.read_one(
-            "SELECT 1 FROM workflow_planning_bindings WHERE workspace_id=? AND current_draft_id=?",
-            (self.workspace_id, draft_id),
-        )
-        if row:
+        if self.journal.workflows.drafts.is_plan(self.workspace_id, draft_id):
             raise ValueError("task plans require the Session-scoped planning commands")
 
     def _require_mutable(self, draft_id: str, expected_row_version: int) -> WorkflowDraft:
@@ -307,7 +374,7 @@ class WorkflowDraftService:
         return current
 
     def validate(self, source):
-        """Read-only Compiler and live admission diagnostics, shared with GraphPlanner."""
+        """Read-only Compiler and live admission diagnostics, shared with plan draft generation."""
         return self._validate(source)
 
     def _validate(self, source):
@@ -386,22 +453,30 @@ class WorkflowDraftService:
         return any(item.severity == "error" for item in diagnostics)
 
     def _view(self, draft: WorkflowDraft) -> WorkflowDraftView:
-        stale = []
-        head = self.journal.workflows.get_head(
-            self.workspace_id, draft.source.workflow_definition_id
-        )
-        if (head.row_version if head else 0) != draft.base_head_row_version:
-            stale.append("workflow_head_changed")
+        return self._views((draft,))[0]
+
+    def _views(self, drafts):
+        heads, versions = self.journal.workflows.drafts.page_heads(self.workspace_id, drafts)
         document = self.management.workflow_sources.load(self.workspace_id)
         desired = {item.workflow_definition_id: item for item in document.definitions}
+        return tuple(self._project(d, heads, versions, desired) for d in drafts)
+
+    @staticmethod
+    def _project(draft, heads, versions, desired):
+        stale = []
+        head = heads.get(draft.source.workflow_definition_id)
+        if draft.frozen_workflow_revision_id:
+            changed = head is None or head.workflow_revision_id != draft.frozen_workflow_revision_id
+        else:
+            changed = (head.row_version if head else 0) != draft.base_head_row_version
+        if changed:
+            stale.append("workflow_head_changed")
         existing = desired.get(draft.source.workflow_definition_id)
         existing_hash = existing.content_hash if existing is not None else None
         if existing_hash != draft.base_definition_source_hash and existing != draft.source:
             stale.append("workflow_source_changed")
         for node in draft.source.nodes:
-            head = self.journal.agent_definitions.get_head(
-                self.workspace_id, node.agent_definition_ref.definition_id
-            )
-            if head is not None and head.version_id != node.agent_definition_ref.version_id:
+            ref = node.agent_definition_ref
+            if ref.definition_id in versions and versions[ref.definition_id] != ref.version_id:
                 stale.append(f"agent_head_changed:{node.node_id}")
         return WorkflowDraftView(draft=draft, stale_reasons=tuple(sorted(set(stale))))

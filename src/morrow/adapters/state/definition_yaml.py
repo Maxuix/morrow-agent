@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import yaml
 
 from morrow.adapters.state.extension_yaml import (
+    MAX_EXTENSION_YAML_BYTES,
     ExtensionYamlConflict,
     ExtensionYamlError,
     ExtensionYamlStore,
@@ -72,6 +73,10 @@ class AgentDefinitionYamlStore(ExtensionYamlStore):
                 definitions=document.definitions,
             )
             raw = yaml.safe_dump(candidate.model_dump(mode="json"), allow_unicode=True).encode()
+            if len(raw) > MAX_EXTENSION_YAML_BYTES:
+                raise ExtensionYamlError(
+                    "definition_too_large", "Desired definitions exceed the byte budget"
+                )
             path.parent.mkdir(parents=True, exist_ok=True)
             if path.exists():
                 self._backup(path)

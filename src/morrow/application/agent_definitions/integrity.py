@@ -66,9 +66,12 @@ def verify_definition_rows(executor):
             ):
                 raise ValueError("revocation mismatch")
         workflow_agent_runs = {
-            agent_run_id
-            for (agent_run_id,) in rows(
-                "SELECT agent_run_id FROM workflow_node_runs WHERE agent_run_id IS NOT NULL"
+            (agent_run_id, workspace_id, leaf_session_id)
+            for agent_run_id, workspace_id, leaf_session_id in rows(
+                "SELECT agent_run_id, workspace_id, leaf_session_id FROM workflow_node_runs "
+                "WHERE agent_run_id IS NOT NULL "
+                "UNION SELECT agent_run_id, workspace_id, leaf_session_id "
+                "FROM workflow_node_segments WHERE agent_run_id IS NOT NULL"
             )
         }
         for agent_run_id, ws, session_id, body in rows(
@@ -83,7 +86,7 @@ def verify_definition_rows(executor):
             frozen_cap = snapshot.get("max_agent_generation_requests")
             declared_cap = value.source.max_agent_generation_requests
             workflow_cap_matches = (
-                agent_run_id in workflow_agent_runs
+                (agent_run_id, ws, session_id) in workflow_agent_runs
                 and isinstance(frozen_cap, int)
                 and not isinstance(frozen_cap, bool)
                 and frozen_cap > 0

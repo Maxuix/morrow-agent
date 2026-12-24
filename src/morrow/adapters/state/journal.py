@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from typing import Any
 
 from morrow.adapters.state.agent_definition_journal import SqliteAgentDefinitionJournal
 from morrow.adapters.state.application_journal import SqliteApplicationJournal
@@ -24,14 +27,23 @@ from morrow.adapters.state.permission_journal import SqliteRunPermissionJournal
 from morrow.adapters.state.preference_journal import SqlitePreferenceJournal
 from morrow.adapters.state.recovery_journal import SqliteRecoveryJournal
 from morrow.adapters.state.runtime_control_journal import SqliteRuntimeControlJournal
+from morrow.adapters.state.session_metadata import (
+    DEFAULT_SESSION_TITLE,
+    INVALID_SESSION_METADATA_SQL,
+    MAX_SESSION_PAGE_SIZE,
+    SessionMetadataJournal,
+    invalid_session_metadata,
+)
 from morrow.adapters.state.skill_journal import SqliteSkillJournal
 from morrow.adapters.state.task_journal import SqliteTaskJournal
 from morrow.adapters.state.tool_journal import SqliteToolJournal
 from morrow.adapters.state.transaction import SqliteJournalBackend
 from morrow.adapters.state.workflow_journal import SqliteWorkflowJournal
-from morrow.adapters.state.workflow_ownership import require_user_task
+from morrow.adapters.state.workflow_ownership import VISIBLE_SESSION_SQL, require_user_task
 from morrow.core.application import (
     ApplicationCommandReceipt,
+    ApplicationError,
+    ApplicationErrorCode,
     ApplicationEvent,
 )
 from morrow.core.artifacts import (
@@ -118,6 +130,20 @@ _SESSION_COLUMNS = (
     "conversation_position, parent_session_id, parent_cut_record_id, parent_cut_position, "
     "parent_checkpoint_id, fork_reason, created_at_unix, updated_at_unix"
 )
+_DIRECTORY_DIGEST_BATCH_SIZE = 500
+_SAFE_METADATA_SQL = "CASE WHEN json_valid(s.metadata_json) THEN s.metadata_json END"
+_PINNED_SQL = f"COALESCE(json_extract({_SAFE_METADATA_SQL},'$.pinned'),0)"
+_SEARCH_MATCH_SQL = (
+    f"AND instr(lower(COALESCE(NULLIF(json_extract({_SAFE_METADATA_SQL},'$.title'),''),?) "
+    "|| ' ' || s.session_id),lower(?))>0 "
+)
+_SEARCH_ORDER_SQL = f"ORDER BY {_PINNED_SQL} DESC,s.updated_at_unix DESC,s.session_id ASC"
+
+
+def _update_digest_token(digest: Any, value: str) -> None:
+    encoded = value.encode("utf-8")
+    digest.update(f"{len(encoded)}:".encode("ascii"))
+    digest.update(encoded)
 
 
 def _unix(value: datetime) -> int:
@@ -139,12 +165,12 @@ class SqliteOperationalJournal:
         id_source=None,
     ) -> None:
         self._backend = SqliteJournalBackend(session, clock=clock)
+        from morrow.adapters.state.accounting_journal import SqliteAccountingJournal
         from morrow.adapters.state.attachment_journal import AttachmentJournal
 
         self.attachments = AttachmentJournal(self._backend)
         from morrow.adapters.state.workspace_change_journal import WorkspaceChangeJournal
 
-        self.workspace_changes = WorkspaceChangeJournal(self._backend, self)
         self._recovery_journal = SqliteRecoveryJournal(
             self._backend,
             session_exists=lambda workspace_id, session_id: (
@@ -224,19 +250,28 @@ class SqliteOperationalJournal:
             get_agent_run=self.get_agent_run,
             get_permission_snapshot=self.get_permission_snapshot,
         )
+        self.accounting = SqliteAccountingJournal(
+            self._backend,
+            tasks=self._task_journal,
+            runs=self._permission_journal,
+            observations=self._observability_journal,
+            workflows=self.workflows,
+        )
+        self.workspace_changes = WorkspaceChangeJournal(
+            self._backend,
+            replace_artifact_refs=self._artifact_journal.replace_references,
+        )
         self._runtime_control_journal = SqliteRuntimeControlJournal(self._backend)
         self._node_steer_journal = SqliteNodeSteerJournal(self._backend)
         from morrow.adapters.state.interaction_journal import InteractionJournal
 
         self.interactions = InteractionJournal(self._backend)
-        from morrow.adapters.state.control_receipt_journal import ControlReceiptJournal
+        from morrow.adapters.state.workflow_operation_journal import WorkflowOperationJournal
 
-        self.control_receipts = ControlReceiptJournal(self._backend)
+        self.workflow_operations = WorkflowOperationJournal(self._backend)
         from morrow.adapters.state.chat_timeline_journal import ChatTimelineJournal
 
         self.chat_timeline = ChatTimelineJournal(self._backend, self.get_session)
-        from morrow.adapters.state.session_metadata import SessionMetadataJournal
-
         self.session_metadata = SessionMetadataJournal(self._backend, self.get_session)
         from morrow.adapters.state.chat_settings import ChatSettingsJournal
 
@@ -309,18 +344,63 @@ class SqliteOperationalJournal:
     def get_node_steer(self, workspace_id: str, session_id: str, client_message_id: str):
         return self._node_steer_journal.get(workspace_id, session_id, client_message_id)
 
-    def peek_pending_node_steer(self, workspace_id: str, session_id: str):
-        return self._node_steer_journal.peek_pending(workspace_id, session_id)
+    def pending_node_steers(self, workspace_id, session_id, **scope):
+        return self._node_steer_journal.pending_batch(workspace_id, session_id, **scope)
 
-    def consume_node_steer(
-        self, workspace_id: str, session_id: str, client_message_id: str, *, consumed_at
+    def peek_pending_node_steer(
+        self,
+        workspace_id: str,
+        session_id: str,
+        *,
+        workflow_run_id: str | None = None,
+        node_run_id: str | None = None,
+        graph_revision_id: str | None = None,
     ):
-        return self._node_steer_journal.consume(
-            workspace_id, session_id, client_message_id, consumed_at=consumed_at
+        return self._node_steer_journal.peek_pending(
+            workspace_id,
+            session_id,
+            workflow_run_id=workflow_run_id,
+            node_run_id=node_run_id,
+            graph_revision_id=graph_revision_id,
         )
 
-    def expire_node_steers(self, workspace_id: str, session_id: str) -> int:
-        return self._node_steer_journal.expire_pending(workspace_id, session_id)
+    def consume_node_steer(
+        self,
+        workspace_id: str,
+        session_id: str,
+        client_message_id: str,
+        *,
+        consumed_at,
+        workflow_run_id: str | None = None,
+        node_run_id: str | None = None,
+        graph_revision_id: str | None = None,
+    ):
+        return self._node_steer_journal.consume(
+            workspace_id,
+            session_id,
+            client_message_id,
+            consumed_at=consumed_at,
+            workflow_run_id=workflow_run_id,
+            node_run_id=node_run_id,
+            graph_revision_id=graph_revision_id,
+        )
+
+    def expire_node_steers(
+        self,
+        workspace_id: str,
+        session_id: str,
+        *,
+        workflow_run_id: str | None = None,
+        node_run_id: str | None = None,
+        graph_revision_id: str | None = None,
+    ) -> int:
+        return self._node_steer_journal.expire_pending(
+            workspace_id,
+            session_id,
+            workflow_run_id=workflow_run_id,
+            node_run_id=node_run_id,
+            graph_revision_id=graph_revision_id,
+        )
 
     def consume_runtime_control(
         self,
@@ -510,6 +590,9 @@ class SqliteOperationalJournal:
 
     def transact[T](self, work: Callable[[SqliteOperationalJournal], T]) -> T:
         return self._backend.transact(lambda: work(self))
+
+    def read_snapshot[T](self, work: Callable[[SqliteOperationalJournal], T]) -> T:
+        return self._backend.read_snapshot(lambda: work(self))
 
     def transact_once[T](self, work: Callable[[SqliteOperationalJournal], T]) -> T:
         """Run a non-replayable journal transaction for filesystem-coupled maintenance."""
@@ -845,9 +928,16 @@ class SqliteOperationalJournal:
         *,
         limit: int = 100,
         revision: int | None = None,
+        latest: bool = False,
+        before_revision: int | None = None,
     ) -> tuple[ProjectKnowledgeRevision, ...]:
         return self._learning_memory_journal.list_project_knowledge_revisions(
-            workspace_id, knowledge_id, limit=limit, revision=revision
+            workspace_id,
+            knowledge_id,
+            limit=limit,
+            revision=revision,
+            latest=latest,
+            before_revision=before_revision,
         )
 
     def put_project_knowledge_revision(
@@ -992,6 +1082,7 @@ class SqliteOperationalJournal:
         *,
         skill_id=None,
         version_id=None,
+        version_scope: str | None = None,
         agent_run_id=None,
         limit=100,
         offset=0,
@@ -1000,6 +1091,7 @@ class SqliteOperationalJournal:
             workspace_id,
             skill_id=skill_id,
             version_id=version_id,
+            version_scope=version_scope,
             agent_run_id=agent_run_id,
             limit=limit,
             offset=offset,
@@ -1159,27 +1251,240 @@ class SqliteOperationalJournal:
             return None
         return _session_from_row(row)
 
+    def is_user_session(self, workspace_id: str, session_id: str) -> bool:
+        scope = VISIBLE_SESSION_SQL.format(alias="sessions")
+        return (
+            self._backend.read_one(
+                "SELECT 1 FROM sessions WHERE workspace_id=? AND session_id=? " + scope,
+                (workspace_id, session_id),
+            )
+            is not None
+        )
+
     def list_sessions(
         self, workspace_id: str, *, include_execution: bool = True
     ) -> tuple[DurableSession, ...]:
-        scope = (
-            ""
-            if include_execution
-            else (
-                "AND NOT (EXISTS (SELECT 1 FROM task_runs wt WHERE wt.workspace_id=sessions.workspace_id "
-                "AND wt.session_id=sessions.session_id AND wt.purpose='workflow_node') "
-                "AND NOT EXISTS (SELECT 1 FROM task_runs ut WHERE ut.workspace_id=sessions.workspace_id "
-                "AND ut.session_id=sessions.session_id AND ut.purpose='user')) "
-            )
-        )
-        rows = self._read_all(
-            f"SELECT {_SESSION_COLUMNS} FROM sessions "
-            "WHERE workspace_id = ? AND lifecycle != 'deleted' "
-            + scope
-            + "ORDER BY created_at_unix ASC, session_id ASC",
-            (workspace_id,),
-        )
+        rows = self._list_session_rows(workspace_id, include_execution=include_execution)
         return tuple(_session_from_row(row) for row in rows)
+
+    def list_session_page(
+        self, workspace_id: str, *, offset: int, limit: int, include_execution: bool
+    ) -> tuple[tuple[DurableSession, ...], str | None]:
+        rows = self._list_session_rows(
+            workspace_id, include_execution=include_execution, offset=offset, limit=limit + 1
+        )
+        cursor = str(offset + limit) if len(rows) > limit else None
+        return tuple(_session_from_row(row) for row in rows[:limit]), cursor
+
+    def _list_session_rows(
+        self, workspace_id, *, include_execution, offset=0, limit=-1, with_metadata=False
+    ):
+        # The ordinary APIs accept any nonnegative Python integer as an offset.
+        if offset > 2**63 - 1:
+            return ()
+        scope = "" if include_execution else VISIBLE_SESSION_SQL.format(alias="sessions")
+        columns = _SESSION_COLUMNS + (", metadata_json" if with_metadata else "")
+        return self._read_all(
+            f"SELECT {columns} FROM sessions "
+            "WHERE workspace_id=? AND lifecycle!='deleted' "
+            + scope
+            + "ORDER BY created_at_unix ASC, session_id ASC LIMIT ? OFFSET ?",
+            (workspace_id, limit, offset),
+        )
+
+    def session_directory_page(
+        self, workspace_id, *, offset, limit, include_execution, search=None, archived=False
+    ):
+        """Fetch the workspace directory page with raw display metadata."""
+        if search is None:
+            rows = self._list_session_rows(
+                workspace_id,
+                include_execution=include_execution,
+                offset=offset,
+                limit=limit + 1,
+                with_metadata=True,
+            )
+        else:
+            rows = self._search_session_rows(
+                workspace_id, search, archived, offset, limit, include_execution
+            )
+        cursor = str(offset + limit) if len(rows) > limit else None
+        return tuple((_session_from_row(row[:-1]), row[-1]) for row in rows[:limit]), cursor
+
+    def _validate_search_scope(
+        self, workspace_id: str, *, archived: bool, include_execution: bool
+    ) -> tuple[str, tuple[object, ...]]:
+        scope = "" if include_execution else VISIBLE_SESSION_SQL.format(alias="s")
+        where = "WHERE s.workspace_id=? AND s.lifecycle=? " + scope
+        parameters: tuple[object, ...] = (workspace_id, "archived" if archived else "active")
+        # Validate the full visible search scope before matching or sorting.
+        # The caller reads this preflight and the page in one snapshot.
+        if self._read_one(
+            "SELECT 1 FROM sessions s " + where + f"AND ({INVALID_SESSION_METADATA_SQL}) LIMIT 1",
+            parameters,
+        ):
+            raise invalid_session_metadata()
+        return where, parameters
+
+    def _search_session_rows(self, workspace_id, text, archived, offset, limit, include_execution):
+        if len(text) > 120 or not 0 <= offset <= 1000000 or not 1 <= limit <= MAX_SESSION_PAGE_SIZE:
+            raise ApplicationError(ApplicationErrorCode.INVALID, "Invalid Session search")
+        where, parameters = self._validate_search_scope(
+            workspace_id, archived=archived, include_execution=include_execution
+        )
+        return self._read_all(
+            f"SELECT {_SESSION_COLUMNS}, metadata_json FROM sessions s "
+            + where
+            + _SEARCH_MATCH_SQL
+            + _SEARCH_ORDER_SQL
+            + " LIMIT ? OFFSET ?",
+            (*parameters, DEFAULT_SESSION_TITLE, text, limit + 1, offset),
+        )
+
+    def session_directory_order_digest(
+        self,
+        workspace_id: str,
+        *,
+        search: str | None = None,
+        archived: bool = False,
+        include_execution: bool = False,
+    ) -> str:
+        """Stream ordered matching session IDs in bounded batches to compute a SHA-256 digest."""
+        if search is not None and len(search) > 120:
+            raise ApplicationError(ApplicationErrorCode.INVALID, "Invalid Session search")
+        mode = "list" if search is None else "search"
+        if search is None:
+            scope = "" if include_execution else VISIBLE_SESSION_SQL.format(alias="sessions")
+            sql = (
+                "SELECT session_id FROM sessions "
+                "WHERE workspace_id=? AND lifecycle!='deleted' "
+                + scope
+                + "ORDER BY created_at_unix ASC, session_id ASC"
+            )
+            parameters: tuple[object, ...] = (workspace_id,)
+        else:
+            where, scope_params = self._validate_search_scope(
+                workspace_id, archived=archived, include_execution=include_execution
+            )
+            sql = (
+                "SELECT s.session_id FROM sessions s "
+                + where
+                + _SEARCH_MATCH_SQL
+                + _SEARCH_ORDER_SQL
+            )
+            parameters = (*scope_params, DEFAULT_SESSION_TITLE, search)
+
+        digest = hashlib.sha256()
+        for token in (
+            "v1",
+            mode,
+            workspace_id,
+            search or "",
+            "1" if archived else "0",
+            "1" if include_execution else "0",
+            "rows",
+        ):
+            _update_digest_token(digest, token)
+
+        def consume(batch: Sequence[tuple[object, ...]]) -> None:
+            for row in batch:
+                _update_digest_token(digest, str(row[0]))
+
+        self._backend.executor().consume_batches(
+            sql,
+            parameters,
+            batch_size=_DIRECTORY_DIGEST_BATCH_SIZE,
+            consume=consume,
+        )
+        return digest.hexdigest()
+
+    def locate_session_in_directory(
+        self,
+        workspace_id: str,
+        session_id: str,
+        *,
+        search: str = "",
+        archived: bool = False,
+        include_execution: bool = False,
+        window_size: int = MAX_SESSION_PAGE_SIZE,
+    ) -> dict[str, Any]:
+        """Locate one session's exact directory rank and window within a read snapshot."""
+        if len(search) > 120 or not 1 <= window_size <= MAX_SESSION_PAGE_SIZE:
+            raise ApplicationError(ApplicationErrorCode.INVALID, "Invalid Session locate query")
+        row = self._read_one(
+            f"SELECT {_SESSION_COLUMNS}, metadata_json, updated_at_unix "
+            "FROM sessions WHERE session_id = ? AND workspace_id = ?",
+            (session_id, workspace_id),
+        )
+        if row is None:
+            raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Session is missing")
+        session = _session_from_row(row[:-2])
+        if session.lifecycle is SessionLifecycle.DELETED:
+            raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Session is missing")
+        decoded_metadata = self.session_metadata.decode(row[-2])
+        target_updated_unix = int(row[-1])
+        is_user_session = self.is_user_session(workspace_id, session_id)
+
+        conflicting_filters: list[str] = []
+        session_is_archived = session.lifecycle is SessionLifecycle.ARCHIVED
+        if session_is_archived != archived:
+            conflicting_filters.append("archived")
+        if not is_user_session and not include_execution:
+            conflicting_filters.append("include_execution")
+        if search and search.lower() not in f"{decoded_metadata['title']} {session_id}".lower():
+            conflicting_filters.append("search")
+
+        target_archived = session_is_archived
+        target_include_execution = True if not is_user_session else include_execution
+        target_search = "" if "search" in conflicting_filters else search
+
+        where, scope_params = self._validate_search_scope(
+            workspace_id,
+            archived=target_archived,
+            include_execution=target_include_execution,
+        )
+        target_pinned = 1 if decoded_metadata["pinned"] else 0
+        rank_sql = (
+            "SELECT COUNT(*) FROM sessions s "
+            + where
+            + _SEARCH_MATCH_SQL
+            + f"AND ({_PINNED_SQL} > ? OR ({_PINNED_SQL} = ? AND ("
+            "s.updated_at_unix > ? OR (s.updated_at_unix = ? AND s.session_id < ?))))"
+        )
+        rank_params = (
+            *scope_params,
+            DEFAULT_SESSION_TITLE,
+            target_search,
+            target_pinned,
+            target_pinned,
+            target_updated_unix,
+            target_updated_unix,
+            session_id,
+        )
+        count_row = self._read_one(rank_sql, rank_params)
+        index = int(count_row[0]) if count_row is not None else 0
+        window_offset = (index // window_size) * window_size
+        window_index = index % window_size
+        order_digest = (
+            self.session_directory_order_digest(
+                workspace_id,
+                search=target_search,
+                archived=target_archived,
+                include_execution=target_include_execution,
+            )
+            if window_offset > 0
+            else None
+        )
+        return {
+            "session": session,
+            "metadata": decoded_metadata,
+            "matches_filter": len(conflicting_filters) == 0,
+            "conflicting_filters": conflicting_filters,
+            "index": index,
+            "window_offset": window_offset,
+            "window_index": window_index,
+            "order_digest": order_digest,
+        }
 
     def list_workspace_ids(self) -> tuple[str, ...]:
         rows = self._read_all(
@@ -1303,6 +1608,11 @@ class SqliteOperationalJournal:
     def get_task_run(self, workspace_id: str, task_run_id: str) -> DurableTaskRun | None:
         return self._task_journal.get(workspace_id, task_run_id)
 
+    def task_runs_for_ids(
+        self, workspace_id: str, task_run_ids: set[str]
+    ) -> dict[str, DurableTaskRun]:
+        return self._task_journal.for_ids(workspace_id, task_run_ids)
+
     def has_open_turn_submission(self, workspace_id: str, session_id: str) -> bool:
         """Durable open-Turn fact: an accepted submission receipt was never closed."""
 
@@ -1330,20 +1640,33 @@ class SqliteOperationalJournal:
             is not None
         )
 
+    def nonterminal_agent_sessions(self, workspace_id: str, session_ids: set[str]) -> set[str]:
+        if not session_ids:
+            return set()
+        rows = self._read_all(
+            "SELECT DISTINCT r.session_id FROM agent_runs r "
+            "JOIN sessions s ON s.session_id=r.session_id "
+            "WHERE s.workspace_id=? AND r.terminal_metrics_json IS NULL "
+            "AND r.session_id IN (SELECT value FROM json_each(?))",
+            (workspace_id, json.dumps(sorted(session_ids))),
+        )
+        return {row[0] for row in rows}
+
+    def pending_approval_sessions(self, workspace_id: str, session_ids: set[str]) -> set[str]:
+        return self._tool_journal.pending_approval_sessions(workspace_id, session_ids)
+
     def count_workflow_agent_requests(self, workspace_id: str, workflow_run_id: str) -> int:
         """Durable purpose=agent admissions across every NodeRun of one WorkflowRun.
 
-        Joins through execution segments, not ``node_runs.agent_run_id``: that
-        column keeps the node's FIRST agent run, so continuation agent runs'
-        requests would vanish from the count and a continuation would
-        effectively reset the budget ledger.
+        Count every execution segment, including continuations.
         """
 
         row = self._read_one(
             "SELECT COUNT(*) FROM agent_run_model_requests r "
-            "JOIN workflow_node_segments s ON r.agent_run_id = s.agent_run_id "
-            "WHERE s.workflow_run_id=? AND r.purpose='agent'",
-            (workflow_run_id,),
+            "WHERE r.workspace_id=? AND r.purpose='agent' AND r.agent_run_id IN ("
+            "SELECT s.agent_run_id FROM workflow_node_segments s "
+            "WHERE s.workspace_id=? AND s.workflow_run_id=? AND s.agent_run_id IS NOT NULL)",
+            (workspace_id, workspace_id, workflow_run_id),
         )
         return int(row[0]) if row else 0
 
@@ -1352,31 +1675,30 @@ class SqliteOperationalJournal:
 
         row = self._read_one(
             "SELECT COUNT(*) FROM agent_run_model_requests r "
-            "JOIN workflow_node_segments s ON r.agent_run_id = s.agent_run_id "
-            "WHERE s.node_run_id=? AND r.purpose='agent'",
-            (node_run_id,),
+            "WHERE r.workspace_id=? AND r.purpose='agent' AND r.agent_run_id IN ("
+            "SELECT s.agent_run_id FROM workflow_node_segments s "
+            "WHERE s.workspace_id=? AND s.node_run_id=? AND s.agent_run_id IS NOT NULL)",
+            (workspace_id, workspace_id, node_run_id),
         )
         return int(row[0]) if row else 0
+
+    def node_agent_request_counts(self, workspace_id: str, workflow_run_id: str) -> dict[str, int]:
+        return dict(
+            self._read_all(
+                "SELECT a.node_run_id, count(*) FROM agent_run_model_requests r "
+                "JOIN workflow_node_segments a USING(workspace_id,agent_run_id) "
+                "WHERE r.workspace_id=? AND a.workflow_run_id=? AND r.purpose='agent' "
+                "GROUP BY a.node_run_id",
+                (workspace_id, workflow_run_id),
+            )
+        )
 
     def count_lineage_agent_requests(
         self, workspace_id: str, lineage_budget_root_run_id: str
     ) -> int:
-        """Durable purpose=agent admissions across one whole continuation lineage.
-
-        Stage 8 continuation children share their root's budget; an initial run
-        is its own root, so this equals the single-run count until then. The
-        segment join keeps every continuation execution in the ledger — the
-        budget a continuation faces is the accumulated one, never a reset.
-        """
-
-        row = self._read_one(
-            "SELECT COUNT(*) FROM agent_run_model_requests r "
-            "JOIN workflow_node_segments s ON r.agent_run_id = s.agent_run_id "
-            "JOIN workflow_runs wr ON s.workflow_run_id = wr.workflow_run_id "
-            "WHERE wr.lineage_budget_root_run_id=? AND r.purpose='agent'",
-            (lineage_budget_root_run_id,),
+        return self._observability_journal.count_lineage_agent_requests(
+            workspace_id, lineage_budget_root_run_id
         )
-        return int(row[0]) if row else 0
 
     def require_user_task(self, workspace_id, task_run_id):
         task = self.get_task_run(workspace_id, task_run_id)
@@ -1403,11 +1725,14 @@ class SqliteOperationalJournal:
                 raise ValueError("Workflow leaf requires a fresh standalone Session")
             self.create_session(session)
             result = self._task_journal._create(workspace_id, task, make_current=True)
-            self._backend.executor().execute(
+            rows = self._backend.executor().execute(
                 "UPDATE workflow_node_runs SET leaf_session_id=?, leaf_task_run_id=? "
-                "WHERE node_run_id=? AND leaf_session_id IS NULL AND leaf_task_run_id IS NULL",
-                (session.session_id, task.task_run_id, node_run_id),
+                "WHERE workspace_id=? AND node_run_id=? AND status='queued' "
+                "AND leaf_session_id IS NULL AND leaf_task_run_id IS NULL RETURNING node_run_id",
+                (session.session_id, task.task_run_id, workspace_id, node_run_id),
             )
+            if rows != ((node_run_id,),):
+                raise ValueError("Workflow leaf is already bound or unavailable")
             return result
 
         return self.transact(work)
@@ -1443,6 +1768,15 @@ class SqliteOperationalJournal:
             raise ValueError("Workflow Turn does not match its owned leaf")
         return self._conversation_journal._create_turn(workspace_id, turn)
 
+    def create_workflow_continuation_turn(self, workspace_id, node_run_id, turn):
+        node = self.workflows.get_node(workspace_id, node_run_id)
+        if node is None or (node.conversation_session_id, node.leaf_task_run_id) != (
+            turn.session_id,
+            turn.task_run_id,
+        ):
+            raise ValueError("Workflow continuation Turn does not match the node's task")
+        return self._conversation_journal._create_turn(workspace_id, turn)
+
     def transition_workflow_task(self, workspace_id, workflow_run_id, task_run_id, **kwargs):
         run = self.workflows.get_run(workspace_id, workflow_run_id)
         task = self.get_task_run(workspace_id, task_run_id)
@@ -1466,6 +1800,17 @@ class SqliteOperationalJournal:
 
     def list_task_runs(self, workspace_id: str, session_id: str) -> tuple[DurableTaskRun, ...]:
         return self._task_journal.list(workspace_id, session_id)
+
+    def acceptance_candidates(self, workspace_id: str, session_id: str, *, returned=False):
+        return self._task_journal.acceptance_candidates(workspace_id, session_id, returned=returned)
+
+    def default_evidence_task(
+        self, workspace_id: str, session_id: str, current_task_id: str | None
+    ):
+        return self._task_journal.default_evidence_task(workspace_id, session_id, current_task_id)
+
+    def latest_isolated_root_task(self, workspace_id: str, origin_session_id: str):
+        return self._task_journal.latest_isolated_root_task(workspace_id, origin_session_id)
 
     def create_task_run(
         self, workspace_id: str, task: DurableTaskRun, *, make_current: bool = False
@@ -1505,6 +1850,23 @@ class SqliteOperationalJournal:
     def list_task_outcomes(self, workspace_id: str, task_run_id: str) -> tuple[TaskOutcome, ...]:
         return self._task_journal.list_outcomes(workspace_id, task_run_id)
 
+    def workflow_task_outcome(
+        self, workspace_id, task_run_id, workflow_run_id
+    ) -> TaskOutcome | None:
+        row = self._read_one(
+            "SELECT payload_json FROM task_outcomes o "
+            "WHERE workspace_id=? AND task_run_id=? AND EXISTS ("
+            "SELECT 1 FROM json_each(o.payload_json,'$.evidence_refs') AS evidence "
+            "WHERE json_extract(evidence.value,'$.kind')='workflow_run' "
+            "AND json_extract(evidence.value,'$.reference_id')=?) "
+            "ORDER BY version DESC LIMIT 1",
+            (workspace_id, task_run_id, workflow_run_id),
+        )
+        return TaskOutcome.model_validate_json(row[0]) if row is not None else None
+
+    def latest_task_outcome(self, workspace_id: str, task_run_id: str) -> TaskOutcome | None:
+        return self._task_journal.latest_outcome(workspace_id, task_run_id)
+
     def reserve_artifact(self, workspace_id: str, metadata: ArtifactMetadata) -> ArtifactMetadata:
         """Reserve metadata before any managed file is published."""
 
@@ -1512,6 +1874,16 @@ class SqliteOperationalJournal:
 
     def get_artifact(self, workspace_id: str, artifact_id: str) -> ArtifactMetadata | None:
         return self._artifact_journal.get(workspace_id, artifact_id)
+
+    def get_artifacts(self, workspace_id: str, artifact_ids) -> dict[str, ArtifactMetadata]:
+        return self._artifact_journal.get_many(workspace_id, artifact_ids)
+
+    def artifact_is_registered(self, artifact_id: str) -> bool:
+        """Check the global Artifact ID before deleting an unregistered shared blob."""
+        return (
+            self._read_one("SELECT 1 FROM artifacts WHERE artifact_id=?", (artifact_id,))
+            is not None
+        )
 
     def list_artifacts(
         self,
@@ -1538,6 +1910,15 @@ class SqliteOperationalJournal:
     def artifact_bytes_for_task(self, workspace_id: str, task_run_id: str) -> int:
         return self._artifact_journal.bytes_for_task(workspace_id, task_run_id)
 
+    def workspace_snapshot_bytes(self, workspace_id):
+        return self._artifact_journal.snapshot_bytes(workspace_id)
+
+    def expired_workspace_snapshots(self, workspace_id, at):
+        return self._artifact_journal.expired_snapshots(workspace_id, at)
+
+    def workspace_snapshot_can_expire(self, workspace_id, artifact_id, at):
+        return self._artifact_journal.snapshot_can_expire(workspace_id, artifact_id, at)
+
     def list_artifact_references(
         self, workspace_id: str, artifact_id: str | None = None
     ) -> tuple[tuple[str, str, str, str], ...]:
@@ -1551,6 +1932,7 @@ class SqliteOperationalJournal:
         owner_id: str,
         references: tuple[ArtifactReference, ...],
         created_at: datetime,
+        previous_references: tuple[ArtifactReference, ...] | None = None,
     ) -> None:
         self._artifact_journal.replace_references(
             workspace_id,
@@ -1558,6 +1940,7 @@ class SqliteOperationalJournal:
             owner_id=owner_id,
             references=references,
             created_at=created_at,
+            previous_references=previous_references,
         )
 
     def get_task_command_receipt(
@@ -1592,6 +1975,9 @@ class SqliteOperationalJournal:
         self, workspace_id: str, command_id: str
     ) -> ApplicationCommandReceipt | None:
         return self._application_journal.get_receipt(workspace_id, command_id)
+
+    def has_foreign_application_command_receipt(self, workspace_id: str, command_id: str) -> bool:
+        return self._application_journal.has_foreign_receipt(workspace_id, command_id)
 
     def put_application_command_receipt(
         self, workspace_id: str, receipt: ApplicationCommandReceipt
@@ -1732,6 +2118,9 @@ class SqliteOperationalJournal:
     def admit_model_request(self, workspace_id: str, **kwargs):
         return self._observability_journal.admit_model_request(workspace_id, **kwargs)
 
+    def verify_context_history(self, workspace_id: str, agent_run_id: str) -> None:
+        self._observability_journal.verify_context_history(workspace_id, agent_run_id)
+
     def settle_model_request(self, workspace_id: str, model_request_id: str, **kwargs):
         return self._observability_journal.settle_model_request(
             workspace_id, model_request_id, **kwargs
@@ -1746,8 +2135,24 @@ class SqliteOperationalJournal:
     def list_model_requests(self, workspace_id: str, agent_run_id: str):
         return self._observability_journal.list_model_requests(workspace_id, agent_run_id)
 
+    def context_run_summaries(self, workspace_id, session_id, task_run_id, workflow_ids):
+        return self._permission_journal.context_run_summaries(
+            workspace_id, session_id, task_run_id, workflow_ids
+        )
+
+    def recent_model_requests(self, workspace_id: str, agent_run_id: str, limit: int):
+        return self._observability_journal.recent_model_requests(workspace_id, agent_run_id, limit)
+
     def get_agent_run_terminal_metrics(self, workspace_id: str, agent_run_id: str):
         return self._observability_journal.get_terminal_metrics(workspace_id, agent_run_id)
+
+    def turn_completion_times(
+        self, workspace_id: str, turn_ids: Sequence[str]
+    ) -> dict[str, datetime]:
+        return self._observability_journal.turn_completion_times(workspace_id, turn_ids)
+
+    def available_agent_usage(self, workspace_id: str, agent_run_ids) -> set[str]:
+        return self._observability_journal.available_usage(workspace_id, agent_run_ids)
 
     def get_agent_run_observation(self, workspace_id: str, agent_run_id: str):
         return self._observability_journal.get_agent_run_observation(workspace_id, agent_run_id)
@@ -1798,6 +2203,15 @@ class SqliteOperationalJournal:
         self, workspace_id: str, session_id: str
     ) -> tuple[DurableConversationRecord, ...]:
         return self._conversation_journal.load_records(workspace_id, session_id)
+
+    def turn_stopped_for_budget(self, workspace_id, session_id, turn_id):
+        return self._conversation_journal.turn_stopped_for_budget(workspace_id, session_id, turn_id)
+
+    def get_conversation_record(self, workspace_id, session_id, record_id):
+        return self._conversation_journal.get_record(workspace_id, session_id, record_id)
+
+    def recent_user_record_ids(self, workspace_id, session_id, *, limit):
+        return self._conversation_journal.recent_user_record_ids(workspace_id, session_id, limit)
 
     def load_effective_records(
         self, workspace_id: str, session_id: str
@@ -1869,6 +2283,12 @@ class SqliteOperationalJournal:
         self, workspace_id: str, *, agent_run_id: str
     ) -> tuple[DurableToolExecution, ...]:
         return self._tool_journal.list_executions(workspace_id, agent_run_id=agent_run_id)
+
+    def awaiting_approval_runs(self, workspace_id, agent_run_ids):
+        return self._tool_journal.awaiting_approval_runs(workspace_id, agent_run_ids)
+
+    def pending_approval_entries(self, workspace_id):
+        return self._tool_journal.pending_approval_entries(workspace_id)
 
     def list_executions_for_grant(
         self, workspace_id: str, grant_id: str
@@ -1992,8 +2412,16 @@ class SqliteOperationalJournal:
     ) -> tuple[RecoveryReport, ...]:
         return self._recovery_journal.list_recovery_reports(workspace_id, session_id)
 
-    def save_report(self, workspace_id: str, report: RecoveryReport) -> RecoveryReport:
-        return self._recovery_journal.save_report(workspace_id, report)
+    def save_report(
+        self,
+        workspace_id: str,
+        report: RecoveryReport,
+        *,
+        expected_report: RecoveryReport | None = None,
+    ) -> RecoveryReport:
+        return self._recovery_journal.save_report(
+            workspace_id, report, expected_report=expected_report
+        )
 
     def get_recovery_receipt(
         self, workspace_id: str, session_id: str, command_id: str

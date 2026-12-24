@@ -1,3 +1,4 @@
+import { composerCommands } from './lib/composerCommands'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { ChatComposer, charHintRemaining, commandMenuVisible, insertFileReference, resolveCommand, shouldSend, type ChatCommand } from './ChatComposer'
@@ -5,8 +6,6 @@ import {
   agentSelectionLabel,
   blockerText,
   canStartPlan,
-  controlReceiptLabel,
-  isPureContinueCommand,
   latestOperation,
   nodeParents,
   planningDiagnosticText,
@@ -20,8 +19,8 @@ import {
 import type { TaskPlanControlState, TaskPlanControlWire, TaskPlanViewWire } from '../api/types'
 
 const commands: ChatCommand[] = [
-  { name: '/workflow', label: '生成当前任务计划' },
-  { name: '/plan', label: '别名' },
+  { name: '/workflow', acceptsArguments: true, label: '生成当前任务计划' },
+  { name: '/plan', acceptsArguments: true, label: '别名' },
   { name: '/accept', label: '接受', disabled: true },
 ]
 
@@ -31,6 +30,12 @@ describe('Chat command dispatch', () => {
     expect(resolveCommand('/workflow', commands)).toEqual({ command: commands[0], fullText: '/workflow' })
     expect(resolveCommand('/plan 实现计算器', commands)).toEqual({ command: commands[1], fullText: '/plan 实现计算器' })
     expect(resolveCommand('/workflow    多行\n继续', commands)?.fullText).toBe('/workflow    多行\n继续')
+  })
+
+  it('requires exact subcommands when the base command has no free-text argument', () => {
+    const taskCommands = [{name:'/task', label:'任务'}, {name:'/task show', label:'查看任务'}]
+    expect(resolveCommand('/task show', taskCommands)?.command.name).toBe('/task show')
+    expect(resolveCommand('/task unknown', taskCommands)).toBeNull()
   })
 
   it('never triggers inside quotes, code blocks, paths or non-command text', () => {
@@ -212,28 +217,6 @@ function view(overrides: Partial<TaskPlanViewWire> = {}): TaskPlanViewWire {
   }
 }
 
-describe('chat queue continuation routing', () => {
-  it('accepts only pure continue words', () => {
-    for (const text of ['继续', 'continue', '继续执行', '接着吧', '  Resume ']) {
-      expect(isPureContinueCommand(text)).toBe(true)
-    }
-    for (const text of ['不要继续', '继续但修改第二步', '继续吗？', '文档里写 continue', '如果完成再继续']) {
-      expect(isPureContinueCommand(text)).toBe(false)
-    }
-  })
-})
-
-describe('control receipt labels', () => {
-  it('names the server acceptance outcome without guessing', () => {
-    expect(controlReceiptLabel({status: 'accepted'})).toContain('已接纳')
-    expect(controlReceiptLabel({status: 'executed'})).toBe('已执行')
-    expect(controlReceiptLabel({status: 'acknowledged', message: '当前运行正在执行，无需恢复。'})).toContain('无需恢复')
-    expect(controlReceiptLabel({status: 'needs_choice', message: '修复计划已就绪'})).toContain('修复计划已就绪')
-    expect(controlReceiptLabel({status: 'unresolved', message: '没有可恢复的运行'})).toContain('没有可恢复的运行')
-    expect(controlReceiptLabel({status: 'failed', error_code: 'stale'})).toBe('处理失败 · stale')
-  })
-})
-
 describe('task-plan phases', () => {
   it('treats a missing binding as idle', () => {
     expect(taskPlanPhase(null)).toBe('idle')
@@ -256,8 +239,6 @@ describe('task-plan phases', () => {
         usage: {
           attempts: 2,
           total_tokens: null,
-          cost_amount_minor: null,
-          cost_currency: null,
           availability: 'unavailable',
         },
       }),
@@ -348,4 +329,20 @@ describe('task-plan phases', () => {
     expect(canStartPlan({ ...base, unsaved: true })).toBe(false)
     expect(canStartPlan({ ...base, connected: false })).toBe(false)
   })
+})
+
+it('shares one menu across drafts and sessions and gates session-only actions', () => {
+  const options = { planning: true, routing: true, locked: false }
+  const draft = composerCommands({...options, draft: true})
+  const session = composerCommands({...options, draft: false})
+  expect(draft.map(item => item.name)).toEqual(session.map(item => item.name))
+  expect(new Set(draft.map(item => item.name)).size).toBe(draft.length)
+  for (const name of ['/tools', '/skills', '/mcp', '/workflows', '/use-workflow', '/plan 目标', '/workflow 目标']) {
+    for (const list of [draft, session]) expect(resolveCommand(name, list)?.fullText).toBe(name)
+  }
+  expect(resolveCommand('/status', draft)).toBeNull()
+  expect(resolveCommand('/status', session)).toBeTruthy()
+  expect(resolveCommand('/learn accept', draft)).toBeNull()
+  expect(resolveCommand('/learn status', draft)).toBeTruthy()
+  expect(draft.filter(item => item.disabled).every(item => item.disabledReason)).toBe(true)
 })

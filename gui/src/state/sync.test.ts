@@ -9,7 +9,8 @@ import type {
   TaskRunWire,
   WorkflowRunWire,
 } from '../api/types'
-import { SyncStore } from './sync'
+import { SidebarStore } from './sidebar'
+import { SyncStore, type SyncStoreOptions } from './sync'
 import type { Sleep, WebSocketFactory, WebSocketLike } from './sync'
 
 // Fakes -------------------------------------------------------------------------
@@ -248,7 +249,7 @@ function makeEvent(
 
 const instantSleep: Sleep = async () => {}
 
-function makeStore(core: FakeCore, options: { sleep?: Sleep; token?: string } = {}): SyncStore {
+function makeStore(core: FakeCore, options: { sleep?: Sleep; token?: string; maxReconnectAttempts?: number; extra?: Partial<SyncStoreOptions> } = {}): SyncStore {
   const token = options.token ?? 'tok'
   const client = new ApiClient({ baseUrl: '', token, fetchImpl: core.fetchImpl })
   const wsFactory: WebSocketFactory = (url) => new FakeWebSocket(url)
@@ -257,6 +258,8 @@ function makeStore(core: FakeCore, options: { sleep?: Sleep; token?: string } = 
     token,
     wsFactory,
     sleep: options.sleep ?? instantSleep,
+    maxReconnectAttempts: options.maxReconnectAttempts,
+    ...options.extra,
   })
 }
 
@@ -266,6 +269,15 @@ async function flush(rounds = 20): Promise<void> {
     await new Promise<void>((resolve) => setTimeout(resolve, 0))
   }
 }
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(done => { resolve = done })
+  return {promise, resolve}
+}
+
+// Let already scheduled promise continuations run without a time delay.
+const idle = () => new Promise<void>(resolve => setImmediate(resolve))
 
 function lastSocket(): FakeWebSocket {
   const socket = FakeWebSocket.instances.at(-1)
@@ -280,6 +292,301 @@ beforeEach(() => {
 // Tests -------------------------------------------------------------------------------
 
 describe('SyncStore', () => {
+  it('renews an approval read that settled before the snapshot cursor', async () => {
+    const core = new FakeCore()
+    const snapshot = deferred<FakeReply>()
+    const approval = makeApproval()
+    core.on('/v1/snapshot', () => snapshot.promise)
+    const store = makeStore(core)
+    const starting = store.start()
+    await store.refreshPendingApprovals(true)
+    core.on('/v1/approvals', () => ({body:{approvals:[approval]}}))
+    snapshot.resolve({body:{cursor:5, workflow_runs:[], pending_approvals:[approval]}})
+    await starting
+    expect(store.getState().cursor).toBe(5)
+    expect(store.getState().pendingApprovals.get(approval.approval_id)).toEqual(approval)
+    store.stop()
+  })
+
+  it('refreshes a burst of 100 ordered node events once per dependency', async () => {
+    const core = new FakeCore()
+    const events = Array.from({length:100}, (_, index) => makeEvent(index + 1, 'workflow_node.status_changed',
+      'workflow_node', 'node_1', {workflow_run_id:'wrun_1', status:'running', row_version:index + 2}))
+    core.on('/v1/snapshot', () => ({body:{cursor:0, workflow_runs:[makeRun()], pending_approvals:[]}}))
+    core.on('/v1/events', () => ({body:{events, latest_cursor:100, has_more:false}}))
+    const directoryRequests: string[] = []
+    const sidebar = new SidebarStore({
+      searchSessions: async (workspace: string) => {
+        directoryRequests.push(workspace)
+        return {sessions:[makeSession()], next_cursor:null}
+      },
+    } as unknown as ApiClient, {storage:null})
+    const refreshDirectory = () => sidebar.syncWorkspace('ws_active')
+    const store = makeStore(core, {extra: {refreshDirectory}})
+    let notifications = 0
+    store.subscribe(() => { notifications++ })
+    await store.start()
+    lastSocket().serverSend({type:'hello', latest_cursor:0})
+    await flush()
+    const originalProjection = store.getState().workflowRuns.get('wrun_1')
+    const originalMap = store.getState().workflowRuns
+    notifications = 0
+    directoryRequests.length = 0
+    lastSocket().serverSend({type:'cursor', latest_cursor:100})
+    await flush()
+    const counts = {notifications, approvals:core.count('/v1/approvals'), directory:directoryRequests.length}
+    console.info('B5 burst requests', JSON.stringify(counts))
+    expect(counts).toEqual({notifications:1, approvals:1, directory:1})
+    expect(directoryRequests).toEqual(['ws_active'])
+    expect(store.getState().cursor).toBe(100)
+    expect(store.getState().workflowRuns).not.toBe(originalMap)
+    expect(originalProjection?.nodeEventSeq).toBe(0)
+    expect(store.getState().workflowRuns.get('wrun_1')?.nodeEventSeq).toBe(100)
+    store.stop()
+  })
+
+  it('keeps snapshot and event sync live while the sidebar directory returns 503', async () => {
+    const core = new FakeCore()
+    const approval = makeApproval()
+    const node = makeEvent(1, 'workflow_node.status_changed', 'workflow_node', 'node_1',
+      {workflow_run_id:'wrun_1'})
+    core.on('/v1/snapshot', () => ({body:{cursor:0, workflow_runs:[makeRun()], pending_approvals:[approval]}}))
+    core.on('/v1/events', () => ({body:{events:[node], latest_cursor:1, has_more:false}}))
+    core.on('/v1/approvals', () => ({body:{approvals:[approval]}}))
+    const directoryPath = '/v1/workspaces/ws_active/sessions'
+    core.on(directoryPath, () => ({status:503, body:{error:{code:'unavailable'}}}))
+    const sidebar = new SidebarStore(new ApiClient({baseUrl:'', token:'tok', fetchImpl:core.fetchImpl}),
+      {storage:null})
+    const store = makeStore(core, {extra:{refreshDirectory: () => sidebar.syncWorkspace('ws_active')}})
+    await store.start()
+    const socket = lastSocket()
+    socket.serverSend({type:'hello', latest_cursor:0})
+    expect(store.getState().connection).toBe('live')
+    expect(store.getState().pendingApprovals.get(approval.approval_id)).toEqual(approval)
+
+    socket.serverSend({type:'cursor', latest_cursor:1})
+    await idle()
+    expect(store.getState()).toMatchObject({connection:'live', cursor:1, approvalsChecking:false})
+    expect(store.getState().pendingApprovals.get(approval.approval_id)).toEqual(approval)
+    expect(store.getState().workflowRuns.get('wrun_1')?.nodeEventSeq).toBe(1)
+    expect(core.count(directoryPath)).toBe(2)
+    expect(sidebar.getState().errors.ws_active).toBe('会话列表加载失败')
+    core.on(directoryPath, () => ({body:{sessions:[makeSession()], next_cursor:null}}))
+    await sidebar.refreshWorkspace('ws_active')
+    expect(sidebar.getState().errors.ws_active).toBe('')
+  })
+
+  it('keeps decisions locked after a manual 500 and unlocks them after a retry', async () => {
+    const core = new FakeCore()
+    const approval = makeApproval()
+    core.on('/v1/snapshot', () => ({body:{cursor:0, workflow_runs:[], pending_approvals:[approval]}}))
+    core.on('/v1/approvals', () => ({status:500, body:{error:{code:'internal'}}}))
+    const store = makeStore(core)
+    await store.start()
+    lastSocket().serverSend({type:'hello', latest_cursor:0})
+    await store.refreshPendingApprovals(true)
+    expect(store.getState()).toMatchObject({
+      connection:'live', cursor:0, approvalsChecking:true, approvalsError:'审批状态核对失败，请重试',
+    })
+    expect(store.getState().pendingApprovals.get(approval.approval_id)).toEqual(approval)
+
+    core.on('/v1/approvals', () => ({body:{approvals:[approval]}}))
+    await store.refreshPendingApprovals(true)
+    expect(store.getState()).toMatchObject({connection:'live', approvalsChecking:false, approvalsError:null})
+  })
+
+  it('handles a manual approval 401 through the unauthorized connection state', async () => {
+    const core = new FakeCore()
+    core.on('/v1/snapshot', () => ({body:{cursor:0, workflow_runs:[], pending_approvals:[makeApproval()]}}))
+    core.on('/v1/approvals', () => ({status:401, body:{error:{code:'unauthorized'}}}))
+    const store = makeStore(core)
+    await store.start()
+    lastSocket().serverSend({type:'hello', latest_cursor:0})
+    await store.refreshPendingApprovals(true)
+    expect(store.getState()).toMatchObject({connection:'unauthorized', approvalsError:null})
+    expect(store.getState().pendingApprovals.size).toBe(0)
+  })
+
+  it.each(['success', 'failure', 'in flight'] as const)(
+    'gates the event cursor on a newer approval check (%s)', async newest => {
+      const core = new FakeCore()
+      const old = makeApproval('ap_old')
+      const fresh = makeApproval('ap_fresh')
+      const sessionRead = deferred<FakeReply>()
+      const sessionEntered = deferred<void>()
+      const firstRead = deferred<FakeReply>()
+      const newerRead = deferred<FakeReply>()
+      const failed = {status:500, body:{error:{code:'internal'}}}
+      core.on('/v1/snapshot', () => ({body:{cursor:0, workflow_runs:[], pending_approvals:[old]}}))
+      core.on('/v1/sessions/ses_9', () => {
+        sessionEntered.resolve()
+        return sessionRead.promise
+      })
+      core.on('/v1/events', () => ({body:{latest_cursor:2, has_more:false, events:[
+        makeEvent(1, 'session.created', 'session', 'ses_9', {}),
+        makeEvent(2, 'approval.resolved', 'approval', old.approval_id, {}),
+      ]}}))
+      core.on('/v1/approvals', () => core.count('/v1/approvals') === 1 ? firstRead.promise : newerRead.promise)
+      const store = makeStore(core)
+      await store.start()
+      const socket = lastSocket()
+      socket.serverSend({type:'hello', latest_cursor:0})
+      socket.serverSend({type:'cursor', latest_cursor:2})
+      await sessionEntered.promise
+
+      // The page is still waiting for its session projection when the first read settles.
+      firstRead.resolve(newest === 'success' ? failed : {body:{approvals:[old]}})
+      await idle()
+      const newer = store.refreshPendingApprovals(true).catch(() => {})
+      if (newest !== 'in flight') {
+        newerRead.resolve(newest === 'success' ? {body:{approvals:[fresh]}} : failed)
+        await newer
+      }
+      expect(store.getState().cursor).toBe(0)
+
+      sessionRead.resolve({body:{session:makeSession('ses_9')}})
+      await idle()
+      if (newest === 'failure') {
+        expect(store.getState()).toMatchObject({
+          connection:'live', cursor:0, approvalsChecking:true, approvalsError:'审批状态核对失败，请重试',
+        })
+        expect(store.getState().sessions.has('ses_9')).toBe(false)
+        expect(store.getState().pendingApprovals.get(old.approval_id)).toEqual(old)
+        core.on('/v1/approvals', () => ({body:{approvals:[fresh]}}))
+        await store.refreshPendingApprovals(true)
+        expect(core.count('/v1/approvals')).toBe(3)
+      } else if (newest === 'in flight') {
+        expect(store.getState().cursor).toBe(0)
+        expect(store.getState().approvalsChecking).toBe(true)
+        newerRead.resolve({body:{approvals:[fresh]}})
+        await newer
+        await idle()
+      }
+      expect(store.getState()).toMatchObject({cursor:2, approvalsChecking:false, approvalsError:null})
+      expect([...store.getState().pendingApprovals.keys()]).toEqual(['ap_fresh'])
+      expect(store.getState().sessions.has('ses_9')).toBe(true)
+    },
+  )
+
+  it('checks approvals again when a local invalidation overtakes a blocked page retry', async () => {
+    const core = new FakeCore()
+    const old = makeApproval('ap_old')
+    const retryRead = deferred<FakeReply>()
+    const retryEntered = deferred<void>()
+    core.on('/v1/snapshot', () => ({body:{cursor:0, workflow_runs:[], pending_approvals:[old]}}))
+    core.on('/v1/events', () => ({body:{latest_cursor:1, has_more:false, events:[
+      makeEvent(1, 'approval.resolved', 'approval', old.approval_id, {}),
+    ]}}))
+    core.on('/v1/approvals', () => ({status:500, body:{error:{code:'internal'}}}))
+    const store = makeStore(core)
+    await store.start()
+    const socket = lastSocket()
+    socket.serverSend({type:'hello', latest_cursor:0})
+    socket.serverSend({type:'cursor', latest_cursor:1})
+    await idle()
+    expect(store.getState()).toMatchObject({cursor:0, approvalsError:'审批状态核对失败，请重试'})
+
+    core.on('/v1/approvals', () => {
+      if (core.count('/v1/approvals') !== 2) return {body:{approvals:[]}}
+      retryEntered.resolve()
+      return retryRead.promise
+    })
+    const retry = store.refreshPendingApprovals(true)
+    await retryEntered.promise
+    const local = store.refreshPendingApprovals(true)
+    retryRead.resolve({body:{approvals:[old]}})
+    await Promise.all([retry, local])
+
+    expect(core.count('/v1/approvals')).toBe(3)
+    expect(store.getState()).toMatchObject({cursor:1, approvalsChecking:false, approvalsError:null})
+    expect(store.getState().pendingApprovals.size).toBe(0)
+  })
+
+  it('ignores an approval read that settles after switching generation', async () => {
+    const core = new FakeCore()
+    const read = deferred<FakeReply>()
+    core.on('/v1/snapshot', () => ({body:{cursor:0, workflow_runs:[], pending_approvals:[makeApproval()]}}))
+    core.on('/v1/approvals', () => read.promise)
+    const store = makeStore(core)
+    await store.start()
+    const stale = store.refreshPendingApprovals(true)
+    expect(store.getState().approvalsChecking).toBe(true)
+    store.stop()
+    core.on('/v1/snapshot', () => ({body:{cursor:8, workflow_runs:[], pending_approvals:[makeApproval('ap_current')]}}))
+    await store.start()
+    lastSocket().serverSend({type:'hello', latest_cursor:8})
+    read.resolve({status:500, body:{error:{code:'internal'}}})
+    await stale
+    expect(store.getState()).toMatchObject({connection:'live', cursor:8, approvalsChecking:false, approvalsError:null})
+    expect([...store.getState().pendingApprovals.keys()]).toEqual(['ap_current'])
+  })
+
+  it('withholds pending approvals before an interleaved page dependency completes', async () => {
+    const core = new FakeCore()
+    const resolved = makeApproval('ap_resolved')
+    const requested = makeApproval('ap_new')
+    core.on('/v1/snapshot', () => ({body:{cursor:0, workflow_runs:[makeRun()], pending_approvals:[resolved]}}))
+    core.on('/v1/events', () => ({body:{latest_cursor:4, has_more:false, events:[
+      makeEvent(1, 'session.created', 'session', 'ses_9', {}),
+      makeEvent(2, 'approval.resolved', 'approval', 'ap_resolved', {}),
+      makeEvent(3, 'approval.requested', 'approval', 'ap_new', {}),
+      makeEvent(4, 'grant.revoked', 'grant', 'grant_1', {}),
+    ]}}))
+    let session!: (reply: FakeReply) => void
+    let approvals!: (reply: FakeReply) => void
+    core.on('/v1/sessions/ses_9', () => new Promise(resolve => {session = resolve}))
+    core.on('/v1/approvals', () => new Promise(resolve => {approvals = resolve}))
+    const store = makeStore(core)
+    await store.start()
+    lastSocket().serverSend({type:'cursor', latest_cursor:4})
+    await flush()
+    expect(store.getState().pendingApprovals.has('ap_resolved')).toBe(true)
+    expect(store.getState().approvalsChecking).toBe(true)
+    expect(store.getState().cursor).toBe(0)
+    session({body:{session:makeSession('ses_9')}})
+    await flush()
+    expect(store.getState().cursor).toBe(0)
+    approvals({body:{approvals:[requested]}})
+    await flush()
+    expect(store.getState().cursor).toBe(4)
+    expect(store.getState().approvalsChecking).toBe(false)
+    expect([...store.getState().pendingApprovals.keys()]).toEqual(['ap_new'])
+    expect(core.count('/v1/approvals')).toBe(1)
+    store.stop()
+  })
+
+  it('merges local and remote acceptance updates into the same versioned task row', async () => {
+    const core = new FakeCore()
+    let latest = makeTask({status: 'ready_for_acceptance', row_version: 2})
+    let events: EventWire[] = []
+    core.on('/v1/snapshot', () => ({body: {cursor: 0, workflow_runs: [], pending_approvals: []}}))
+    core.on('/v1/tasks/task_1', () => ({body: {task: latest}}))
+    core.on('/v1/events', url => ({
+      body: {events: events.filter(event => event.cursor > Number(url.searchParams.get('after'))),
+        latest_cursor: events.at(-1)?.cursor ?? 0, has_more: false},
+    }))
+    const store = makeStore(core)
+    await store.start()
+    const changes: Array<TaskRunWire['status'] | undefined> = []
+    store.subscribe(() => changes.push(store.getState().tasks.get('task_1')?.status))
+    store.rememberTask(latest)
+    latest = makeTask({status: 'open', row_version: 3})
+    events = [makeEvent(1, 'task.resumed', 'task', 'task_1', {status: 'open', row_version: 3})]
+    lastSocket().serverSend({type: 'cursor', latest_cursor: 1})
+    await flush()
+    expect(store.getState().tasks.get('task_1')).toEqual(latest)
+    const accepted = makeTask({status: 'accepted', row_version: 4})
+    store.rememberTask(accepted)
+    store.rememberTask(latest)
+    events.push(makeEvent(2, 'task.accepted', 'task', 'task_1', {status: 'accepted', row_version: 4}))
+    lastSocket().serverSend({type: 'cursor', latest_cursor: 2})
+    await flush()
+    expect(store.getState().tasks.get('task_1')).toBe(accepted)
+    expect(core.count('/v1/tasks/task_1')).toBe(1)
+    expect(changes).toEqual(expect.arrayContaining(['ready_for_acceptance', 'open', 'accepted']))
+    store.stop()
+  })
+
   it('drops a sleeping reconnect after stop and a fresh start', async () => {
     let resume!: () => void
     const sleeping = new Promise<void>(done => { resume = done })
@@ -390,8 +697,9 @@ describe('SyncStore', () => {
             pending_terminal_intent: null,
             row_version: 2,
           }),
+          makeEvent(7, 'learning.review_requested', 'learning_review', 'review_1', {}),
         ],
-        latest_cursor: 6,
+        latest_cursor: 7,
         has_more: false,
       },
     }))
@@ -400,10 +708,11 @@ describe('SyncStore', () => {
       statusWhenSessionFetched = store.getState().workflowRuns.get('wrun_1')?.run.status
       return { body: { session: makeSession('ses_9') } }
     })
-    const store = makeStore(core)
+    let directoryReads = 0
+    const store = makeStore(core, {extra:{refreshDirectory: async () => {directoryReads++}}})
     await store.start()
 
-    lastSocket().serverSend({ type: 'hello', latest_cursor: 6 })
+    lastSocket().serverSend({ type: 'hello', latest_cursor: 7 })
     await flush()
 
     const state = store.getState()
@@ -412,8 +721,9 @@ describe('SyncStore', () => {
     expect(state.sessions.get('ses_9')?.health).toBe('ok')
     expect(state.workflowRuns.get('wrun_1')?.run.status).toBe('running')
     expect(state.workflowRuns.get('wrun_1')?.run.row_version).toBe(2)
-    expect(state.cursor).toBe(6)
-    expect(state.lastEventAt).toBe('2026-09-03T00:00:06Z')
+    expect(directoryReads).toBe(2)
+    expect(state.cursor).toBe(7)
+    expect(state.lastEventAt).toBe('2026-09-03T00:00:07Z')
     expect(state.connection).toBe('live')
   })
 
@@ -556,6 +866,30 @@ describe('SyncStore', () => {
     expect(state.workflowRuns.get('wrun_9')?.view?.nodes[0]?.node.node_id).toBe('build')
   })
 
+  it('tracks a node event even when the snapshot only includes a run summary', async () => {
+    const core = new FakeCore()
+    core.on('/v1/snapshot', () => ({
+      body: { cursor: 0, workflow_runs: [makeRun()], pending_approvals: [] },
+    }))
+    core.on('/v1/events', () => ({
+      body: {
+        events: [makeEvent(1, 'workflow_node.status_changed', 'workflow_node', 'nrun_1', {
+          workflow_run_id: 'wrun_1', status: 'running', row_version: 2,
+        })],
+        latest_cursor: 1,
+        has_more: false,
+      },
+    }))
+    const store = makeStore(core)
+    await store.start()
+    lastSocket().serverSend({ type: 'hello', latest_cursor: 1 })
+    await flush()
+    expect(store.getState().workflowRuns.get('wrun_1')).toMatchObject({
+      run: { row_version: makeRun().row_version }, view: null, nodeEventSeq: 1,
+    })
+    expect(core.count('/v1/workflow-runs/wrun_1')).toBe(0)
+  })
+
   it('refreshes pending approvals when approval.requested arrives', async () => {
     const core = new FakeCore()
     core.on('/v1/snapshot', () => ({ body: { cursor: 0, workflow_runs: [], pending_approvals: [] } }))
@@ -583,13 +917,12 @@ describe('SyncStore', () => {
     expect(store.getState().pendingApprovals.get('ap_1')?.resolution).toBe('pending')
   })
 
-  it('clears resolved approvals on run/node lifecycle events (no approval.resolved event exists)', async () => {
+  it('refreshes approvals when an owner changes without an individual decision event', async () => {
     const core = new FakeCore()
     core.on('/v1/snapshot', () => ({
       body: { cursor: 0, workflow_runs: [makeRun()], pending_approvals: [makeApproval()] },
     }))
-    // The approval was resolved server-side; the next lifecycle event must
-    // refresh the pending list, since no approval.resolved event exists.
+    // Owner settlement can close the execution without an approval decision.
     core.on('/v1/approvals', () => ({ body: { approvals: [] } }))
     core.on('/v1/events', () => ({
       body: {
@@ -622,13 +955,13 @@ describe('SyncStore', () => {
     const store = makeStore(core)
     const first = store.refreshPendingApprovals()
     const second = store.refreshPendingApprovals()
-    expect(pending).toHaveLength(2)
-    // The newer refresh lands first; the older in-flight response must not
-    // overwrite it and resurrect a resolved approval.
-    pending[1]({ body: { approvals: [makeApproval('ap_new')] } })
-    await second
+    expect(pending).toHaveLength(1)
     pending[0]({ body: { approvals: [makeApproval('ap_stale')] } })
-    await first
+    await flush()
+    expect(store.getState().pendingApprovals.has('ap_stale')).toBe(false)
+    expect(pending).toHaveLength(2)
+    pending[1]({ body: { approvals: [makeApproval('ap_new')] } })
+    await Promise.all([first, second])
     expect(store.getState().pendingApprovals.has('ap_new')).toBe(true)
     expect(store.getState().pendingApprovals.has('ap_stale')).toBe(false)
   })
@@ -688,6 +1021,9 @@ describe('SyncStore', () => {
     lastSocket().serverClose()
     await flush()
 
+    expect(store.getState().connection).toBe('reconnecting')
+    lastSocket().serverSend({ type: 'hello', latest_cursor: 4 })
+    await flush()
     const state = store.getState()
     expect(connections).toContain('reconnecting')
     expect(connections.at(-1)).toBe('live')
@@ -730,9 +1066,26 @@ describe('SyncStore', () => {
     store.retry()
     await flush()
 
+    expect(store.getState().connection).toBe('reconnecting')
+    lastSocket().serverSend({ type: 'hello', latest_cursor: 0 })
     expect(store.getState().connection).toBe('live')
     expect(FakeWebSocket.instances).toHaveLength(1)
     expect(store.getState().cursor).toBe(0)
+  })
+
+  it('does not reset the retry budget on successful HTTP snapshots alone', async () => {
+    const core = new FakeCore()
+    core.on('/v1/snapshot', () => ({body: {cursor: 0, workflow_runs: [], pending_approvals: []}}))
+    const waits: number[] = []
+    const store = makeStore(core, {sleep: async ms => {waits.push(ms)}, maxReconnectAttempts: 2})
+    await store.start()
+    for (let attempt = 0; attempt < 3; attempt++) {
+      lastSocket().serverClose()
+      await flush()
+    }
+    expect(waits).toEqual([1000, 2000])
+    expect(FakeWebSocket.instances).toHaveLength(3)
+    expect(store.getState().connection).toBe('offline')
   })
 
   it('classifies an invalid session token without retrying or opening a websocket', async () => {
@@ -755,5 +1108,40 @@ describe('SyncStore', () => {
     expect(core.count('/v1/snapshot')).toBe(1)
     expect(sleeps).toEqual([])
     expect(FakeWebSocket.instances).toHaveLength(0)
+  })
+
+  it('drops stale allowed_actions when workflow_run.status_changed patches run state', async () => {
+    const core = new FakeCore()
+    const run = {
+      ...makeRun(),
+      status: 'running' as const,
+      allowed_actions: ['pause', 'cancel'] as const,
+      unavailable_actions: { resume: '仅已暂停的运行可恢复' },
+    }
+    core.on('/v1/snapshot', () => ({
+      body: { cursor: 1, workflow_runs: [run], pending_approvals: [] },
+    }))
+    core.on('/v1/events', () => ({
+      body: {
+        events: [
+          makeEvent(2, 'workflow_run.status_changed', 'workflow_run', 'wrun_1', {
+            status: 'paused',
+            pause_requested: true,
+            row_version: 2,
+          }),
+        ],
+        latest_cursor: 2,
+        has_more: false,
+      },
+    }))
+    const store = makeStore(core)
+    await store.start()
+    lastSocket().serverSend({ type: 'hello', latest_cursor: 2 })
+    await flush()
+    const updated = store.getState().workflowRuns.get('wrun_1')?.run
+    expect(updated?.status).toBe('paused')
+    expect(updated?.row_version).toBe(2)
+    expect(updated?.allowed_actions).toBeUndefined()
+    expect(updated?.unavailable_actions).toBeUndefined()
   })
 })

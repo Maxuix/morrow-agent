@@ -35,6 +35,33 @@ export function KnowledgeManager({ client, scope, refresh, mutate }: ManagerProp
   </div>
 }
 
+const CANDIDATE_TYPE_LABELS: Record<string, string> = {
+  profile: '项目画像',
+  project_knowledge: '项目知识',
+  skill_candidate: '技能候选',
+}
+
+const CANDIDATE_STATUS_LABELS: Record<string, string> = {
+  proposed: '待审阅（未生效）',
+  accepted: '已接受',
+  edited_and_accepted: '已编辑并接受',
+  rejected: '已拒绝',
+  promoting: '写入中',
+  expired: '已过期',
+  superseded: '已被替代',
+}
+
+function candidateDestination(candidateType: string, scope: string, path?: unknown): string {
+  const scopeLabel = scope === 'global' ? '全局' : '本项目'
+  if (candidateType === 'project_knowledge') return `${scopeLabel}知识库（已记住）`
+  if (candidateType === 'profile') {
+    const field = typeof path === 'string' && path ? ` · ${path}` : ''
+    return `${scopeLabel}项目画像${field}`
+  }
+  if (candidateType === 'skill_candidate') return `${scopeLabel} 仅记录接受，需另行生成 Skill 草稿并审阅、发布和启用`
+  return scopeLabel
+}
+
 export function CandidateCard({ item, mutate, registerGuard }: {
   item: LearningPage['candidates'][number]
   mutate: Mutate
@@ -42,6 +69,13 @@ export function CandidateCard({ item, mutate, registerGuard }: {
 }) {
   const c = item.candidate
   const payload = c.proposed_payload
+  const draftStates: Record<string, string> = {
+    not_created: '已接受，尚未生成草稿', draft: '草稿待校验', validated: '草稿已校验，尚未发布',
+    rejected: '草稿已拒绝', superseded: '草稿已替代',
+  }
+  const draftStatus = item.published_version_id
+    ? `已发布 ${item.published_version_id}，发布不会自动启用。当前绑定见技能页。`
+    : item.skill_draft_status && (draftStates[item.skill_draft_status] ?? item.skill_draft_status)
   const editableKey = typeof payload.statement === 'string' ? 'statement' : 'value' in payload ? 'value' : null
   const original = editableKey ? payload[editableKey] : ''
   const [edit, setEdit] = useState(Array.isArray(original) ? original.join('\n') : String(original))
@@ -56,15 +90,22 @@ export function CandidateCard({ item, mutate, registerGuard }: {
     final_payload: action === 'accept' && editing && editableKey ? { ...payload, ...(c.candidate_type==='project_knowledge'?{semantic_key:semantic,category}:{}), ...(c.candidate_type==='profile'?{path}:{}), [editableKey]: c.candidate_type==='profile'?(['goals','tech_stack','constraints','conventions'].includes(path)?edit.split('\n').filter(Boolean):edit):Array.isArray(original)?edit.split('\n').filter(Boolean):edit } : null,
   }, c.candidate_id)
   const payloadText = editableKey ? String(Array.isArray(original) ? original.join('\n') : original) : ''
-  return <Card title={c.semantic_key}><p className="text-xs text-secondary">{c.candidate_type} · {c.proposed_scope === 'global' ? '全局' : '本项目'} · {c.status}</p>
+  const statusLabel = CANDIDATE_STATUS_LABELS[c.status] ?? c.status
+  const typeLabel = CANDIDATE_TYPE_LABELS[c.candidate_type] ?? c.candidate_type
+  return <Card title={c.semantic_key}><p className="text-xs text-secondary">{typeLabel} · {c.proposed_scope === 'global' ? '全局' : '本项目'} · {statusLabel}</p>
     <p className="text-sm">当前值：{item.target.statement ?? item.target.reason ?? '无'}</p>
     <FieldList items={[
+      { label: '技能名称', value: typeof payload.title === 'string' ? payload.title : undefined },
+      { label: '适用问题', value: typeof payload.problem_pattern === 'string' ? payload.problem_pattern : undefined },
+      { label: '观察步骤', value: Array.isArray(payload.observed_steps) ? payload.observed_steps.join(' → ') : undefined },
       { label: '建议正文', value: payloadText || undefined },
+      { label: draftStatus ? '技能进度' : '接受后写入', value: draftStatus || candidateDestination(c.candidate_type, c.proposed_scope, payload.path) },
       { label: '语义键', value: typeof payload.semantic_key === 'string' ? payload.semantic_key : undefined },
       { label: '类别', value: typeof payload.category === 'string' ? payload.category : undefined },
     ]} />
-    <details><summary>来源与冲突</summary>
+    <details><summary>来源、冲突与技术详情</summary>
       <p className="text-xs text-secondary">{item.evidence.length ? item.evidence.map(row => row.source_kind).join('、') : '来源未知'} · 冲突 {item.conflicts.length} 项</p>
+      <p className="text-xs text-secondary font-mono">枚举：{c.candidate_type} · {c.status} · {c.candidate_id}</p>
       {item.evidence.length > 0 && <ul className="asset-evidence">{item.evidence.map(row => <li key={row.evidence_id}>{row.source_kind}{row.excerpt_redacted ? ` · ${row.excerpt_redacted}` : ''}</li>)}</ul>}
     </details>
     {item.expired && c.status === 'proposed' && <p className="text-sm text-secondary">候选已过期，不能再接受。</p>}
@@ -89,7 +130,7 @@ export function CandidateCard({ item, mutate, registerGuard }: {
 export function ProposalCard({ p, mutate }: { p: LearningPage['proposals'][number]; mutate: Mutate }) {
   const [statement, setStatement] = useState(p.operation.statement ?? '');const [reason,setReason]=useState('')
   const decide = (action: string) => mutate('preference-decision', { action, reason:reason||null, expected_row_version: p.row_version, expected_document_revision: p.expected_document_revision, expected_target_revision: p.expected_target_revision, edit: action === 'accept' && statement !== p.operation.statement && p.operation.operation !== 'remove' ? statement : null }, p.proposal_id)
-  return <Card title={`偏好候选 · ${p.operation.scope === 'global' ? '全局' : '本项目'}`}><p className="text-xs text-secondary">{p.status} · {p.operation.operation} · {p.operation.preference_id ? '替换现有规则' : '新增规则'}</p>
+  return <Card title={`偏好候选 · ${p.operation.scope === 'global' ? '全局' : '本项目'}`}><p className="text-xs text-secondary">{p.status} · {p.operation.operation} · {p.operation.operation === 'remove' ? '移除规则 ' + p.operation.preference_id : p.operation.preference_id ? '替换现有规则' : '新增规则'}</p>
     <p className="text-sm">来源：{p.evidence_source_kind} · {p.evidence_excerpt ?? p.evidence_id}</p>
     {p.status === 'proposed' && p.operation.operation !== 'remove' ? <label className="block text-sm">提议规则<textarea className={fieldClass} value={statement} maxLength={512} onChange={e => setStatement(e.target.value)} /></label> : <p>{p.operation.statement}</p>}
     {p.stale && <p className="text-sm text-secondary">候选已过期：{p.stale_reason}。可拒绝后重新学习。</p>}

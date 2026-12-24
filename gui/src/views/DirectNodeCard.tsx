@@ -1,6 +1,6 @@
 import type { NodeViewWire } from '../api/types'
-import { NodeExecutionBadge } from '../components/NodeExecutionBadge'
 import { StatusDot } from '../components/StatusDot'
+import { effectiveNodeDisplay } from './lib/execution'
 import type { RevisionNodeInfo } from './lib/graph'
 
 /**
@@ -20,6 +20,7 @@ export function DirectNodeCard({
   onSelect: () => void
 }) {
   const status = nodeView?.node.status ?? 'queued'
+  const display = effectiveNodeDisplay(status, nodeView?.execution)
   const attempt = nodeView?.node.attempt ?? 0
   const approvalPending = nodeView?.approval_pending ?? false
 
@@ -32,8 +33,7 @@ export function DirectNodeCard({
         selected ? 'border-accent' : 'border-subtle hover:border-accent'
       }`}
     >
-      <StatusDot status={status} className="text-sm" />
-      <NodeExecutionBadge execution={nodeView?.execution} />
+      <StatusDot status={display.status} label={display.label} className="text-sm" />
       <span className="font-mono text-xs text-secondary">{revisionNode.node_id}</span>
       {revisionNode.model !== null && (
         <span className="text-xs text-secondary">{revisionNode.model}</span>

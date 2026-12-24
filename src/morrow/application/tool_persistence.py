@@ -16,12 +16,14 @@ from morrow.core.capabilities import (
     ComputerToolEvidence,
     ComputerToolFact,
     ToolRunContext,
+    ValidationFact,
 )
 from morrow.core.domain import ArtifactReference
 from morrow.core.execution import (
     APPROVAL_ID_PREFIX,
     ApprovalDecisionError,
     ApprovalResolution,
+    CommandValidation,
     DurableApproval,
     DurableCommandFacts,
     DurableToolExecution,
@@ -114,7 +116,9 @@ class DurableToolExecutionCoordinator:
         # the new approval durably at creation; every execution keeps its own
         # auditable approval row. High-risk operations never carry a session
         # scope, so they cannot be auto-approved here.
-        if session_scope_allowed(execution.intent.effect_class, execution.isolation):
+        if session_scope_allowed(
+            execution.intent.effect_class, execution.isolation, tool_name=execution.tool_name
+        ):
             precedent = self.journal.find_session_scope_approval(
                 self.workspace_id,
                 session_id=execution.session_id,
@@ -141,7 +145,15 @@ class DurableToolExecutionCoordinator:
         now: datetime | None = None,
         command_id: str | None = None,
         granted_scope: str | None = None,
+        defer_execution: bool = False,
     ) -> tuple[DurableToolExecution, DurableApproval, bool]:
+        if execution.tool_name == "promote_sandbox_changes" and any(
+            (scope or "").startswith("session:")
+            for scope in (granted_scope, approval.granted_scope)
+        ):
+            raise ApprovalDecisionError("sandbox promotion requires individual approval")
+        if execution.state is ToolExecutionState.CLOSED:
+            raise ApprovalDecisionError("approval execution is already closed")
         stamp = now or self.clock()
         self.permissions.assert_execution_permission(execution, now=stamp)
         if (approval.granted_scope or "").startswith(
@@ -193,6 +205,12 @@ class DurableToolExecutionCoordinator:
 
             closed, stored_approval = self.journal.transact(deny)
             return closed, stored_approval, False
+
+        if defer_execution:
+            saved = self.journal.save_approval(
+                self.workspace_id, resolved, expected_row_version=approval.row_version
+            )
+            return execution, saved, False
 
         executing = transition_execution(
             execution,
@@ -246,7 +264,9 @@ class DurableToolExecutionCoordinator:
         execution: DurableToolExecution,
         *,
         disposition: ToolExecutionDisposition,
+        result: ToolExecutionOutcome | None = None,
         now: datetime | None = None,
+        preserve_approval: bool = False,
     ) -> DurableToolExecution:
         current = self.get_execution(execution.tool_execution_id)
         if current is None:
@@ -254,8 +274,12 @@ class DurableToolExecutionCoordinator:
         if current.state in (ToolExecutionState.CLOSED, ToolExecutionState.HANDLER_COMPLETED):
             return current
         stamp = now or self.clock()
-        approval = self.journal.get_approval_for_execution(
-            self.workspace_id, current.tool_execution_id
+        approval = (
+            None
+            if preserve_approval
+            else self.journal.get_approval_for_execution(
+                self.workspace_id, current.tool_execution_id
+            )
         )
         resolved_approval = None
         if (
@@ -275,6 +299,10 @@ class DurableToolExecutionCoordinator:
             expected_row_version=current.row_version,
             disposition=disposition,
             now=stamp,
+            result_envelope=_envelope_from_outcome(result) if result is not None else None,
+            error_code=result.error_code.value
+            if result is not None and result.error_code
+            else None,
         )
         if resolved_approval is None:
             return self.journal.save_execution(
@@ -301,10 +329,28 @@ class DurableToolExecutionCoordinator:
         )
 
     def cancel_execution_before_handler(
-        self, execution: DurableToolExecution, *, now: datetime | None = None
+        self,
+        execution: DurableToolExecution,
+        *,
+        now: datetime | None = None,
+        preserve_approval: bool = False,
     ) -> DurableToolExecution:
         return self._close_before_handler(
-            execution, disposition=ToolExecutionDisposition.CANCELLED, now=now
+            execution,
+            disposition=ToolExecutionDisposition.CANCELLED,
+            now=now,
+            preserve_approval=preserve_approval,
+        )
+
+    def fail_execution_before_handler(
+        self,
+        execution: DurableToolExecution,
+        result: ToolExecutionOutcome,
+        *,
+        now: datetime | None = None,
+    ) -> DurableToolExecution:
+        return self._close_before_handler(
+            execution, disposition=ToolExecutionDisposition.FAILED, result=result, now=now
         )
 
     def record_handler_completed(
@@ -363,8 +409,21 @@ class DurableToolExecutionCoordinator:
             for reference in self.change_capture.capture(execution, result, artifact_refs):
                 if reference not in artifact_refs:
                     artifact_refs.append(reference)
+        changes = getattr(self.journal, "workspace_changes", None)
+        change_sequence = changes.high_watermark(self.workspace_id) if changes is not None else None
+        validations = {f.call_id: f for f in result.facts if isinstance(f, ValidationFact)}
         durable_commands = tuple(
             DurableCommandFacts(
+                workspace_change_sequence=change_sequence,
+                observation=fact.observation,
+                validation=CommandValidation(
+                    kind=validations[fact.call_id].validator_kind,
+                    scope=validations[fact.call_id].scope,
+                    status=validations[fact.call_id].status,
+                    historical=validations[fact.call_id].historical,
+                )
+                if fact.call_id in validations
+                else None,
                 command_class=fact.command_class,
                 status=fact.status,
                 cwd=fact.relative_paths[0] if fact.relative_paths else ".",
@@ -607,6 +666,7 @@ def _envelope_from_outcome(result: ToolExecutionOutcome) -> HandlerResultEnvelop
                 if len(diagnostics) >= 8:
                     break
     return HandlerResultEnvelope(
+        context_result=result.context_result,
         visual_refs=result.visual_refs,
         ok=bool(result.ok),
         truncated=bool(result.truncated),

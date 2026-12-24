@@ -69,6 +69,8 @@ class LearningEvidenceSummary(ProtocolModel):
 
 
 class LearningCandidateSummary(ProtocolModel):
+    expired: bool = False
+    origin_review_id: str | None = None
     candidate_id: str
     candidate_type: LearningCandidateType
     operation: LearningCandidateOperation
@@ -81,6 +83,7 @@ class LearningCandidateSummary(ProtocolModel):
     @classmethod
     def from_candidate(cls, candidate: LearningCandidate) -> LearningCandidateSummary:
         return cls(
+            origin_review_id=candidate.origin_review_id,
             candidate_id=candidate.candidate_id,
             candidate_type=candidate.candidate_type,
             operation=candidate.operation,
@@ -198,12 +201,14 @@ class LearningCandidateDecisionPreview(ProtocolModel):
 class ProjectKnowledgeSummary(ProtocolModel):
     head: ProjectKnowledgeHead
     current_revision: ProjectKnowledgeRevision | None = None
+    evidence_count: int = Field(default=0, ge=0)
 
 
 class ProjectKnowledgeView(ProtocolModel):
     head: ProjectKnowledgeHead
     revision: ProjectKnowledgeRevision | None = None
     timeline: tuple[ProjectKnowledgeRevision, ...] = ()
+    next_cursor: str | None = None
     evidence: tuple[LearningEvidenceSummary, ...] = ()
 
     @model_validator(mode="after")

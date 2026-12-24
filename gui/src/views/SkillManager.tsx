@@ -24,6 +24,7 @@ function availabilityLabel(value: string): string {
 export function SkillCard({ item, digest, scope, mutate, client, onChanged, writesBlocked = false }: { item: ManagedSkill; digest: string; scope: string; mutate: Mutate; client:ApiClient; onChanged:()=>void; writesBlocked?: boolean }) {
   const s = item.status
   const [version, setVersion] = useState(s.binding?.pinned_version_id ?? item.versions[0]?.version.version_id ?? '')
+  const pinned = item.versions.find(v => v.version.version_id === s.binding?.pinned_version_id)
   const details = item.versions.find(v => v.version.version_id === version)
   const change = (action: string) => mutate('skill-binding', { action, scope, expected_digest: digest, version_id: ['pin', 'update'].includes(action) ? version : null }, s.skill_id)
   const origin = scope === 'global' || s.source_kind === 'global' ? 'global' : 'workspace'
@@ -39,12 +40,13 @@ export function SkillCard({ item, digest, scope, mutate, client, onChanged, writ
     <FieldList items={[
       { label: '实际信任', value: s.effective_trust },
       { label: '请求信任', value: s.requested_trust ?? '未声明（声明不会授予权限）' },
-      { label: '当前绑定', value: s.binding?.pinned_version_id ? (details?.version.display_version ?? '已固定版本') : '自动选择可用版本' },
+      { label: '当前绑定', value: s.binding?.pinned_version_id ? [pinned?.version.display_version, s.binding.pinned_version_id.slice(-8)].filter(Boolean).join(' · ') : '自动选择可用版本' },
     ]} />
     {s.availability !== 'available' && <p role="status">限制：{availabilityLabel(s.availability)}</p>}
+    <p className="text-xs text-secondary">同名的项目和全局技能可同时入选。固定版本只影响当前范围，相同内容的重装不会升级正文。</p>
     <label className="block text-sm">版本
       <select className={fieldClass} aria-label={`${s.name}版本`} value={version} onChange={e => setVersion(e.target.value)}>
-        {item.versions.map(v => <option key={v.version.version_id} value={v.version.version_id}>{v.version.display_version ?? '未命名版本'}</option>)}
+        {item.versions.map(v => <option key={v.version.version_id} value={v.version.version_id}>{v.version.display_version ?? '未命名版本'} · {v.version.version_id.slice(-8)}</option>)}
       </select>
     </label>
     {details?.inspection_error && <p role="status">包内容校验失败，详情不可用。</p>}
@@ -60,14 +62,14 @@ export function SkillCard({ item, digest, scope, mutate, client, onChanged, writ
     <details>
       <summary>测试与运行证据（{item.usage.length}）</summary>
       {item.usage.length
-        ? <ul className="asset-evidence">{item.usage.map(row => <li key={row.usage_id}>{row.terminal_status} · {row.version_id ? '指定版本' : '未绑定版本'}</li>)}</ul>
+        ? <ul className="asset-evidence">{item.usage.map(row => <li key={row.usage_id}>{row.status} · {row.version_id.slice(-8)} · {row.agent_run_id}</li>)}</ul>
         : <p className="py-2 text-xs text-secondary">暂无评估记录</p>}
     </details>
     <fieldset disabled={writesBlocked}>
     <div className="flex flex-wrap gap-2">
       <button type="button" className={buttonClass} disabled={!item.enabled && s.availability !== 'available'} onClick={() => void change(item.enabled ? 'disable' : 'enable')}>{enableLabel}</button>
       <button type="button" className={buttonClass} disabled={!version || s.availability !== 'available'} onClick={() => void change('pin')}>绑定所选版本</button>
-      <button type="button" className={buttonClass} disabled={!version || s.availability !== 'available'} onClick={() => void change('update')}>更新至所选版本</button>
+
       <button type="button" className={buttonClass} disabled={item.versions.length < 2 || s.availability !== 'available'} onClick={() => void change('rollback')}>回滚</button>
     </div>
     <SkillRemoval client={client} scope={scope} item={item} version={version} digest={digest} onChanged={onChanged}/>
@@ -144,6 +146,7 @@ export function SkillManager({ client, scope, refresh, mutate, item, registerGua
   const { data, error } = useManagement(client, 'skills', scope, refresh+localRefresh, page)
   const drafts = useManagement(client, 'skill-drafts', scope, refresh+localRefresh, page)
   const [view, setView] = useState('Active')
+  const [installing, setInstalling] = useState(false)
   const [locateNotice, setLocateNotice] = useState('')
   const needle = item?.trim().toLowerCase() ?? ''
   const match = useMemo(() => {
@@ -176,19 +179,49 @@ export function SkillManager({ client, scope, refresh, mutate, item, registerGua
   }, [needle, data, drafts.data, match, draftMatch, item])
   if (!data?.skills || !drafts.data) return <p role="status">{error || drafts.error || '加载中…'}</p>
   const groups = partitionSkills(data.skills)
+  const availableCount = data.skills.filter(s => s.status.availability === 'available').length
   const listedSkills = view === 'Active' ? groups.active : view === '未启用' ? groups.inactive : []
+  const showSkillPager = page > 0 || Boolean(data.next_cursor)
+  const showDraftPager = page > 0 || Boolean(drafts.data.next_cursor)
   return <div className="space-y-4">
-    <fieldset disabled={writesBlocked}><SkillOperations client={client} scope={scope} mutate={mutate} onChanged={onChanged} registerGuard={registerGuard}/></fieldset>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <p className="text-xs text-secondary">
+        {data.skills.length > 0
+          ? `已安装 ${data.skills.length} 项（已启用 ${groups.active.length} · 可用 ${availableCount}）`
+          : `当前${scope === 'global' ? '全局' : '本项目'}范围尚未安装 Skill`}
+      </p>
+      <button type="button" className={buttonClass} disabled={writesBlocked} onClick={() => setInstalling(v => !v)}>
+        {installing ? '收起安装' : '安装技能'}
+      </button>
+    </div>
+    {installing && (
+      <fieldset disabled={writesBlocked}>
+        <SkillOperations
+          client={client}
+          scope={scope}
+          mutate={mutate}
+          onChanged={() => { onChanged(); setInstalling(false) }}
+          onClose={() => setInstalling(false)}
+          registerGuard={registerGuard}
+        />
+      </fieldset>
+    )}
     {locateNotice && <p role="status">{locateNotice}</p>}
     {match && !locateNotice && <p role="status">已定位到 Skill：{match.status.name}</p>}
     {draftMatch && !match && !locateNotice && <p role="status">已定位到 Draft：{draftMatch.draft.name}</p>}
     <nav className="flex flex-wrap gap-2" aria-label="Skill 状态">{['Active', '未启用', 'Drafts', 'History'].map(v => <button type="button" key={v} className={buttonClass} aria-pressed={view === v} onClick={() => {setView(v);setPage(0)}}>{({Active: '已启用', Drafts: '草稿', History: '历史'} as Record<string, string>)[v] ?? v}</button>)}</nav>
 
     {listedSkills.map(row => <SkillCard key={`${scope}:${row.status.skill_id}`} writesBlocked={writesBlocked} item={row} digest={data.binding_digest} scope={scope} mutate={mutate} client={client} onChanged={onChanged} />)}
-    {view === 'Active' && listedSkills.length === 0 && <p className="text-sm text-secondary">此范围没有已启用 Skill。</p>}
+    {view === 'Active' && listedSkills.length === 0 && (
+      <p className="text-sm text-secondary">
+        {groups.inactive.length > 0
+          ? `此范围没有已启用 Skill（有 ${groups.inactive.length} 项未启用）。`
+          : '此范围没有已安装 Skill，可点击“安装技能”导入本地目录。'}
+      </p>
+    )}
     {view === '未启用' && listedSkills.length === 0 && <p className="text-sm text-secondary">此范围没有未启用的包。</p>}
-    {['Active', '未启用'].includes(view) && <Pager page={page} next={data.next_cursor??null} onChange={setPage} />}
-    {['Drafts', 'History'].includes(view) && <Pager page={page} next={drafts.data.next_cursor} onChange={setPage} />}
+    {['Active', '未启用'].includes(view) && showSkillPager && <Pager page={page} next={data.next_cursor??null} onChange={setPage} />}
+    {['Drafts', 'History'].includes(view) && showDraftPager && <Pager page={page} next={drafts.data.next_cursor} onChange={setPage} />}
     {['Drafts', 'History'].includes(view) && drafts.data.drafts.filter(d => view === 'Drafts' ? ['draft', 'validated'].includes(d.draft.status) : !['draft', 'validated'].includes(d.draft.status)).map(d => <DraftCard key={`${d.draft.draft_id}:${d.draft.row_version}`} writesBlocked={writesBlocked} item={d} mutate={mutate} registerGuard={registerGuard} />)}
     {view === 'Drafts' && !drafts.data.drafts.some(d => ['draft', 'validated'].includes(d.draft.status)) && <p className="text-sm text-secondary">暂无待审阅草稿</p>}
   </div>

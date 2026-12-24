@@ -90,23 +90,17 @@ def guard_read_executor(executor, hooks):
             if inspect.isawaitable(intent):
                 if inspect.iscoroutine(intent):
                     intent.close()
-                hooks.read_contract_drift = True
+                hooks.admission.read_contract_drift = True
                 raise read_contract_error()
             try:
                 ToolExecutor._validate_runtime_contract(original, intent)
             except Exception:
-                hooks.read_contract_drift = True
+                hooks.admission.read_contract_drift = True
                 raise read_contract_error() from None
             return intent
 
         registry.register(replace(tool, intent_resolver=resolve))
-    return ToolExecutor(
-        registry.snapshot(),
-        executor.run_policy,
-        capability_policy=executor.capability_policy,
-        approval_port=executor.approval_port,
-        expected_process_isolation=executor.expected_process_isolation,
-    )
+    return executor.with_tool_set(registry.snapshot())
 
 
 class ReadFrontier:
@@ -149,7 +143,7 @@ class ReadFrontier:
             self.ready.set()
         await self.ready.wait()
         if all(self.proofs.values()):
-            hooks.parallel_read_digest = proof
+            hooks.admission.parallel_read_digest = proof
             if session.workspace_capability is not None:
                 session.workspace_capability = session.workspace_capability.model_copy(
                     update={"read_only": True}

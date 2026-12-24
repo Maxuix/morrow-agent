@@ -91,7 +91,7 @@ export function isDirectRun(graph: RevisionGraph): boolean {
  * plan-review nodes ("尚未执行") — it is deliberately NOT part of the backend
  * `WorkflowStatus` enum and never fakes a run state.
  */
-export type NodeDisplayStatus = WorkflowStatus | 'planned'
+export type NodeDisplayStatus = WorkflowStatus | 'planned' | 'inherited'
 
 export interface GraphNodeModel extends Record<string, unknown> {
   node_id: string
@@ -189,6 +189,7 @@ export interface BuildGraphLayoutOptions {
    * `planned` so an unexecuted draft node never reads as "queued to run".
    */
   unexecutedStatus?: NodeDisplayStatus
+  inherited?: readonly { source_node_id: string }[]
 }
 
 /**
@@ -201,6 +202,7 @@ export function buildGraphLayout(
   options: BuildGraphLayoutOptions = {},
 ): GraphLayout {
   const stateByNodeId = new Map(nodeViews.map((view) => [view.node.node_id, view]))
+  const inherited = new Set(options.inherited?.map(item => item.source_node_id))
   const unexecutedStatus = options.unexecutedStatus ?? 'queued'
   const positions = layeredPositions(
     graph.nodes.map((node) => node.node_id),
@@ -216,7 +218,7 @@ export function buildGraphLayout(
       y: position.row * GRAPH_GRID_Y,
       data: {
         node_id: info.node_id,
-        status: view?.node.status ?? unexecutedStatus,
+        status: view?.node.status ?? (inherited.has(info.node_id) ? 'inherited' : unexecutedStatus),
         approval_pending: view?.approval_pending ?? false,
         attempt: view?.node.attempt ?? 0,
         model: info.model,

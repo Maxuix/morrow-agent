@@ -121,6 +121,10 @@ class FileObservation(StrEnum):
 class RecoveryDecisionError(ValueError):
     """Illegal or conflicting recovery resolution."""
 
+    def __init__(self, message: str, *, application_code=None) -> None:
+        super().__init__(message)
+        self.application_code = application_code
+
 
 def _valid_digest(value: str) -> str:
     if not DIGEST_PATTERN.match(value):
@@ -273,6 +277,7 @@ class RecoveryStatus(ProtocolModel):
     opaque_target_kind: (
         Literal["agent_run", "report", "workflow_run", "planning_operation"] | None
     ) = None
+    opaque_report_target: str | None = Field(default=None, max_length=128)
     decision_required: bool = False
     revision: int = Field(default=0, ge=0, strict=True)
     checks: tuple[RecoveryCheck, ...] = Field(default=(), max_length=16)

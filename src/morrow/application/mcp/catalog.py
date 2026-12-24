@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from pathlib import Path
 
@@ -186,7 +187,9 @@ class McpCatalogService:
                 raise McpCatalogError(
                     "credential_unavailable", "MCP credentials require an explicit store"
                 )
-            environment = resolve_environment(definition, self.credential_store)
+            environment = await asyncio.to_thread(
+                resolve_environment, definition, self.credential_store
+            )
         extra = (
             {"secrets": tuple((environment or {}).values())} if definition.credential_refs else {}
         )

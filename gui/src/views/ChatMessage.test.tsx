@@ -65,3 +65,70 @@ it('never auto-loads a remote image',()=>{
   expect(html).not.toContain('<img ')
   expect(html).toContain('远程图片未自动加载')
 })
+
+it.each([
+  [undefined, '缩小本次任务范围'],
+  ['provider_length', '模型服务截断了回复'],
+  ['message_storage_limit', '单条消息存储上限'],
+  ['tool_cycle_result_budget', '工具结果预算不足。请调大运行策略中的工具结果上限后启动新任务。'],
+] as const)('shows the output limit and continuation hint for %s', (cause, guidance) => {
+  const timelineItem = {
+    item_id: 'limit', kind: 'interruption', workspace_id: 'w', session_id: 's',
+    order_key: [11, 0, 0, 'limit'] as [number, number, number, string],
+    revision: 1, source: {origin_session_id: 's'},
+    content: {
+      finish_reason: 'interrupted', stop_code: 'model_output_limit', output_limit_cause: cause,
+    },
+    content_ref: null,
+  }
+  const html = renderToStaticMarkup(<ChatMessage item={timelineItem} client={{} as never} onTask={()=>{}} expanded={false} onExpand={()=>{}}/>)
+  expect(html).toContain(guidance)
+  if (cause === 'tool_cycle_result_budget') expect(html).not.toContain('从安全点继续')
+  else expect(html).toContain('从安全点继续')
+  expect(html).not.toContain('model_output_limit')
+  expect(html).not.toContain(cause ?? 'undefined')
+})
+
+
+it.each([
+  'provider_auth', 'provider_network', 'provider_rate_limit', 'provider_timeout',
+  'invalid_response', 'provider_tool_replay', 'model_output_limit', 'content_filtered',
+  'context_budget', 'model_call_limit', 'tool_call_limit', 'run_timeout', 'loop_detected',
+  'missing_required_change', 'validation_missing', 'validation_failed',
+  'unexpected_workspace_change', 'forbidden_workspace_change', 'unresolved_tool',
+  'known_failure', 'verifier_failed', 'completion_inconclusive', 'internal',
+  'user_pause', 'process_interrupted', 'unknown_stop', 'constructor',
+])('localizes stop %s and task status', stop => {
+  const item = {
+    item_id: 'stop', kind: 'turn_status', workspace_id: 'w', session_id: 's',
+    order_key: [1, 0, 0, 'stop'] as [number, number, number, string],
+    revision: 1, source: {}, content_ref: null,
+    content: {stop_code: stop, finish_reason: 'interrupted', task_outcome: {task_status: 'ready_for_acceptance'}},
+  }
+  const html = renderToStaticMarkup(<ChatMessage item={item} client={{} as never} onTask={()=>{}} expanded={false} onExpand={()=>{}}/>)
+  expect(html).not.toContain(stop)
+  expect(html).not.toContain('ready_for_acceptance')
+  expect(html).toContain('待验收')
+})
+
+it('does not infer a missing model from an endpoint 404', () => {
+  const item = {
+    item_id: 'missing', kind: 'interruption', workspace_id: 'w', session_id: 's',
+    order_key: [1, 0, 0, 'missing'] as [number, number, number, string],
+    revision: 1, source: {}, content_ref: null,
+    content: {http_status: 404, model_id: 'offline', stop_code: 'invalid_response'},
+  }
+  const html = renderToStaticMarkup(<ChatMessage item={item} client={{} as never}
+    onTask={() => {}} onOpenSettings={() => {}} expanded={false} onExpand={() => {}}/>)
+  expect(html).not.toContain('找不到模型')
+  expect(html).toContain('检查模型')
+})
+
+it('renders the actual correction on a bound chat control input', () => {
+  const item = {item_id:'c',kind:'control_input',workspace_id:'w',session_id:'s',
+    order_key:[2,0,0,'c'] as [number,number,number,string],revision:1,
+    source:{source_kind:'chat_interaction',record_id:'r'},content:'改用中文',content_ref:null}
+  const html = renderToStaticMarkup(<ChatMessage item={item} client={{} as never} onTask={()=>{}} expanded={false} onExpand={()=>{}}/>)
+  expect(html).toContain('运行中纠正')
+  expect(html).toContain('改用中文')
+})

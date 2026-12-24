@@ -10,10 +10,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from morrow.application.artifacts import ArtifactService
 from morrow.application.workflows.artifacts import ensure_workflow_payload
+from morrow.application.workflows.planning_features import require_node_access
 from morrow.core.application import (
     ApplicationCommandReceipt,
     ApplicationError,
@@ -21,6 +22,8 @@ from morrow.core.application import (
 )
 from morrow.core.domain import (
     CLIENT_MESSAGE_ID_PATTERN,
+    DurableSession,
+    DurableTaskRun,
     TaskRunPurpose,
     TaskRunStatus,
     canonical_json_bytes,
@@ -35,10 +38,33 @@ from morrow.core.workflows.contracts import (
     TaskContract,
     workflow_input_artifact_id,
 )
-from morrow.core.workflows.definitions import WorkflowRevision
+from morrow.core.workflows.definitions import WorkflowRevision, workflow_admission_deadline
 from morrow.core.workflows.runs import NodeRun, WorkflowRun
 
 START_OPERATION = "workflow_start"
+
+
+def require_workflow_agent_admission(reader, workspace_id, nodes) -> None:
+    for node in nodes:
+        ref = node.agent_definition_ref
+        version = reader.agent_definitions.get_version(workspace_id, ref.version_id)
+        if version is None:
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID,
+                f"Node {node.node_id}: referenced AgentDefinitionVersion is missing",
+            )
+        definition_id = version.source.definition_id
+        head = reader.agent_definitions.get_head(workspace_id, definition_id)
+        if head is None or not head.enabled:
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID,
+                f"Node {node.node_id}: Agent definition {definition_id} is disabled",
+            )
+        if reader.agent_definitions.get_revocation(workspace_id, ref.version_id) is not None:
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID,
+                f"policy_revoked: Node {node.node_id}'s Agent version was revoked",
+            )
 
 
 @dataclass(frozen=True)
@@ -88,12 +114,14 @@ class WorkflowStartService:
         artifacts: ArtifactService,
         id_source,
         clock: Callable[[], datetime] = utc_now,
+        access_guard=None,
     ) -> None:
         self.journal = journal
         self.workspace_id = validate_prefixed_id(workspace_id, "ws")
         self.artifacts = artifacts
         self.id_source = id_source
         self.clock = clock
+        self.access_guard = access_guard
 
     def start(self, command: StartWorkflowCommand) -> WorkflowStartResult:
         validate_prefixed_id(command.command_id, "cmd")
@@ -103,6 +131,7 @@ class WorkflowStartService:
             return replay
 
         revision = self._check_revision(command)
+        self._check_access(command, revision)
         self._check_direct_binding(command, revision)
         root = self._check_root(command)
         artifact_id = workflow_input_artifact_id(command.command_id)
@@ -122,61 +151,138 @@ class WorkflowStartService:
             if replayed is not None:
                 return replayed
             self._check_mutable_facts(txn, command, revision)
-            started_at = self.clock()
-            workflow_run_id = self.id_source.new_id("wrun")
-            run = WorkflowRun(
-                workflow_run_id=workflow_run_id,
-                workspace_id=self.workspace_id,
-                workflow_revision_id=revision.workflow_revision_id,
-                root_task_run_id=command.root_task_run_id,
-                budget_snapshot=revision.budget,
-                started_at=started_at,
-                admission_deadline_at=(
-                    started_at + timedelta(seconds=revision.budget.admission_timeout_seconds)
-                    if revision.budget.admission_timeout_seconds is not None
-                    else None
-                ),
-                input_artifacts=(
-                    ArtifactBinding(
-                        name="task",
-                        artifact_id=artifact_id,
-                        contract=ContractRef(kind="TaskContract"),
-                    ),
-                ),
-                invoking_client_message_id=command.client_message_id,
-                invoking_root_row_version=(
-                    command.expected_root_row_version
-                    if command.client_message_id is not None
-                    else None
-                ),
-                lineage_budget_root_run_id=workflow_run_id,
-            )
-            nodes = tuple(
-                NodeRun(
-                    node_run_id=self.id_source.new_id("nrun"),
-                    workspace_id=self.workspace_id,
-                    workflow_run_id=run.workflow_run_id,
-                    node_id=node.node_id,
-                )
-                for node in revision.nodes
-            )
-            txn.workflows.create_run(run, nodes)
-            receipt = txn.put_application_command_receipt_in_txn(
-                self.workspace_id,
-                ApplicationCommandReceipt(
-                    command_id=command.command_id,
-                    workspace_id=self.workspace_id,
-                    session_id=command.session_id,
-                    operation=START_OPERATION,
-                    request_digest=digest,
-                    result_kind="workflow_run",
-                    result_id=run.workflow_run_id,
-                    created_at=started_at,
-                ),
-            )
-            return WorkflowStartResult(run, receipt, False)
+            return self._create(txn, command, revision, digest, artifact_id)
 
         return self.journal.transact(work)
+
+    def start_isolated(self, proposal, contract, *, recheck, consume):
+        """Prepare input bytes, then create and record one confirmed isolated start."""
+        command_id = proposal.command_id
+        identity = sha256_digest(canonical_json_bytes([self.workspace_id, command_id]))
+        command = StartWorkflowCommand(
+            workflow_definition_id=proposal.definition_id,
+            workflow_revision_id=proposal.target_id,
+            session_id=f"ses_workflow_{identity}",
+            root_task_run_id=f"task_workflow_{identity}",
+            expected_root_row_version=1,
+            contract=contract,
+            command_id=command_id,
+        )
+        revision = self.check_isolated_revision(command, proposal.access_mode)
+        digest = start_request_digest(command)
+        artifact_id = workflow_input_artifact_id(command_id)
+        metadata = self.artifacts.prepare_workflow_task_input(
+            contract,
+            session_id=command.session_id,
+            task_run_id=command.root_task_run_id,
+            artifact_id=artifact_id,
+        )
+
+        def work(txn):
+            current = recheck(txn)
+            if current.state != "pending":
+                return current
+            stamp = self.clock()
+            txn.create_session(
+                DurableSession(
+                    workspace_id=self.workspace_id,
+                    session_id=command.session_id,
+                    created_at=stamp,
+                    updated_at=stamp,
+                ),
+                task=DurableTaskRun(
+                    workspace_id=self.workspace_id,
+                    session_id=command.session_id,
+                    task_run_id=command.root_task_run_id,
+                    created_at=stamp,
+                    updated_at=stamp,
+                ),
+            )
+            self._check_mutable_facts(txn, command, revision)
+            self.artifacts.register_workflow_task_input(txn, metadata)
+            result = self._create(
+                txn, command, revision, digest, artifact_id, origin_session_id=proposal.session_id
+            )
+            return consume(txn, current, result.run)
+
+        try:
+            result = self.journal.transact(work)
+        except Exception:
+            self.artifacts.discard_unregistered_input(metadata)
+            raise
+        if getattr(result, "result_run_id", None) is None:
+            self.artifacts.discard_unregistered_input(metadata)
+        return result
+
+    def check_isolated_revision(self, command, access_mode):
+        revision = self._check_revision(command)
+        if revision.revision <= 0:
+            raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Published revision is missing")
+        if any(node.conversation_scope != "isolated" for node in revision.nodes):
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID,
+                "Use the explicit workflow entry point for invoking-session revisions",
+            )
+        require_node_access(revision.nodes, access_mode)
+        return revision
+
+    def _create(self, txn, command, revision, digest, artifact_id, *, origin_session_id=None):
+        started_at = self.clock()
+        workflow_run_id = self.id_source.new_id("wrun")
+        launch_position = None
+        if origin_session_id is None:
+            session = txn.get_session(self.workspace_id, command.session_id)
+            launch_position = session.conversation_position + 1
+        run = WorkflowRun(
+            workflow_run_id=workflow_run_id,
+            workspace_id=self.workspace_id,
+            workflow_revision_id=revision.workflow_revision_id,
+            launch_position=launch_position,
+            root_task_run_id=command.root_task_run_id,
+            budget_snapshot=revision.budget,
+            started_at=started_at,
+            admission_deadline_at=(
+                workflow_admission_deadline(started_at, revision.budget.admission_timeout_seconds)
+            ),
+            input_artifacts=(
+                ArtifactBinding(
+                    name="task",
+                    artifact_id=artifact_id,
+                    contract=ContractRef(kind="TaskContract"),
+                ),
+            ),
+            invoking_client_message_id=command.client_message_id,
+            invoking_root_row_version=(
+                command.expected_root_row_version if command.client_message_id is not None else None
+            ),
+            lineage_budget_root_run_id=workflow_run_id,
+            origin_session_id=origin_session_id,
+            origin_command_id=command.command_id if origin_session_id is not None else None,
+        )
+        nodes = tuple(
+            NodeRun(
+                node_run_id=self.id_source.new_id("nrun"),
+                workspace_id=self.workspace_id,
+                workflow_run_id=run.workflow_run_id,
+                node_id=node.node_id,
+            )
+            for node in revision.nodes
+        )
+        txn.workflows.create_run(run, nodes)
+        receipt = txn.put_application_command_receipt_in_txn(
+            self.workspace_id,
+            ApplicationCommandReceipt(
+                command_id=command.command_id,
+                workspace_id=self.workspace_id,
+                session_id=origin_session_id or command.session_id,
+                operation=START_OPERATION,
+                request_digest=digest,
+                result_kind="workflow_run",
+                result_id=run.workflow_run_id,
+                created_at=started_at,
+            ),
+        )
+        return WorkflowStartResult(run, receipt, False)
 
     # Admission facts ------------------------------------------------------------
 
@@ -219,6 +325,15 @@ class WorkflowStartService:
         self._check_gates(self.journal, revision)
         return revision
 
+    def _check_access(self, command, revision):
+        from morrow.application.workflows.planning_features import read_only_constraints
+
+        task = command.contract
+        if read_only_constraints((task.objective, *task.constraints, *task.scope)):
+            require_node_access(revision.nodes, "read")
+        if self.access_guard:
+            self.access_guard(task, revision.nodes)
+
     @staticmethod
     def _check_direct_binding(command: StartWorkflowCommand, revision: WorkflowRevision) -> None:
         direct = revision.nodes[0].conversation_scope == "invoking_session"
@@ -256,31 +371,7 @@ class WorkflowStartService:
                 ApplicationErrorCode.INVALID,
                 "policy_revoked: the Workflow revision was revoked",
             )
-        for node in revision.nodes:
-            ref = node.agent_definition_ref
-            version = reader.agent_definitions.get_version(self.workspace_id, ref.version_id)
-            if version is None:
-                raise ApplicationError(
-                    ApplicationErrorCode.INVALID,
-                    "referenced AgentDefinitionVersion is missing",
-                )
-            agent_head = reader.agent_definitions.get_head(
-                self.workspace_id, version.source.definition_id
-            )
-            if agent_head is None or not agent_head.enabled:
-                raise ApplicationError(
-                    ApplicationErrorCode.INVALID,
-                    f"Agent definition {version.source.definition_id} is disabled; "
-                    "enable it before starting a run",
-                )
-            if (
-                reader.agent_definitions.get_revocation(self.workspace_id, ref.version_id)
-                is not None
-            ):
-                raise ApplicationError(
-                    ApplicationErrorCode.INVALID,
-                    "policy_revoked: a referenced AgentDefinitionVersion was revoked",
-                )
+        require_workflow_agent_admission(reader, self.workspace_id, revision.nodes)
 
     def _check_root(self, command: StartWorkflowCommand):
         session = self.journal.get_session(self.workspace_id, command.session_id)
@@ -317,6 +408,7 @@ class WorkflowStartService:
         self, txn, command: StartWorkflowCommand, revision: WorkflowRevision
     ) -> None:
         self._check_gates(txn, revision)
+        self._check_access(command, revision)
         session = txn.get_session(self.workspace_id, command.session_id)
         root = txn.get_task_run(self.workspace_id, command.root_task_run_id)
         if (

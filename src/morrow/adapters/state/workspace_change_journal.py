@@ -23,14 +23,26 @@ CHANGE_SCHEMA = (
         apply_command_id TEXT, payload_json TEXT NOT NULL, row_version INTEGER NOT NULL,
         UNIQUE(workspace_id,command_id), UNIQUE(workspace_id,apply_command_id)
     )""",
-    "CREATE INDEX workspace_restore_pending ON workspace_restore_operations(workspace_id,json_extract(payload_json,'$.state'))",
 )
 
 
+def _snapshot_references(
+    value: WorkspaceChange | RestoreOperation,
+) -> tuple[ArtifactReference, ...]:
+    if isinstance(value, RestoreOperation):
+        manifests = (manifest for item in value.items for manifest in (item.expected, item.desired))
+    else:
+        manifests = iter((value.before, value.after))
+    return tuple(
+        ArtifactReference(artifact_id=snapshot_id, role="restore_snapshot")
+        for snapshot_id in dict.fromkeys(m.snapshot_id for m in manifests if m.snapshot_id)
+    )
+
+
 class WorkspaceChangeJournal:
-    def __init__(self, backend, journal):
+    def __init__(self, backend, *, replace_artifact_refs):
         self.backend = backend
-        self.journal = journal
+        self.replace_artifact_refs = replace_artifact_refs
 
     def get(self, workspace_id, change_id):
         row = self.backend.read_one(
@@ -85,6 +97,18 @@ class WorkspaceChangeJournal:
             is not None
         )
 
+    def listing_revision(self, workspace_id, task_ids, through):
+        if not task_ids:
+            return 0
+        row = self.backend.read_one(
+            "SELECT COALESCE(SUM(row_version),0) FROM workspace_changes "
+            "WHERE workspace_id=? AND workspace_sequence<=? AND task_run_id IN ("
+            + ",".join("?" for _ in task_ids)
+            + ")",
+            (workspace_id, through, *task_ids),
+        )
+        return int(row[0])
+
     def high_watermark(self, workspace_id):
         return int(
             self.backend.read_one(
@@ -93,22 +117,19 @@ class WorkspaceChangeJournal:
             )[0]
         )
 
-    def _link(self, value, *, restore=False):
-        manifests = (
-            [m for item in value.items for m in (item.expected, item.desired)]
-            if restore
-            else [value.before, value.after]
-        )
-        refs = tuple(
-            ArtifactReference(artifact_id=snapshot_id, role="restore_snapshot")
-            for snapshot_id in dict.fromkeys(m.snapshot_id for m in manifests if m.snapshot_id)
-        )
-        self.journal._replace_artifact_references(
+    def _link(
+        self,
+        value: WorkspaceChange | RestoreOperation,
+        previous: WorkspaceChange | RestoreOperation | None,
+    ) -> None:
+        restore = isinstance(value, RestoreOperation)
+        self.replace_artifact_refs(
             value.workspace_id,
             owner_kind="workspace_restore" if restore else "workspace_change",
             owner_id=value.operation_id if restore else value.change_id,
-            references=refs,
+            references=_snapshot_references(value),
             created_at=value.created_at,
+            previous_references=_snapshot_references(previous) if previous is not None else (),
         )
 
     def insert(self, change):
@@ -131,7 +152,7 @@ class WorkspaceChangeJournal:
                     change.row_version,
                 ),
             )
-            self._link(change)
+            self._link(change, None)
             return self.get(change.workspace_id, change.change_id)
 
         return self.backend.transact(work)
@@ -153,7 +174,7 @@ class WorkspaceChangeJournal:
                     change.change_id,
                 ),
             )
-            self._link(updated)
+            self._link(updated, current)
             return updated
 
         return self.backend.transact(work)
@@ -213,7 +234,7 @@ class WorkspaceChangeJournal:
                         updated.operation_id,
                     ),
                 )
-            self._link(updated, restore=True)
+            self._link(updated, current)
             return updated
 
         return self.backend.transact(work)
@@ -230,3 +251,11 @@ class WorkspaceChangeJournal:
             if (op := RestoreOperation.model_validate_json(r[0])).state
             in {"prepared", "applying", "needs_reconciliation"}
         )
+
+    def recent_restore_effects(self, workspace_id, *, limit=5):
+        rows = self.backend.read_all(
+            "SELECT payload_json FROM workspace_restore_operations WHERE workspace_id=? "
+            "AND json_extract(payload_json,'$.state') != 'previewed' ORDER BY rowid DESC LIMIT ?",
+            (workspace_id, limit),
+        )
+        return tuple(RestoreOperation.model_validate_json(row[0]) for row in rows)

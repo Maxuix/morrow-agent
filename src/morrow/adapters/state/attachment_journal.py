@@ -248,6 +248,13 @@ class AttachmentJournal:
         count = self.backend.read_one(count_sql, count_params)
         return used, int(count[0]) if count is not None else 0
 
+    def active_upload_count(self, workspace_id: str) -> int:
+        row = self.backend.read_one(
+            "SELECT COUNT(*) FROM chat_attachments WHERE workspace_id=? AND state IN ('uploading','processing')",
+            (workspace_id,),
+        )
+        return int(row[0]) if row is not None else 0
+
     def restart(self, workspace_id):
         self.backend.transact(
             lambda: self.backend.executor().execute(

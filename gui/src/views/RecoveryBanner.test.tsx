@@ -204,23 +204,7 @@ describe('RecoveryBanner', () => {
     expect(onChanged).toHaveBeenCalledOnce()
   })
 
-  it('uses the planning and Workflow owner endpoints', async () => {
-    const planningCalls: {url: string; body: unknown}[] = []
-    const planning = render(
-      <RecoveryBanner
-        client={client(planningCalls)}
-        workspace="ws_a"
-        session="ses_a"
-        status={base({owner: 'planning', allowed_actions: ['resume_generation'], opaque_target: 'wop_private'})}
-        onChanged={vi.fn()}
-        onNewSession={vi.fn()}
-      />,
-    )
-    fireEvent.click(screen.getByRole('button', {name: '继续生成计划'}))
-    await waitFor(() => expect(planningCalls).toHaveLength(1))
-    expect(planningCalls[0].url).toBe('/v1/workspaces/ws_a/sessions/ses_a/task-plan/operations/wop_private/resume')
-
-    planning.unmount()
+  it('uses the Workflow owner endpoint for run recovery', async () => {
     const workflowCalls: {url: string; body: unknown}[] = []
     render(
       <RecoveryBanner
@@ -235,5 +219,40 @@ describe('RecoveryBanner', () => {
     fireEvent.click(screen.getByRole('button', {name: '继续执行'}))
     await waitFor(() => expect(workflowCalls).toHaveLength(1))
     expect(workflowCalls[0].url).toBe('/v1/workflow-runs/wrun_private/resume')
+  })
+
+  it('sends opaque_report_target when resolving a workflow recovery report without checks', async () => {
+    const calls: {url: string; body: unknown}[] = []
+    render(
+      <RecoveryBanner
+        client={client(calls)}
+        workspace="ws_a"
+        session="ses_root"
+        status={base({
+          owner: 'workflow',
+          display_state: 'resumable',
+          allowed_actions: ['resume_workflow', 'quarantine'],
+          opaque_target: 'wrun_private',
+          opaque_target_kind: 'workflow_run',
+          opaque_report_target: 'rrp_wf_private',
+          checks: [],
+        })}
+        onChanged={vi.fn()}
+        onNewSession={vi.fn()}
+      />,
+    )
+
+    expect(screen.queryByText('rrp_wf_private')).toBeNull()
+    expect(screen.queryByText('wrun_private')).toBeNull()
+    fireEvent.click(screen.getByRole('button', {name: '继续工作流'}))
+    await waitFor(() => expect(calls).toHaveLength(1))
+    expect(calls[0]).toEqual(expect.objectContaining({
+      url: '/v1/workspaces/ws_a/sessions/ses_root/workflow-recovery/wrun_private',
+      body: expect.objectContaining({
+        resolution: 'resume',
+        report_id: 'rrp_wf_private',
+        item_id: null,
+      }),
+    }))
   })
 })

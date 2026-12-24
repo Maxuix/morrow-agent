@@ -1,4 +1,4 @@
-"""Transient, line-framed text projection; never writes conversation history."""
+"""Transient, credential-filtered text projection; never writes conversation history."""
 
 from __future__ import annotations
 
@@ -7,8 +7,12 @@ import re
 from morrow.core.domain import redact_workflow_text
 
 _OPEN_SECRET_VALUE = re.compile(
-    r"(?i)(?:[\"']?(?:api[_-]?key|authorization|password|credentials?)[\"']?\s*[:=]"
-    r"\s*[\"']?|--(?:api[-_]?key|authorization|password|credentials?)\s+|Bearer\s+)$"
+    r"(?i)(?:[\"']?(?:api[_-]?key|authorization|password|credentials?)[\"']?"
+    r"(?:\s*[:=]\s*[\"']?)?|--(?:api[-_]?key|authorization|password|credentials?)=?|\bBearer)\s*$"
+)
+_INLINE_VALUE_PREFIX = re.compile(
+    r"(?i)[\"']?(?:api[_-]?key|authorization|password|credentials?)[\"']?\s*[:=]"
+    r"|--(?:api[-_]?key|authorization|password|credentials?)(?:=|\s)|\bBearer\s"
 )
 
 
@@ -19,10 +23,10 @@ def project_text(text: str) -> str:
 
 
 class TextStreamProjection:
-    """Release complete lines so credential fragments cannot escape chunk-by-chunk.
+    """Release complete lines or sentences ending in CJK punctuation.
 
-    The final unterminated line waits for semantic completion. Retry attempts have separate
-    projections; their already displayed text is provisional and never becomes chat history.
+    Inline boundaries are limited to text before any potential credential introducer.
+    All other text retains line framing. Retry attempts have separate projections.
     """
 
     def __init__(self) -> None:
@@ -32,14 +36,19 @@ class TextStreamProjection:
     def feed(self, text: str) -> str:
         self.pending += text
         split = self.pending.rfind("\n") + 1
-        if not split:
-            return ""
         ready = self.pending[:split]
         unfinished = _OPEN_SECRET_VALUE.search(ready)
         if unfinished is not None:
             # Keep an assignment whose value begins on the next line in the same redaction unit.
             split = ready.rfind("\n", 0, unfinished.start()) + 1
-            ready = self.pending[:split]
+        introducer = _INLINE_VALUE_PREFIX.search(self.pending, split)
+        sentence_end = introducer.start() if introducer is not None else len(self.pending)
+        split = max(
+            split, 1 + max(self.pending.rfind(mark, split, sentence_end) for mark in "。！？")
+        )
+        if not split:
+            return ""
+        ready = self.pending[:split]
         self.pending = self.pending[split:]
         visible = project_text(ready)
         self.emitted += visible

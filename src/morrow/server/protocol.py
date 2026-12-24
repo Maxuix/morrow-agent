@@ -8,6 +8,7 @@ field in ``projections``; this module carries shapes, not business rules.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Annotated, Any
 
 from pydantic import Field, field_validator
@@ -19,6 +20,7 @@ from morrow.core.models import ProtocolModel
 from morrow.core.orchestration import GraphPlanningRequest, OrchestrationPolicy
 from morrow.core.workflows.definitions import WorkflowDefinitionSource
 from morrow.core.workflows.patches import FutureGraphPatch
+from morrow.core.workflows.runs import WorkflowCorrection
 
 PROTOCOL_VERSION = 1
 API_PREFIX = "/v1"
@@ -51,8 +53,15 @@ class TaskCreateRequest(CommandRequest):
     session_id: str = Field(min_length=1, max_length=128)
 
 
+class ArchiveGuardRequest(ProtocolModel):
+    session_id: str = Field(min_length=1, max_length=128)
+    expected_updated_at: datetime
+    expected_end_record_id: str | None = Field(default=None, max_length=128)
+
+
 class TaskTransitionRequest(CommandRequest):
     expected_row_version: int | None = Field(default=None, ge=1)
+    archive_guard: ArchiveGuardRequest | None = None
 
 
 class WorkflowStartRequest(CommandRequest):
@@ -66,14 +75,16 @@ class WorkflowStartRequest(CommandRequest):
 
 
 class WorkflowControlRequest(CommandRequest):
-    """Pause / cancel carry no further facts."""
+    expected_row_version: int | None = Field(default=None, ge=1, strict=True)
 
 
-class WorkflowResumeRequest(CommandRequest):
+class WorkflowResumeRequest(WorkflowControlRequest):
+    discard_blocked_steering: bool = Field(default=False, strict=True)
     drive: bool = True
 
 
 class WorkflowRerunRequest(CommandRequest):
+    correction: WorkflowCorrection | None = None
     full: bool = False
 
 
@@ -83,6 +94,7 @@ class WorkflowAbandonRequest(CommandRequest):
 
 class PatchCommandRequest(CommandRequest):
     patch: FutureGraphPatch
+    include_details: bool = False
 
 
 class WorkflowDraftCreateRequest(CommandRequest):
@@ -120,10 +132,7 @@ class AgentDefinitionPublishRequest(CommandRequest):
 
 
 class ApprovalResolveRequest(CommandRequest):
-    approved: bool
-    # Optional explicit §8.5 decision; when present it must agree with
-    # ``approved`` and ``allow_session`` records a session-scoped grant.
-    decision: ApprovalDecision | None = None
+    decision: ApprovalDecision
 
 
 class EventWire(ProtocolModel):
@@ -146,6 +155,7 @@ class MetaWire(ProtocolModel):
     protocol_version: int
     workspace_id: str
     latest_cursor: int = Field(ge=0)
+    instance_id: str | None = None
 
 
 class ReplanDecisionRequest(CommandRequest):

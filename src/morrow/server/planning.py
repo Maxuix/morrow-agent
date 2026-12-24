@@ -4,23 +4,24 @@ from pydantic import Field
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from morrow.core.application import ApplicationError, ApplicationErrorCode
+from morrow.application.node_steer import NodeSteerService
+from morrow.core.application import (
+    ApplicationCommandDisposition,
+    ApplicationError,
+    ApplicationErrorCode,
+)
 from morrow.core.workflows.definitions import WorkflowDefinitionSource
 from morrow.core.workflows.planning import (
     ApplyWorkflowChangeRequest,
     CommandId,
     NodePlanningMetadata,
-    PausePlanningGenerationRequest,
-    PauseWorkflowPlanRequest,
     PlanningValue,
     PlanNodeEdit,
     PlanWorkflowRequest,
     PrepareWorkflowChangeRequest,
     PrepareWorkflowRepairRequest,
-    ResumePlanningGenerationRequest,
-    ResumeWorkflowPlanRequest,
-    SessionId,
     StartWorkflowPlanRequest,
+    WorkflowPlanRunRequest,
 )
 from morrow.server.protocol import CommandRequest
 
@@ -31,6 +32,7 @@ class EditPlanRequest(PlanningValue):
     expected_version: int = Field(ge=1, strict=True)
     source: WorkflowDefinitionSource
     confirm_impact: bool = False
+    confirm_write_access: bool = False
     metadata: dict[str, NodePlanningMetadata] = Field(default_factory=dict, max_length=16)
 
 
@@ -42,23 +44,6 @@ class WorkflowNodeSteerRequest(CommandRequest):
     node_run_id: str = Field(min_length=1, max_length=128)
     text: str = Field(min_length=1, max_length=4096)
     expected_revision: str | None = Field(default=None, max_length=128)
-
-
-class TaskPlanControlRequest(CommandRequest):
-    """Raw user text for state-aware control; not a planning payload.
-
-    ``client_message_id`` is the client-side retry identity: the durable
-    receipt is keyed by ``command_id`` and the pair must stay stable across
-    retries of the same input. ``expected_workflow_run_id`` is the run the
-    client saw when composing the command; when the server's current target
-    no longer matches, the command settles as unresolved instead of acting on
-    a different (or missing) run.
-    """
-
-    session_id: SessionId
-    text: str = Field(min_length=1, max_length=4096)
-    client_message_id: str | None = Field(default=None, min_length=1, max_length=128)
-    expected_workflow_run_id: str | None = Field(default=None, max_length=128)
 
 
 def wire(value):
@@ -74,7 +59,7 @@ def wire(value):
 def operation_wire(value):
     # Stale/expired candidates stay internal evidence; clients read the current draft
     # or the explicit history endpoint instead of a full second source per operation.
-    return wire(value.model_dump(mode="json", exclude={"candidate_source"}))
+    return wire(value.model_dump(mode="json", exclude={"candidate_source", "observation_start"}))
 
 
 def planning_routes(host, parse_body, context):
@@ -84,20 +69,78 @@ def planning_routes(host, parse_body, context):
     def admission(request):
         return context(request).chat.admission
 
+    root = "/v1/workspaces/{workspace_id}/sessions/{session_id}/task-plan"
+    return [
+        *_plan_authoring_routes(host, parse_body, service, admission, root),
+        *_plan_history_routes(host, parse_body, service, context, root),
+        *_plan_execution_routes(host, parse_body, context, admission, root),
+        *_plan_control_routes(host, parse_body, context, root),
+    ]
+
+
+def _plan_authoring_routes(host, parse_body, service, admission, root):
     async def plan(request):
         sid = request.path_params["session_id"]
         if request.method == "GET":
-            return JSONResponse(
-                wire(await host.execute_query(lambda: admission(request).view(sid)))
-            )
-        body = await parse_body(request, PlanWorkflowRequest)
+            workbench = request.query_params.get("view") == "workbench"
+
+            def query():
+                plans = admission(request)
+                view = plans.view(sid, include_history=not workbench, include_usage=not workbench)
+                if workbench:
+                    view["summary_revision"] = plans.summary(sid)["revision"]
+                return view
+
+            return JSONResponse(wire(await host.execute_query(query)))
+        try:
+            body = await parse_body(request, PlanWorkflowRequest)
+        except ApplicationError:
+            request.state.admission_rejected = True
+            raise
         if body.session_id != sid:
             raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Planning Session mismatch")
-        prepared = await host.execute_command(lambda: service(request).begin(body))
+
+        def begin():
+            svc = service(request)
+            try:
+                return svc.begin(body)
+            except ApplicationError:
+                request.state.admission_rejected = (
+                    svc.repo.command(svc.workspace_id, body.command_id) is None
+                )
+                raise
+
+        prepared = await host.execute_command(begin)
         result = await host.execute_preparation(
             lambda: service(request).dispatch(prepared, command=host.execute_command)
         )
         return JSONResponse(operation_wire(result))
+
+    async def plan_summary(request):
+        sid = request.path_params["session_id"]
+        value = await host.execute_query(lambda: admission(request).summary(sid))
+        return JSONResponse(wire(value))
+
+    async def plan_command(request):
+        sid, key = request.path_params["session_id"], request.path_params["command_id"]
+
+        def lookup():
+            svc = service(request)
+            prepared = svc.repo.command(svc.workspace_id, key)
+            if prepared is not None and prepared.session_id == sid:
+                return prepared
+            raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Planning command not found")
+
+        return JSONResponse(operation_wire(await host.execute_query(lookup)))
+
+    async def discard_plan_command(request):
+        sid, key = request.path_params["session_id"], request.path_params["command_id"]
+        operation = await host.execute_command(
+            lambda: service(request).discard_unadmitted(sid, key)
+        )
+        return JSONResponse(
+            {"operation": operation_wire(operation) if operation is not None else None}
+        )
 
     async def edit(request):
         body = await parse_body(request, EditPlanRequest)
@@ -110,6 +153,7 @@ def planning_routes(host, parse_body, context):
                 expected_version=body.expected_version,
                 command_id=body.command_id,
                 confirm_impact=body.confirm_impact,
+                confirm_write_access=body.confirm_write_access,
             )
         )
         return JSONResponse(operation_wire(result))
@@ -121,6 +165,17 @@ def planning_routes(host, parse_body, context):
         )
         return JSONResponse(operation_wire(result))
 
+    return [
+        Route(root, plan, methods=["GET", "POST"]),
+        Route(root + "/summary", plan_summary, methods=["GET"]),
+        Route(root + "/edit", edit, methods=["POST"]),
+        Route(root + "/nodes", edit_node, methods=["POST"]),
+        Route(root + "/commands/{command_id}", plan_command),
+        Route(root + "/commands/{command_id}/discard", discard_plan_command, methods=["POST"]),
+    ]
+
+
+def _plan_history_routes(host, parse_body, service, context, root):
     async def operation(request):
         sid, identity = request.path_params["session_id"], request.path_params["operation_id"]
 
@@ -135,58 +190,58 @@ def planning_routes(host, parse_body, context):
             return JSONResponse(wire(await host.execute_command(lambda: read(service(request)))))
         return JSONResponse(wire(await host.execute_query(lambda: read(service(request)))))
 
-    async def pause_generation(request):
-        """Generation-scoped pause (P05, B coordination with lane D).
-
-        Distinct from the run-scoped /pause: pauses the planning operation
-        itself while it waits on the model; the suspension lands asynchronously
-        and the operation view settles to ``generation.status == "paused"``.
-        """
+    async def operation_history(request):
         sid = request.path_params["session_id"]
-        body = await parse_body(request, PausePlanningGenerationRequest)
-        if body.session_id != sid:
-            raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Planning Session mismatch")
 
-        def command():
-            return operation_wire(service(request).pause(body))
+        def query():
+            svc = service(request)
+            svc.require_active_session(sid)
+            raw_before = request.query_params.get("before")
+            try:
+                operations, cursor = svc.repo.operation_page(
+                    svc.workspace_id,
+                    sid,
+                    before=int(raw_before) if raw_before is not None else None,
+                    limit=int(request.query_params.get("limit", "50")),
+                )
+            except ValueError as exc:
+                raise ApplicationError(
+                    ApplicationErrorCode.INVALID, "Invalid planning history page"
+                ) from exc
+            return {"operations": [operation_wire(op) for op in operations], "next_cursor": cursor}
 
-        return JSONResponse(await host.execute_command(command))
+        return JSONResponse(await host.execute_query(query))
 
-    async def resume_generation(request):
-        """Generation-scoped resume: new request sequence, saved candidate wins.
-
-        When resume returns a prepared input the dispatch runs here and the
-        terminal operation is returned directly (A09: a saved candidate is
-        applied without paying for the same generation request again).
-        """
+    def owned_draft(request):
+        chat = context(request).chat
+        svc = chat.planning
         sid = request.path_params["session_id"]
-        body = await parse_body(request, ResumePlanningGenerationRequest)
-        if body.session_id != sid:
-            raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Planning Session mismatch")
-        svc = service(request)
+        draft_id = request.path_params["draft_id"]
+        chat.require_session(sid)
+        if svc.repo.binding_for_draft(svc.workspace_id, sid, draft_id) is None:
+            raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Planning draft is missing")
+        return svc, draft_id
 
-        def command():
-            return svc.resume(body)
+    async def draft_detail(request):
+        def query():
+            svc, draft_id = owned_draft(request)
+            draft = svc.drafts.get(draft_id)
+            if draft is None:
+                raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Planning draft is missing")
+            version = svc.repo.version(svc.workspace_id, draft_id, draft.draft.row_version)
+            return {
+                "draft": draft,
+                "version": version.model_dump(mode="json", exclude={"source"}) if version else None,
+            }
 
-        result = await host.execute_command(command)
-        if result.prepared is not None:
-            operation = await host.execute_preparation(
-                lambda: svc.dispatch(result.prepared, command=host.execute_command)
-            )
-        else:
-            operation = result.operation
-        return JSONResponse(operation_wire(operation))
+        return JSONResponse(wire(await host.execute_query(query)))
 
     async def history(request):
         def query():
-            svc = service(request)
-            sid = request.path_params["session_id"]
-            binding = svc.repo.binding(svc.workspace_id, sid)
-            if binding is None or binding.current_draft_id != request.path_params["draft_id"]:
-                raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Planning draft is missing")
+            svc, draft_id = owned_draft(request)
             return svc.repo.history(
                 svc.workspace_id,
-                binding.current_draft_id,
+                draft_id,
                 after=int(request.query_params.get("after", "0")),
                 limit=int(request.query_params.get("limit", "50")),
             )
@@ -197,28 +252,41 @@ def planning_routes(host, parse_body, context):
         def query():
             svc = service(request)
             sid = request.path_params["session_id"]
-            svc._session(sid)
+            svc.require_active_session(sid)
             return svc.repo.events(
                 svc.workspace_id, sid, after=int(request.query_params.get("after", "0"))
             )
 
         return JSONResponse(wire(await host.execute_query(query)))
 
-    async def pause(request):
+    return [
+        Route(root + "/operations", operation_history, methods=["GET"]),
+        Route(root + "/operations/{operation_id}", operation, methods=["GET", "POST"]),
+        Route(root + "/drafts/{draft_id}", draft_detail),
+        Route(root + "/drafts/{draft_id}/history", history),
+        Route(root + "/events", events),
+    ]
+
+
+def _plan_execution_routes(host, parse_body, context, admission, root):
+    async def run_control(request, action):
         sid = request.path_params["session_id"]
-        body = await parse_body(request, PauseWorkflowPlanRequest)
+        body = await parse_body(request, WorkflowPlanRunRequest)
         if body.session_id != sid:
             raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Planning Session mismatch")
 
         def command():
-            result = context(request).chat.changes.pause(body)
+            run, receipt = context(request).chat.plan_run_controls.execute(action, body)
             return {
-                "run": admission(request).run_projection(result.run),
-                "replayed": result.replayed,
-                "receipt": result.receipt,
+                "run": admission(request).run_projection(run),
+                "replayed": receipt.disposition is ApplicationCommandDisposition.REPLAY,
+                "receipt": receipt,
             }
 
         return JSONResponse(wire(await host.execute_command(command)))
+
+    async def pause(request):
+        return await run_control(request, "pause")
 
     async def change(request):
         sid = request.path_params["session_id"]
@@ -257,20 +325,7 @@ def planning_routes(host, parse_body, context):
         return JSONResponse(wire(await host.execute_command(command)))
 
     async def resume(request):
-        sid = request.path_params["session_id"]
-        body = await parse_body(request, ResumeWorkflowPlanRequest)
-        if body.session_id != sid:
-            raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Planning Session mismatch")
-
-        def command():
-            result = context(request).chat.changes.resume(body)
-            return {
-                "run": admission(request).run_projection(result.run),
-                "replayed": result.replayed,
-                "receipt": result.receipt,
-            }
-
-        return JSONResponse(wire(await host.execute_command(command)))
+        return await run_control(request, "resume")
 
     async def repair(request):
         sid = request.path_params["session_id"]
@@ -298,9 +353,7 @@ def planning_routes(host, parse_body, context):
         def command():
             started = admission(request).start(body)
             if not started.replayed:
-                from morrow.server.commands import ServerCommands
-
-                ServerCommands(context(request))._emit_run_created(started.run, relation="start")
+                context(request).workflow_drivers.emit_created(started.run, relation="start")
             return {
                 "run": started.run,
                 "receipt": started.receipt,
@@ -309,99 +362,17 @@ def planning_routes(host, parse_body, context):
 
         return JSONResponse(wire(await host.execute_command(command)))
 
-    async def control(request):
-        sid = request.path_params["session_id"]
-        body = await parse_body(request, TaskPlanControlRequest)
-        if body.session_id != sid:
-            raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Planning Session mismatch")
-        receipts = context(request).chat.control_receipts
+    return [
+        Route(root + "/start", start, methods=["POST"]),
+        Route(root + "/pause", pause, methods=["POST"]),
+        Route(root + "/change", change, methods=["POST"]),
+        Route(root + "/apply-change", apply_change, methods=["POST"]),
+        Route(root + "/resume", resume, methods=["POST"]),
+        Route(root + "/repair", repair, methods=["POST"]),
+    ]
 
-        # Acceptance is durable and happens before interpretation (D06): the
-        # raw text is committed first, then classified and executed.
-        accepted, replayed = await host.execute_command(
-            lambda: receipts.accept(
-                sid,
-                command_id=body.command_id,
-                text=body.text,
-                client_message_id=body.client_message_id,
-            )
-        )
-        if replayed and accepted.status != "accepted":
-            # A retried input replays the stored receipt; the command is never
-            # executed twice and the client can reconcile a lost response.
-            return JSONResponse(
-                wire({**accepted.outcome, "receipt": receipts.wire(accepted), "replayed": True})
-            )
 
-        async def run():
-            controls = context(request).chat.controls
-            proposal = await controls.classify(sid, text=body.text)
-            if (
-                body.expected_workflow_run_id is not None
-                and proposal["control"]["target"]["workflow_run_id"]
-                != body.expected_workflow_run_id
-            ):
-                # The run the client composed against is gone or replaced:
-                # settle the receipt normally without executing anything, so
-                # the client keeps its draft and can retry against the fact.
-                return {
-                    "disposition": "unresolved",
-                    "intent": "none",
-                    "message": "执行目标已变化或不存在；请核对当前任务后重试。",
-                    "state": proposal["state"],
-                    "control": proposal["control"],
-                    "deterministic": proposal.get("deterministic", False),
-                }
-            outcome = await controls.execute(
-                sid,
-                proposal=proposal,
-                text=body.text,
-                command_id=body.command_id,
-                command=host.execute_command,
-            )
-            # The response carries the same control projection the decision was
-            # taken from, so a client can route and label without a second read.
-            return {
-                **outcome,
-                "state": proposal["state"],
-                "control": proposal["control"],
-                "deterministic": proposal.get("deterministic", False),
-            }
-
-        try:
-            outcome = await host.execute_preparation(run)
-        except ApplicationError as error:
-            code, message = error.code.value, str(error)
-            await host.execute_command(
-                lambda: receipts.fail(accepted, error_code=code, message=message)
-            )
-            raise
-        except Exception:
-            await host.execute_command(
-                lambda: receipts.fail(accepted, error_code="internal", message=None)
-            )
-            raise
-        settled = await host.execute_command(
-            lambda: receipts.settle(
-                accepted,
-                state=outcome.get("state"),
-                intent=outcome.get("intent"),
-                outcome=outcome,
-            )
-        )
-        return JSONResponse(wire({**outcome, "receipt": receipts.wire(settled)}))
-
-    async def control_receipts(request):
-        sid = request.path_params["session_id"]
-        receipts = context(request).chat.control_receipts
-        after = int(request.query_params.get("after", "0"))
-        limit = int(request.query_params.get("limit", "50"))
-        return JSONResponse(
-            wire(
-                await host.execute_query(lambda: receipts.list(sid, after_unix=after, limit=limit))
-            )
-        )
-
+def _plan_control_routes(host, parse_body, context, root):
     async def node_steer(request):
         sid = request.path_params["session_id"]
         body = await parse_body(request, WorkflowNodeSteerRequest)
@@ -409,8 +380,13 @@ def planning_routes(host, parse_body, context):
             raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Planning Session mismatch")
 
         def run():
-            controls = context(request).chat.controls
-            return controls.node_steer(
+            current = context(request)
+            return NodeSteerService(
+                current.journal,
+                workspace_id=current.workspace_id,
+                id_source=current.application.id_source,
+                clock=current.journal.now,
+            ).node_steer(
                 sid,
                 workflow_run_id=body.workflow_run_id,
                 node_run_id=body.node_run_id,
@@ -421,23 +397,6 @@ def planning_routes(host, parse_body, context):
 
         return JSONResponse(wire(await host.execute_command(run)))
 
-    root = "/v1/workspaces/{workspace_id}/sessions/{session_id}/task-plan"
     return [
         Route(root + "/node-steer", node_steer, methods=["POST"]),
-        Route(root, plan, methods=["GET", "POST"]),
-        Route(root + "/start", start, methods=["POST"]),
-        Route(root + "/pause", pause, methods=["POST"]),
-        Route(root + "/change", change, methods=["POST"]),
-        Route(root + "/apply-change", apply_change, methods=["POST"]),
-        Route(root + "/resume", resume, methods=["POST"]),
-        Route(root + "/repair", repair, methods=["POST"]),
-        Route(root + "/control", control, methods=["POST"]),
-        Route(root + "/control-receipts", control_receipts, methods=["GET"]),
-        Route(root + "/edit", edit, methods=["POST"]),
-        Route(root + "/nodes", edit_node, methods=["POST"]),
-        Route(root + "/operations/{operation_id}", operation, methods=["GET", "POST"]),
-        Route(root + "/operations/{operation_id}/pause", pause_generation, methods=["POST"]),
-        Route(root + "/operations/{operation_id}/resume", resume_generation, methods=["POST"]),
-        Route(root + "/drafts/{draft_id}/history", history),
-        Route(root + "/events", events),
     ]

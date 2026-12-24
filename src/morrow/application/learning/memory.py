@@ -61,6 +61,15 @@ class MemoryApplicationService:
             ProjectKnowledgeSummary(
                 head=head,
                 current_revision=self._current_revision(head.current_revision_id),
+                evidence_count=len(
+                    self.context._query(
+                        lambda head=head: self.journal.list_project_knowledge_evidence(
+                            self.workspace_id, head.current_revision_id
+                        )
+                    )
+                )
+                if head.current_revision_id
+                else 0,
             )
             for head in heads
         )
@@ -68,7 +77,7 @@ class MemoryApplicationService:
         return QueryPage(page, next_cursor)
 
     def get_knowledge(
-        self, knowledge_id: str, *, revision: int | None = None
+        self, knowledge_id: str, *, revision: int | None = None, cursor: str | None = None
     ) -> ProjectKnowledgeView | None:
         head = self.context._query(
             lambda: self.journal.get_project_knowledge_head(self.workspace_id, knowledge_id)
@@ -79,12 +88,24 @@ class MemoryApplicationService:
             isinstance(revision, bool) or not isinstance(revision, int) or revision < 1
         ):
             raise ApplicationError(ApplicationErrorCode.INVALID, "knowledge revision is invalid")
+        if cursor is not None and (
+            revision is not None
+            or not cursor.isascii()
+            or not cursor.isdecimal()
+            or len(cursor) > 18
+            or int(cursor) < 1
+        ):
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID, "knowledge history cursor is invalid"
+            )
         revisions = self.context._query(
             lambda: self.journal.list_project_knowledge_revisions(
                 self.workspace_id,
                 head.knowledge_id,
-                limit=1 if revision is not None else LEARNING_QUERY_MAX_TIMELINE,
+                limit=1 if revision is not None else LEARNING_QUERY_MAX_TIMELINE + 1,
+                before_revision=int(cursor) if cursor else None,
                 revision=revision,
+                latest=True,
             )
         )
         selected = (
@@ -118,6 +139,7 @@ class MemoryApplicationService:
             head=head,
             revision=selected,
             timeline=tuple(timeline),
+            next_cursor=str(timeline[0].revision) if len(revisions) > len(timeline) else None,
             evidence=evidence,
         )
 

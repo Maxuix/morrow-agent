@@ -10,6 +10,7 @@ substitutes a "nearest" workflow.
 """
 
 from morrow.core.application import ApplicationError, ApplicationErrorCode
+from morrow.core.domain import TaskRunPurpose
 
 _DIRECT_PLAN = {
     "mode": "direct",
@@ -20,12 +21,81 @@ _DIRECT_PLAN = {
 }
 
 
+def run_origin_session(run, root_session_id):
+    return (run.origin_session_id or root_session_id) if root_session_id is not None else None
+
+
 class SessionWorkflowOwnership:
     """Resolves Session -> NodeRun -> WorkflowRun -> root Task -> root Session."""
 
     def __init__(self, journal, workspace_id):
         self.journal = journal
         self.workspace_id = workspace_id
+
+    def for_run(self, run_id):
+        run = self.journal.workflows.get_run(self.workspace_id, run_id)
+        if run is None:
+            raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Workflow run is missing")
+        root = self.journal.get_task_run(self.workspace_id, run.root_task_run_id)
+        if root is None or root.purpose is not TaskRunPurpose.USER:
+            raise ApplicationError(ApplicationErrorCode.NEEDS_RECOVERY, "Workflow root is missing")
+        return {
+            "run": run,
+            "origin_session_id": run_origin_session(run, root.session_id),
+            "execution_session_id": root.session_id,
+            "root_task_run_id": root.task_run_id,
+            "root_task": root,
+        }
+
+    def root_sessions_for_runs(self, runs):
+        return self.journal.workflows.root_sessions_for_tasks(
+            self.workspace_id, {run.root_task_run_id for run in runs}
+        )
+
+    def origins_for_runs(self, runs):
+        roots = self.root_sessions_for_runs(runs)
+        return {
+            run.workflow_run_id: run_origin_session(run, roots.get(run.root_task_run_id))
+            for run in runs
+        }
+
+    def acceptance_candidates(self, session_id, *, returned=False):
+        return self.journal.acceptance_candidates(self.workspace_id, session_id, returned=returned)
+
+    def runs_for_session(self, session_id):
+        """Explicitly owned runs, including roots of legacy invoking sessions."""
+        workflows = self.journal.workflows
+        runs = (
+            *workflows.runs_for_root_session(self.workspace_id, session_id),
+            *workflows.runs_for_origin_session(self.workspace_id, session_id),
+        )
+        return tuple({run.workflow_run_id: run for run in runs}.values())
+
+    def origin_for_task(self, task):
+        if task.purpose is TaskRunPurpose.WORKFLOW_NODE:
+            for node in self.journal.workflows.nodes_for_conversation_session(
+                self.workspace_id, task.session_id
+            ):
+                if node.leaf_task_run_id == task.task_run_id:
+                    return self.for_run(node.workflow_run_id)["origin_session_id"]
+        else:
+            for run in self.journal.workflows.runs_for_root_session(
+                self.workspace_id, task.session_id
+            ):
+                if run.root_task_run_id == task.task_run_id and run.origin_session_id is not None:
+                    return run.origin_session_id
+        return task.session_id
+
+    def session_boundary_error(self, session_id):
+        """Shared precondition for forking or archiving user conversations."""
+        if not self.journal.is_user_session(self.workspace_id, session_id):
+            return "Workflow execution Sessions cannot be forked or archived"
+        workflows = self.journal.workflows
+        if workflows.has_active_origin_run(
+            self.workspace_id, session_id
+        ) or workflows.has_active_root_run(self.workspace_id, session_id):
+            return "Session has an active Workflow run"
+        return None
 
     def resolve(self, session_id) -> dict:
         if self.journal.get_session(self.workspace_id, session_id) is None:
@@ -42,6 +112,7 @@ class SessionWorkflowOwnership:
             "workflow_status": None,
             "root_task_run_id": None,
             "root_session_id": None,
+            "origin_session_id": None,
             "plan": None,
         }
         isolated = []
@@ -69,6 +140,11 @@ class SessionWorkflowOwnership:
             self.workspace_id, session_id
         ):
             context["role"] = "root"
+            context["origin_session_id"] = (
+                self.journal.workflows.execution_origin(self.workspace_id, session_id) or session_id
+            )
+            if context["origin_session_id"] != session_id:
+                context["root_session_id"] = session_id
         return context
 
     def _node_context(self, context, node) -> dict:
@@ -91,6 +167,7 @@ class SessionWorkflowOwnership:
         root = self.journal.get_task_run(self.workspace_id, run.root_task_run_id)
         if root is not None:
             context["root_session_id"] = root.session_id
+            context["origin_session_id"] = run_origin_session(run, root.session_id)
         context["plan"] = self._plan_context(run.workflow_revision_id)
         return context
 

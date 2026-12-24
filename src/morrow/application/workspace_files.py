@@ -120,10 +120,12 @@ def _offset(cursor: str | None) -> int:
 class WorkspaceFilesApplicationService:
     """Read and replace source text under one registered workspace root."""
 
-    def __init__(self, root: Path, workspace_id: str) -> None:
+    def __init__(
+        self, root: Path, workspace_id: str, *, excluded_roots: tuple[Path, ...] = ()
+    ) -> None:
         self.workspace_id = workspace_id
         try:
-            resolver = WorkspacePathResolver(root)
+            resolver = WorkspacePathResolver(root, excluded_roots=excluded_roots)
         except LocalFileError as exc:
             raise _local_error(exc) from None
         self.files = WorkspaceFileService(resolver)
@@ -246,9 +248,7 @@ class WorkspaceFilesApplicationService:
                 "文件超过 20 MiB 预览与下载上限",
             )
         try:
-            raw = self.files.filesystem.read_bytes(
-                resolved.target, max_bytes=MAX_PREVIEW_FILE_BYTES
-            )
+            raw = self.files.read_resolved_bytes(resolved.target, max_bytes=MAX_PREVIEW_FILE_BYTES)
         except LocalFileError as exc:
             raise _local_error(exc) from None
         return raw, media_type_for(resolved.relative_path)

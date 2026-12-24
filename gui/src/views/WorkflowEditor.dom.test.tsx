@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { WorkflowDefinitionSourceWire } from '../api/types'
+import { useState } from 'react'
+import type { WorkflowDefinitionSourceWire, WorkflowStatus } from '../api/types'
 import { WorkflowEditor } from './WorkflowEditor'
-import { fixtureAgent, fixtureSource, THREE_STEP_SOURCE, WORKFLOW_EDITOR_FIXTURE } from './editor/fixtures'
+import { fixtureAgent, fixtureSource, THREE_STEP_SOURCE, WORKFLOW_EDITOR_FIXTURE } from '../test/fixtures/workflowEditor'
 
 class ResizeObserverStub {
   observe() {}
@@ -12,6 +13,10 @@ class ResizeObserverStub {
 }
 
 globalThis.ResizeObserver = ResizeObserverStub as unknown as typeof ResizeObserver
+if (!HTMLDialogElement.prototype.showModal) {
+  HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', '') }
+  HTMLDialogElement.prototype.close = function () { this.removeAttribute('open') }
+}
 
 afterEach(cleanup)
 
@@ -30,6 +35,20 @@ function renderEditor(source: WorkflowDefinitionSourceWire = THREE_STEP_SOURCE, 
   return onChange
 }
 
+function renderControlled(statuses: Record<string, WorkflowStatus> = {}) {
+  const changes = vi.fn<(source: WorkflowDefinitionSourceWire) => void>()
+  function Controlled() {
+    const [source, setSource] = useState(THREE_STEP_SOURCE)
+    return <WorkflowEditor source={source} diagnostics={[]} agents={[...WORKFLOW_EDITOR_FIXTURE.agents]}
+      contracts={[]} disabled={false} nodeStatuses={statuses} onChange={next => {
+        setSource(next)
+        changes(next)
+      }} />
+  }
+  render(<Controlled />)
+  return changes
+}
+
 describe('WorkflowEditor semantic DOM', () => {
   it('renders the canvas-first layout and preserves hidden Source fields while editing', () => {
     const onChange = renderEditor()
@@ -46,6 +65,59 @@ describe('WorkflowEditor semantic DOM', () => {
     expect(next.nodes[0]?.task_contract.source_refs).toEqual(original.task_contract.source_refs)
     expect(next.nodes[0]?.input_bindings).toEqual(original.input_bindings)
     expect(next.nodes[0]?.output_contracts).toEqual(original.output_contracts)
+  })
+
+  it('preserves spaces, blank lines and Chinese composition in list fields', () => {
+    const changes = renderControlled()
+    for (const label of ['任务范围', '显式限制']) {
+      const input = screen.getByLabelText<HTMLTextAreaElement>(label)
+      input.focus()
+      fireEvent.change(input, { target: { value: 'first ' } })
+      expect(input.value).toBe('first ')
+      fireEvent.change(input, { target: { value: 'first \n\n' } })
+      fireEvent.compositionStart(input)
+      fireEvent.change(input, { target: { value: 'first \n\nzhong' } })
+      fireEvent.change(input, { target: { value: 'first \n\n中文 ' } })
+      fireEvent.compositionEnd(input, { data: '中文 ' })
+      expect(input.value).toBe('first \n\n中文 ')
+      expect(document.activeElement).toBe(input)
+      const task = changes.mock.lastCall?.[0].nodes[0]?.task_contract
+      expect(label === '任务范围' ? task?.scope : task?.constraints).toEqual(['first ', '', '中文 '])
+    }
+  })
+
+  it('keeps the output and connection input rows mounted through a rename', () => {
+    const changes = renderControlled()
+    const output = screen.getByLabelText<HTMLInputElement>('结果名称 result')
+    output.focus()
+    fireEvent.change(output, { target: { value: '' } })
+    expect(output.value).toBe('')
+    expect(changes).not.toHaveBeenCalled()
+    fireEvent.change(output, { target: { value: 'renamed' } })
+    expect(screen.getByLabelText('结果名称 renamed')).toBe(output)
+    expect(document.activeElement).toBe(output)
+    fireEvent.click(screen.getByRole('button', { name: '编辑连接 research → implement' }))
+    const input = screen.getByLabelText<HTMLInputElement>('目标输入名称 1')
+    input.focus()
+    fireEvent.change(input, { target: { value: '' } })
+    expect(input.value).toBe('')
+    fireEvent.change(input, { target: { value: 'materials' } })
+    expect(document.activeElement).toBe(input)
+    expect(screen.getByLabelText('目标输入名称 1')).toBe(input)
+    fireEvent.click(screen.getByRole('button', { name: '确认连接修改' }))
+    expect(changes.mock.lastCall?.[0].nodes[1]?.input_bindings[0]?.input_name).toBe('materials')
+  })
+
+  it('allows connections and deletion on the Future side of a Past node', () => {
+    const changes = renderControlled({ research: 'completed' })
+    fireEvent.click(screen.getByRole('button', { name: '编辑连接 research → implement' }))
+    expect(screen.getByRole('region', { name: '连接详情' }).textContent).not.toContain('只读')
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    fireEvent.click(within(screen.getByTestId('rf__node-implement')).getByRole('button', { hidden: true }))
+    fireEvent.click(screen.getByRole('button', { name: '删除步骤' }))
+    fireEvent.click(screen.getByRole('button', { name: '确认删除' }))
+    expect(changes.mock.lastCall?.[0].nodes.map(node => node.node_id)).toEqual(['research', 'review'])
+    expect(changes.mock.lastCall?.[0].edges).toEqual([])
   })
 
   it('keeps invalid numeric input local and exposes the advanced settings semantics', () => {
@@ -113,11 +185,16 @@ describe('WorkflowEditor semantic DOM', () => {
 
   it('shows node deletion impact before removing a non-final step', () => {
     const onChange = renderEditor()
-    fireEvent.click(screen.getByRole('button', { name: '删除步骤' }))
+    const trigger = screen.getByRole('button', { name: '删除步骤' })
+    trigger.focus()
+    fireEvent.click(trigger)
     expect(screen.getByText('确认删除步骤')).toBeTruthy()
     expect(screen.getByText('受影响的控制依赖：research->implement')).toBeTruthy()
     expect(onChange).not.toHaveBeenCalled()
-    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '取消' }))
+    fireEvent(screen.getByRole('dialog', { name: '确认删除步骤' }), new Event('cancel', {cancelable: true}))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(document.activeElement).toBe(trigger)
     expect(onChange).not.toHaveBeenCalled()
   })
 
@@ -159,5 +236,32 @@ describe('WorkflowEditor semantic DOM', () => {
     const typed = typedChange.mock.lastCall?.[0] as WorkflowDefinitionSourceWire
     expect(typed.nodes[0]?.output_contracts[0]?.kind).toBe('ImplementationPatch')
     expect(typed.nodes[1]?.input_bindings[0]).toMatchObject({ accepts: { kind: 'TextResult', version: 1 } })
+  })
+
+  it('lists steps before inspector on narrow screens, preserves selection on return, and keeps a single arrange button', () => {
+    vi.stubGlobal('matchMedia', vi.fn(() => ({
+      matches: true,
+      media: '(max-width: 900px)',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })))
+    try {
+      renderEditor()
+      expect(screen.getAllByRole('button', { name: '整理布局' })).toHaveLength(1)
+      const stepList = screen.getByRole('region', { name: '步骤列表' })
+      expect(stepList).toBeTruthy()
+      const panels = document.querySelector('.workflow-editor-panels')!
+      expect(panels.classList.contains('is-inspector-open')).toBe(false)
+
+      // Enter details from step list, then return while keeping selected node marked.
+      fireEvent.click(within(stepList).getByRole('button', { name: /根据背景信息完成实现工作/ }))
+      expect(panels.classList.contains('is-inspector-open')).toBe(true)
+      const backBtn = screen.getByRole('button', { name: /返回步骤列表/ })
+      fireEvent.click(backBtn)
+      expect(panels.classList.contains('is-inspector-open')).toBe(false)
+      expect(within(stepList).getByRole('button', { name: /根据背景信息完成实现工作（当前选中）/ }).getAttribute('aria-current')).toBe('step')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

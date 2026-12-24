@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from typing import Any
 
 from morrow.adapters.state.journal import SqliteOperationalJournal
 from morrow.application.api_context import ApplicationCommandContext
@@ -27,6 +28,7 @@ from morrow.application.preferences.reviewer import PreferenceReviewRunner
 from morrow.application.recovery import RecoveryService
 from morrow.application.tasks import TaskService
 from morrow.application.turns import TurnSubmitResult
+from morrow.application.workflows.session_ownership import SessionWorkflowOwnership
 from morrow.core.application import (
     ApplicationCommandResult,
     ApplicationError,
@@ -40,8 +42,10 @@ from morrow.core.domain import (
     WORKSPACE_ID_PREFIX,
     DurableSession,
     DurableTaskRun,
+    SessionHealth,
     SessionLifecycle,
     TaskOutcome,
+    TaskRunPurpose,
     sha256_digest,
     validate_prefixed_id,
 )
@@ -164,16 +168,15 @@ class OperationalApplicationService:
         return self._query(lambda: self.journal.get_session(self.workspace_id, session_id))
 
     def list_sessions(
-        self, *, cursor: str | None = None, limit: int = 50, include_execution: bool = True
+        self, *, cursor: str | None = None, limit: int = 50, include_execution: bool = False
     ) -> QueryPage[DurableSession]:
         offset = self._offset(cursor, limit)
-        items = self._query(
-            lambda: self.journal.list_sessions(
-                self.workspace_id, include_execution=include_execution
+        items, next_cursor = self._query(
+            lambda: self.journal.list_session_page(
+                self.workspace_id, offset=offset, limit=limit, include_execution=include_execution
             )
         )
-        page = items[offset : offset + limit]
-        return QueryPage(page, str(offset + len(page)) if offset + len(page) < len(items) else None)
+        return QueryPage(items, next_cursor)
 
     def get_task(self, task_run_id: str) -> DurableTaskRun | None:
         return self._query(lambda: self.journal.get_task_run(self.workspace_id, task_run_id))
@@ -540,8 +543,10 @@ class OperationalApplicationService:
     def list_project_knowledge(self, **kwargs):
         return self.memory.list_knowledge(**kwargs)
 
-    def get_project_knowledge(self, knowledge_id: str, *, revision: int | None = None):
-        return self.memory.get_knowledge(knowledge_id, revision=revision)
+    def get_project_knowledge(
+        self, knowledge_id: str, *, revision: int | None = None, cursor: str | None = None
+    ):
+        return self.memory.get_knowledge(knowledge_id, revision=revision, cursor=cursor)
 
     def list_memory_selections(self, **kwargs):
         return self.memory.list_selections(**kwargs)
@@ -787,14 +792,16 @@ class OperationalApplicationService:
             expected_row_version=expected_row_version,
         )
 
-    def cleanup_orphans(self, *, dry_run: bool = True):
+    def cleanup_orphans(self, *, dry_run: bool = True, expected_digest: str | None = None):
         if not dry_run:
             getattr(self, "maintenance_check", lambda: None)()
         if self.artifacts is None:
             raise ApplicationError(
                 ApplicationErrorCode.UNAVAILABLE, "Artifact service is unavailable"
             )
-        return ArtifactCleanupService(self.artifacts).run(dry_run=dry_run)
+        return ArtifactCleanupService(self.artifacts).run(
+            dry_run=dry_run, expected_digest=expected_digest
+        )
 
     def create_checkpoint(
         self,
@@ -1185,6 +1192,9 @@ class OperationalApplicationService:
                 raise ApplicationError(
                     ApplicationErrorCode.INVALID, "deleted Session cannot be archived"
                 )
+            boundary = SessionWorkflowOwnership(txn, self.workspace_id)
+            if error := boundary.session_boundary_error(session_id):
+                raise ApplicationError(ApplicationErrorCode.INVALID, error)
             if current.current_task_run_id is not None:
                 raise ApplicationError(
                     ApplicationErrorCode.INVALID,
@@ -1320,16 +1330,170 @@ class OperationalApplicationService:
         *,
         command_id: str | None = None,
         expected_row_version: int | None = None,
+        archive_guard: Mapping[str, Any] | Any | None = None,
+        archive_session_driving: bool = False,
     ) -> ApplicationCommandResult[DurableTaskRun]:
-        return self._task_command(
-            "task_cancel",
-            {"task_run_id": task_run_id, "expected_row_version": expected_row_version},
-            command_id,
-            lambda cid: self.tasks.cancel(
-                task_run_id, command_id=cid, expected_row_version=expected_row_version
-            ),
-            event_type="task.cancelled",
-        )
+        if archive_guard is None:
+            return self._task_command(
+                "task_cancel",
+                {"task_run_id": task_run_id, "expected_row_version": expected_row_version},
+                command_id,
+                lambda cid: self.tasks.cancel(
+                    task_run_id, command_id=cid, expected_row_version=expected_row_version
+                ),
+                event_type="task.cancelled",
+            )
+
+        if isinstance(archive_guard, Mapping):
+            guard_session_id = str(archive_guard["session_id"])
+            raw_updated_at = archive_guard["expected_updated_at"]
+            guard_expected_updated_at = (
+                raw_updated_at
+                if isinstance(raw_updated_at, datetime)
+                else datetime.fromisoformat(str(raw_updated_at))
+            )
+            guard_expected_end_record_id = archive_guard.get("expected_end_record_id")
+        else:
+            guard_session_id = str(archive_guard.session_id)
+            guard_expected_updated_at = archive_guard.expected_updated_at
+            guard_expected_end_record_id = archive_guard.expected_end_record_id
+        if guard_expected_updated_at.tzinfo is None:
+            guard_expected_updated_at = guard_expected_updated_at.replace(tzinfo=UTC)
+        else:
+            guard_expected_updated_at = guard_expected_updated_at.astimezone(UTC)
+
+        operation = "task_cancel"
+        payload = {
+            "task_run_id": task_run_id,
+            "expected_row_version": expected_row_version,
+            "archive_guard": {
+                "session_id": guard_session_id,
+                "expected_updated_at": guard_expected_updated_at.isoformat(),
+                "expected_end_record_id": guard_expected_end_record_id,
+            },
+        }
+        command_id, digest, replay = self._prepare(operation, payload, command_id)
+        if replay is not None:
+            value = self._require_task(replay.result_id or "")
+            return ApplicationCommandResult(value, replay)
+
+        def work(txn: SqliteOperationalJournal):
+            existing = self._replay_in_txn(txn, command_id, digest)
+            if existing is not None:
+                return ApplicationCommandResult(
+                    self._require_task(existing.result_id or ""), existing
+                )
+            session = txn.get_session(self.workspace_id, guard_session_id)
+            if session is None or session.lifecycle is SessionLifecycle.DELETED:
+                raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Session is missing")
+            if session.lifecycle is not SessionLifecycle.ACTIVE:
+                raise ApplicationError(
+                    ApplicationErrorCode.STALE,
+                    "Session is no longer active; refresh and retry",
+                    details={"reason": "session_not_active"},
+                )
+            task = txn.get_task_run(self.workspace_id, task_run_id)
+            if task is None:
+                raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "TaskRun is missing")
+            if task.session_id != guard_session_id or session.current_task_run_id != task_run_id:
+                raise ApplicationError(
+                    ApplicationErrorCode.STALE,
+                    "Session current task changed; refresh and retry",
+                    details={"reason": "current_task_changed"},
+                )
+            if expected_row_version is None:
+                raise ApplicationError(
+                    ApplicationErrorCode.INVALID, "Archive guard requires a task row version"
+                )
+            if task.row_version != expected_row_version:
+                raise ApplicationError(
+                    ApplicationErrorCode.STALE,
+                    "TaskRun row version is stale; refresh and retry",
+                    details={"reason": "task_row_version_stale"},
+                )
+            if session.updated_at != guard_expected_updated_at:
+                raise ApplicationError(
+                    ApplicationErrorCode.STALE,
+                    "Session state changed; refresh and retry",
+                    details={"reason": "session_updated_at_stale"},
+                )
+            if session.health is not SessionHealth.OK or task.purpose is not TaskRunPurpose.USER:
+                raise ApplicationError(
+                    ApplicationErrorCode.STALE, "Session or task no longer allows archive"
+                )
+            if archive_session_driving or txn.interactions.pending(
+                self.workspace_id, guard_session_id
+            ):
+                raise ApplicationError(
+                    ApplicationErrorCode.STALE,
+                    "Session activity changed; refresh and retry",
+                    details={"reason": "session_busy"},
+                )
+            ownership = SessionWorkflowOwnership(txn, self.workspace_id)
+            if error := ownership.session_boundary_error(guard_session_id):
+                raise ApplicationError(ApplicationErrorCode.STALE, error)
+            records = txn.load_effective_records(self.workspace_id, guard_session_id)
+            actual_end_id = records[-1].record_id if records else None
+            if actual_end_id != guard_expected_end_record_id:
+                raise ApplicationError(
+                    ApplicationErrorCode.STALE,
+                    "Session history changed; refresh and retry",
+                    details={"reason": "history_changed"},
+                )
+
+            result = self.tasks.cancel(
+                task_run_id, command_id=command_id, expected_row_version=expected_row_version
+            )
+            if result.kind == "replay" and result.task is not None:
+                return ApplicationCommandResult(result.task, result.receipt)
+            if result.task is None:
+                raise ApplicationError(
+                    ApplicationErrorCode.NEEDS_RECOVERY, "Task command result is missing"
+                )
+            event = self._event(
+                txn,
+                event_type="task.cancelled",
+                aggregate_kind="task",
+                aggregate_id=result.task.task_run_id,
+                payload={
+                    "status": result.task.status.value,
+                    "row_version": result.task.row_version,
+                },
+            )
+            receipt = self._receipt(
+                txn,
+                command_id=command_id,
+                operation=operation,
+                digest=digest,
+                session_id=result.task.session_id,
+                result_kind="task",
+                result_id=result.task.task_run_id,
+                row_version=result.task.row_version,
+                event_cursor=event.cursor,
+            )
+            post_session = txn.get_session(self.workspace_id, guard_session_id)
+            post_records = txn.load_effective_records(self.workspace_id, guard_session_id)
+            archive_precondition = (
+                {
+                    "session_id": post_session.session_id,
+                    # Match the version spelling in the JSON session projection.
+                    "updated_at": post_session.model_dump(mode="json", include={"updated_at"})[
+                        "updated_at"
+                    ],
+                    "end_record_id": post_records[-1].record_id if post_records else None,
+                }
+                if post_session is not None
+                else None
+            )
+            return ApplicationCommandResult(
+                result.task,
+                receipt,
+                meta={"archive_precondition": archive_precondition}
+                if archive_precondition is not None
+                else None,
+            )
+
+        return self._translate(lambda: self.journal.transact(work))
 
     def task_resume(
         self,

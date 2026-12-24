@@ -66,6 +66,16 @@ class ReplanRequest(PlanningFacts):
         return self
 
 
+class ReplanSignalDisposition(ProtocolModel):
+    """Durable, auditable terminal disposition of a signal without a ReplanProposal."""
+
+    status: Literal["dismissed", "dispatch_failed", "rejected"]
+    reason: str = Field(min_length=1, max_length=256)
+    decided_by: Literal["system", "user"] = "system"
+    command_id: str | None = Field(default=None, min_length=1, max_length=128)
+    decided_at: datetime
+
+
 class ReplanSignal(PlanningFacts):
     signal_id: str = Field(pattern=r"^rsig_[A-Za-z0-9_-]+$")
     workspace_id: WorkspaceId
@@ -73,6 +83,7 @@ class ReplanSignal(PlanningFacts):
     node_run_id: str = Field(pattern=r"^nrun_[A-Za-z0-9_-]+$")
     request: ReplanRequest
     created_at: datetime
+    disposition: ReplanSignalDisposition | None = None
 
 
 class ReplanProposal(ProtocolModel):

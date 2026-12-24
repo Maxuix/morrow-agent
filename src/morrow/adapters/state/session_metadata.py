@@ -6,6 +6,22 @@ from morrow.core.application import ApplicationError, ApplicationErrorCode
 from morrow.core.domain import redact_workflow_text
 
 DEFAULT_SESSION_TITLE = "新对话"
+MAX_SESSION_PAGE_SIZE = 1000
+
+INVALID_SESSION_METADATA_SQL = """
+    CASE
+        WHEN metadata_json IS NULL THEN 0
+        WHEN NOT json_valid(metadata_json) THEN 1
+        WHEN json_type(metadata_json) <> 'object' THEN 1
+        ELSE COALESCE(json_type(metadata_json,'$.title') NOT IN ('text','null'),0)
+          OR COALESCE(json_type(metadata_json,'$.pinned') NOT IN ('true','false'),0)
+          OR COALESCE(json_type(metadata_json,'$.revision') <> 'integer',0)
+    END
+"""
+
+
+def invalid_session_metadata():
+    return ApplicationError(ApplicationErrorCode.UNAVAILABLE, "Session metadata is invalid")
 
 
 def safe_title(text):
@@ -23,21 +39,29 @@ class SessionMetadataJournal:
         row = self.backend.read_one(
             "SELECT metadata_json FROM sessions WHERE session_id=?", (session_id,)
         )
-        metadata = {}
-        if row and row[0]:
-            try:
-                parsed = json.loads(row[0])
-                if not isinstance(parsed, dict):
-                    raise ValueError("metadata payload must be an object")
-                metadata = parsed
-            except (TypeError, ValueError) as exc:
-                raise ApplicationError(
-                    ApplicationErrorCode.UNAVAILABLE, "Session metadata is invalid"
-                ) from exc
+        return self.decode(row[0] if row else None)
+
+    @staticmethod
+    def decode(raw):
+        try:
+            metadata = json.loads(raw) if raw is not None else {}
+            if not isinstance(metadata, dict):
+                raise ValueError("metadata payload must be an object")
+            title = metadata.get("title")
+            pinned = metadata.get("pinned", False)
+            revision = metadata.get("revision", 0)
+            if title is not None and not isinstance(title, str):
+                raise ValueError("metadata title must be text")
+            if type(pinned) is not bool:
+                raise ValueError("metadata pin must be boolean")
+            if type(revision) is not int:
+                raise ValueError("metadata revision must be an integer")
+        except (TypeError, ValueError, RecursionError):
+            raise invalid_session_metadata() from None
         return {
-            "title": metadata.get("title") or DEFAULT_SESSION_TITLE,
-            "pinned": bool(metadata.get("pinned", False)),
-            "revision": int(metadata.get("revision", 0)),
+            "title": title or DEFAULT_SESSION_TITLE,
+            "pinned": bool(pinned),
+            "revision": revision,
         }
 
     def update(self, workspace_id, session_id, *, expected_revision, title=None, pinned=None):
@@ -69,11 +93,7 @@ class SessionMetadataJournal:
 
     def default_title(self, workspace_id, session_id, text):
         current = self.get(workspace_id, session_id)
-        # Keep the first user Prompt as the title when no explicit title was
-        # saved. The legacy short-id fallback is also treated as untitled so
-        # existing Sessions become readable on their next interaction.
-        legacy = "对话 " + session_id[-8:]
-        if current["title"] not in {DEFAULT_SESSION_TITLE, legacy}:
+        if current["title"] != DEFAULT_SESSION_TITLE:
             return
         self.backend.transact(
             lambda: self.backend.executor().execute(
@@ -92,37 +112,3 @@ class SessionMetadataJournal:
                 ),
             )
         )
-
-    def search(
-        self, workspace_id, *, text="", archived=False, offset=0, limit=50, include_execution=False
-    ):
-        if len(text) > 120 or not 0 <= offset <= 1000000 or not 1 <= limit <= 100:
-            raise ApplicationError(ApplicationErrorCode.INVALID, "Invalid Session search")
-        # Internal execution containers (isolated workflow node conversations)
-        # are filtered in SQL before pagination so cursors and page sizes stay
-        # correct; the toggle keeps an explicit entry point for them.
-        scope = (
-            ""
-            if include_execution
-            else (
-                "AND NOT (EXISTS (SELECT 1 FROM task_runs wt WHERE wt.workspace_id=s.workspace_id "
-                "AND wt.session_id=s.session_id AND wt.purpose='workflow_node') "
-                "AND NOT EXISTS (SELECT 1 FROM task_runs ut WHERE ut.workspace_id=s.workspace_id "
-                "AND ut.session_id=s.session_id AND ut.purpose='user')) "
-            )
-        )
-        rows = self.backend.read_all(
-            "SELECT s.session_id FROM sessions s "
-            "WHERE s.workspace_id=? AND s.lifecycle=? AND instr(lower(COALESCE(NULLIF(json_extract(s.metadata_json,'$.title'),''),?) || ' ' || s.session_id),lower(?))>0 "
-            + scope
-            + "ORDER BY COALESCE(json_extract(s.metadata_json,'$.pinned'),0) DESC,s.updated_at_unix DESC,s.session_id LIMIT ? OFFSET ?",
-            (
-                workspace_id,
-                "archived" if archived else "active",
-                DEFAULT_SESSION_TITLE,
-                text,
-                limit + 1,
-                offset,
-            ),
-        )
-        return [row[0] for row in rows[:limit]], str(offset + limit) if len(rows) > limit else None

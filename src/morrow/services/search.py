@@ -49,6 +49,7 @@ class WorkspaceSearchService:
                 relative_root=resolved.relative_path,
                 query=query,
                 max_line_chars=max_line_chars,
+                excluded_roots=self.files.resolver.excluded_roots,
             )
         except SearchAdapterError as exc:
             raise LocalFileError(exc.code, exc.message) from exc

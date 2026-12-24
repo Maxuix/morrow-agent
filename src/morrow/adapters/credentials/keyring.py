@@ -1,17 +1,8 @@
-"""Credential stores.  Secrets are never represented in public state models."""
+"""OS keyring credential store with lazy third-party import and error sanitization."""
 
 from __future__ import annotations
 
-import os
-
-
-class CredentialAccessError(RuntimeError):
-    """Keychain/backend failure with a stable, secret-free recovery message."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
+from morrow.core.credentials import CredentialAccessError, CredentialBackend
 
 
 def translate_keyring_error(exc: BaseException) -> CredentialAccessError:
@@ -34,42 +25,39 @@ def translate_keyring_error(exc: BaseException) -> CredentialAccessError:
     )
 
 
-class MemoryCredentialStore:
-    def __init__(self) -> None:
-        self._values: dict[str, str] = {}
-
-    def get(self, ref: str) -> str | None:
-        return self._values.get(ref)
-
-    def set(self, ref: str, secret: str) -> None:
-        self._values[ref] = secret
-
-    def delete(self, ref: str) -> None:
-        self._values.pop(ref, None)
+def _load_keyring():
+    try:
+        import keyring
+    except Exception:
+        raise CredentialAccessError(
+            "unavailable", "无法加载系统凭据库，请检查 keyring 安装"
+        ) from None
+    return keyring
 
 
 class KeyringCredentialStore:
     service_name = "morrow"
 
-    def get(self, ref: str) -> str | None:
-        import keyring
+    @property
+    def source(self) -> CredentialBackend:
+        return "keyring"
 
+    def get(self, ref: str) -> str | None:
+        keyring = _load_keyring()
         try:
             return keyring.get_password(self.service_name, ref)
         except Exception as exc:
             raise translate_keyring_error(exc) from None
 
     def set(self, ref: str, secret: str) -> None:
-        import keyring
-
+        keyring = _load_keyring()
         try:
             keyring.set_password(self.service_name, ref, secret)
         except Exception as exc:
             raise translate_keyring_error(exc) from None
 
     def delete(self, ref: str) -> None:
-        import keyring
-
+        keyring = _load_keyring()
         try:
             keyring.delete_password(self.service_name, ref)
         except keyring.errors.PasswordDeleteError:
@@ -78,6 +66,4 @@ class KeyringCredentialStore:
             raise translate_keyring_error(exc) from None
 
 
-def environment_credential(provider_id: str) -> str | None:
-    key = f"MORROW_{provider_id.upper().replace('-', '_')}_API_KEY"
-    return os.environ.get(key)
+__all__ = ["KeyringCredentialStore", "translate_keyring_error"]

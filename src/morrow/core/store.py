@@ -20,10 +20,12 @@ BACKUPS_DIRNAME = "backups"
 OPERATIONAL_BACKUPS_DIRNAME = "operational"
 LOCKS_DIRNAME = "locks"
 MAINTENANCE_LOCK_NAME = "operational-store.lock"
+CREDENTIALS_FILENAME = "credentials.json"
+CREDENTIALS_LOCK_NAME = "credentials.lock"
 
 APPLICATION_ID = 0x4D4F5257
 APPLICATION_NAME = "morrow-operational-store"
-SUPPORTED_SCHEMA_VERSION = 50
+SUPPORTED_SCHEMA_VERSION = 58
 BUSY_TIMEOUT_MS = 250
 WRITE_RETRY_ATTEMPTS = 8
 DIRECTORY_MODE = 0o700
@@ -111,8 +113,6 @@ class StoreClassification:
 class StoreIdentity:
     application_id: int
     user_version: int
-    application_name: str | None
-    schema_version: int | None
 
 
 @dataclass(frozen=True)

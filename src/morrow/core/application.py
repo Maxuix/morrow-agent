@@ -7,6 +7,7 @@ state transitions and are safe to replay as bounded, sanitized facts.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -30,7 +31,57 @@ from morrow.core.models import ProtocolModel, utc_now
 APPLICATION_EVENT_ID_PREFIX = "evt"
 APPLICATION_EVENT_SCHEMA_VERSION = 1
 APPLICATION_EVENT_MAX_BYTES = 32 * 1024
+APPLICATION_ERROR_DETAILS_MAX_BYTES = 16 * 1024
 _EVENT_TOKEN_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
+_SAFE_ERROR_DETAIL_KEYS = (
+    "reason",
+    "reasons",
+    "workspace_id",
+    "session_id",
+    "expected_revision",
+    "current_revision",
+    "refresh_required",
+)
+
+
+def _sanitize_error_details(details: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not details:
+        return None
+    try:
+        raw = canonical_json_bytes(details)
+        require_payload_budget(
+            raw, APPLICATION_ERROR_DETAILS_MAX_BYTES, label="application error details"
+        )
+        refuse_secret_material(raw, label="application error details", profile="legacy_strict")
+        refuse_secret_material(
+            raw, label="application error details", profile="workflow_value_sensitive"
+        )
+        loaded = json.loads(raw.decode("utf-8"))
+        return loaded if isinstance(loaded, dict) and loaded else None
+    except Exception:
+        preserved: dict[str, Any] = {}
+        for key in _SAFE_ERROR_DETAIL_KEYS:
+            if key not in details:
+                continue
+            candidate = {key: details[key]}
+            try:
+                raw = canonical_json_bytes(candidate)
+                require_payload_budget(
+                    raw, APPLICATION_ERROR_DETAILS_MAX_BYTES // 2, label="application error details"
+                )
+                refuse_secret_material(
+                    raw, label="application error details", profile="legacy_strict"
+                )
+                refuse_secret_material(
+                    raw, label="application error details", profile="workflow_value_sensitive"
+                )
+                preserved[key] = json.loads(raw.decode("utf-8"))[key]
+            except Exception:
+                continue
+        preserved["details_omitted"] = True
+        preserved.setdefault("refresh_required", True)
+        return preserved
+
 
 # Additive Stage 8 lifecycle types (authorized 2026-09-03): the minimum the
 # observer surface needs. Query/polling remains the complete fallback path for
@@ -65,10 +116,17 @@ class ApplicationErrorCode(StrEnum):
 class ApplicationError(RuntimeError):
     """Stable error exposed by the command/query boundary."""
 
-    def __init__(self, code: ApplicationErrorCode, message: str) -> None:
+    def __init__(
+        self,
+        code: ApplicationErrorCode,
+        message: str,
+        *,
+        details: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.details = _sanitize_error_details(details)
 
 
 class ApplicationCommandDisposition(StrEnum):
@@ -168,3 +226,4 @@ class QueryPage[T]:
 class ApplicationCommandResult[T]:
     value: T
     receipt: ApplicationCommandReceipt | None = None
+    meta: dict[str, Any] | None = None

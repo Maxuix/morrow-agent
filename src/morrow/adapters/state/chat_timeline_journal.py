@@ -183,7 +183,7 @@ class ChatTimelineJournal:
             "e.agent_run_id, e.turn_id, e.approval_id, e.created_at_unix, e.closed_at_unix, "
             "e.error_code, e.result_envelope_json"
         )
-        order = " ORDER BY e.created_at_unix ASC, e.ordinal ASC, e.tool_execution_id ASC LIMIT ?"
+        order = " ORDER BY e.created_at_unix DESC, e.ordinal DESC, e.tool_execution_id DESC LIMIT ?"
         if visible_scope is None:
             rows = self.backend.read_all(
                 "SELECT "
@@ -202,19 +202,18 @@ class ChatTimelineJournal:
                 "SELECT " + columns + ",e.session_id FROM tool_executions e "
                 "JOIN visible v ON v.session_id=e.session_id "
                 "LEFT JOIN conversation_records c ON c.record_id=e.assistant_record_id "
-                "WHERE e.workspace_id=? AND (e.session_id=? OR e.tool_name IN ('computer_observe','computer_action')) "
+                "WHERE e.workspace_id=? "
                 "AND (v.cutoff IS NULL OR (c.session_id=e.session_id AND c.conversation_position<=v.cutoff))"
                 + order,
                 (
                     json.dumps(dict(visible_scope.cutoffs)),
                     json.dumps(leaves),
                     workspace_id,
-                    session_id,
                     int(limit),
                 ),
             )
         facts = []
-        for row in rows:
+        for row in reversed(rows):
             fact = dict(
                 zip(
                     (
@@ -321,6 +320,7 @@ class ChatTimelineIndexRepository:
         *,
         item_id,
         revision,
+        source_position,
         occurred_at_unix,
         updated_at_unix,
         source_state,
@@ -328,13 +328,14 @@ class ChatTimelineIndexRepository:
         availability=None,
     ) -> None:
         self._executor().execute(
-            "UPDATE chat_timeline_entries SET item_id=?, revision=?, occurred_at_unix=?, "
+            "UPDATE chat_timeline_entries SET item_id=?, revision=?, source_position=?, occurred_at_unix=?, "
             "updated_at_unix=?, source_state=?, content_ref=COALESCE(?,content_ref), "
             "availability=COALESCE(?,availability) "
             "WHERE workspace_id=? AND root_session_id=? AND timeline_position=?",
             (
                 item_id,
                 revision,
+                source_position,
                 occurred_at_unix,
                 updated_at_unix,
                 source_state,
@@ -381,21 +382,52 @@ class ChatTimelineIndexRepository:
 
     # --- reads ---
 
-    def page(self, workspace_id, root_session_id, *, before_position, limit):
+    @staticmethod
+    def _visible_entries(scope):
+        if scope is None:
+            return "", ()
+        clauses = []
+        params = []
+        for session, cut in scope.cutoffs.items():
+            if cut is None:
+                clauses.append("source_session_id=?")
+                params.append(session)
+            else:
+                clauses.append("(source_session_id=? AND source_position<=?)")
+                params.extend((session, cut))
+        leaves = sorted(scope.run_leaf_sessions - scope.cutoffs.keys())
+        if leaves:
+            clauses.append("source_session_id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(leaves))
+        return " AND (" + (" OR ".join(clauses) or "0") + ") ", tuple(params)
+
+    def visible_head(self, workspace_id, scope):
+        where, params = self._visible_entries(scope)
+        return self.backend.read_one(
+            "SELECT COALESCE(MAX(timeline_position),-1), COALESCE(SUM(revision),0) "
+            "FROM chat_timeline_entries WHERE workspace_id=? AND root_session_id=?" + where,
+            (workspace_id, scope.root_session_id, *params),
+        )
+
+    def page(self, workspace_id, root_session_id, *, before_position, limit, scope=None):
+        where, params = self._visible_entries(scope)
         rows = self.backend.read_all(
             f"SELECT {','.join(_ENTRY_COLUMNS)} FROM chat_timeline_entries "
             "WHERE workspace_id=? AND root_session_id=? AND timeline_position<? "
-            "ORDER BY timeline_position DESC LIMIT ?",
-            (workspace_id, root_session_id, before_position, limit),
+            + where
+            + "ORDER BY timeline_position DESC LIMIT ?",
+            (workspace_id, root_session_id, before_position, *params, limit),
         )
         return [row for row in (_entry_row(row) for row in rows) if row is not None]
 
-    def after(self, workspace_id, root_session_id, after_position, *, limit):
+    def after(self, workspace_id, root_session_id, after_position, *, limit, scope=None):
+        where, params = self._visible_entries(scope)
         rows = self.backend.read_all(
             f"SELECT {','.join(_ENTRY_COLUMNS)} FROM chat_timeline_entries "
             "WHERE workspace_id=? AND root_session_id=? AND timeline_position>? "
-            "ORDER BY timeline_position ASC LIMIT ?",
-            (workspace_id, root_session_id, after_position, limit),
+            + where
+            + "ORDER BY timeline_position ASC LIMIT ?",
+            (workspace_id, root_session_id, after_position, *params, limit),
         )
         return [row for row in (_entry_row(row) for row in rows) if row is not None]
 
@@ -441,45 +473,55 @@ class ChatTimelineIndexRepository:
             ),
         )
 
-    def latest_content(self, workspace_id, session_id, activity_id):
+    def latest_content(self, workspace_id, session_id, activity_id, *, revision=None):
+        condition = "AND revision=? " if revision is not None else ""
+        args = (workspace_id, session_id, activity_id)
         row = self.backend.read_one(
             "SELECT content_id,activity_id,revision,kind,body,committed_offset,total_length,"
             "availability,created_at_unix,updated_at_unix FROM chat_activity_content "
             "WHERE workspace_id=? AND session_id=? AND activity_id=? "
-            "ORDER BY revision DESC LIMIT 1",
-            (workspace_id, session_id, activity_id),
+            + condition
+            + "ORDER BY revision DESC LIMIT 1",
+            (*args, revision) if revision is not None else args,
         )
         return _content_row(row)
 
-    def find_content_by_activity(self, workspace_id, activity_id):
-        """Locate one activity's durable content across owning sessions."""
-
-        row = self.backend.read_one(
-            "SELECT content_id,session_id,activity_id,revision,kind,body,committed_offset,"
-            "total_length,availability,created_at_unix,updated_at_unix FROM chat_activity_content "
-            "WHERE workspace_id=? AND activity_id=? ORDER BY revision DESC LIMIT 1",
-            (workspace_id, activity_id),
+    def workflow_leaf_sessions(self, workspace_id, run_ids):
+        if not run_ids:
+            return ()
+        return self.backend.read_all(
+            "SELECT DISTINCT workflow_run_id,leaf_session_id FROM workflow_node_runs "
+            "WHERE workspace_id=? AND leaf_session_id<>'' "
+            "AND workflow_run_id IN (SELECT value FROM json_each(?))",
+            (workspace_id, json.dumps(list(run_ids))),
         )
-        if row is None:
-            return None
-        return dict(
-            zip(
-                (
-                    "content_id",
-                    "session_id",
-                    "activity_id",
-                    "revision",
-                    "kind",
-                    "body",
-                    "committed_offset",
-                    "total_length",
-                    "availability",
-                    "created_at_unix",
-                    "updated_at_unix",
-                ),
-                row,
-                strict=True,
-            )
+
+    def activity_content_sources(self, workspace_id, activity_id, session_ids):
+        """Order eligible storage copies before loading any content payload."""
+        return self.backend.read_all(
+            "SELECT session_id,revision FROM chat_activity_content "
+            "WHERE workspace_id=? AND activity_id=? "
+            "AND session_id IN (SELECT value FROM json_each(?)) "
+            "ORDER BY revision DESC,session_id ASC,content_id ASC",
+            (workspace_id, activity_id, json.dumps(sorted(session_ids))),
+        )
+
+    def tool_activity_source(self, workspace_id, execution_id):
+        return self.backend.read_one(
+            "SELECT e.session_id,c.conversation_position FROM tool_executions e "
+            "LEFT JOIN conversation_records c ON c.record_id=e.assistant_record_id "
+            "AND c.session_id=e.session_id WHERE e.workspace_id=? AND e.tool_execution_id=?",
+            (workspace_id, execution_id),
+        )
+
+    def turn_activity_source(self, workspace_id, turn_id):
+        return self.backend.read_one(
+            "SELECT t.session_id,c.conversation_position FROM turns t "
+            "JOIN sessions s ON s.session_id=t.session_id "
+            "LEFT JOIN conversation_records c ON c.session_id=t.session_id AND c.kind='terminal' "
+            "AND json_extract(c.payload_json,'$.turn_id')=t.turn_id "
+            "WHERE s.workspace_id=? AND t.turn_id=? ORDER BY c.conversation_position DESC LIMIT 1",
+            (workspace_id, turn_id),
         )
 
     def content_revisions(self, workspace_id, session_id, activity_ids):

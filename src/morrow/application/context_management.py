@@ -6,6 +6,8 @@ from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from enum import Enum
 
+from morrow.application.context_provenance import ContextProvenanceQueries
+from morrow.application.workflows.session_ownership import SessionWorkflowOwnership
 from morrow.core.application import ApplicationError, ApplicationErrorCode
 from morrow.core.context import (
     ContextRunLabel,
@@ -39,11 +41,13 @@ def management_wire(value):
 
 
 class ContextManagementQueries:
-    def __init__(self, api, project_store) -> None:
+    def __init__(self, api, project_store, *, workspace_root=None) -> None:
         self.api = api
         self.journal = api.journal
         self.workspace_id = api.workspace_id
         self.project_store = project_store
+        self.ownership = SessionWorkflowOwnership(self.journal, self.workspace_id)
+        self.provenance = ContextProvenanceQueries(workspace_root)
 
     def resolved(
         self,
@@ -51,51 +55,42 @@ class ContextManagementQueries:
         task_run_id: str | None = None,
         agent_run_id: str | None = None,
         session_id: str | None = None,
+        model_request_id: str | None = None,
+        page: int = 0,
     ):
         """Use the selected task/run only; never substitute another task's last run."""
         runs = ()
+        selected_request = None
+        if model_request_id not in (None, "latest"):
+            selected_request = self.journal.get_model_request(self.workspace_id, model_request_id)
+            if selected_request is None or (
+                agent_run_id is not None and selected_request.agent_run_id != agent_run_id
+            ):
+                raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "model request is missing")
+            agent_run_id = selected_request.agent_run_id
         session = None
         if session_id is not None:
             session = self.journal.get_session(self.workspace_id, session_id)
             if session is None:
                 raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "session is missing")
+        direct_session = session_id
         if task_run_id is not None:
             task = self.api.get_task(task_run_id)
             if task is None:
                 raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "task is missing")
-            if session_id is not None and task.session_id != session_id:
+            origin = self.ownership.origin_for_task(task)
+            if session_id is not None and session_id not in {task.session_id, origin}:
                 raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "task is missing")
-            session_id = task.session_id
-            task_turn_ids = {
-                turn.turn_id
-                for turn in self.journal.list_task_turns(self.workspace_id, task_run_id)
-            }
-            runs = tuple(
-                run
-                for run in self.journal.list_session_agent_runs(self.workspace_id, task.session_id)
-                if run.turn_id in task_turn_ids
+            session_id = session_id or origin
+            direct_session = task.session_id
+        if session_id is not None:
+            owned = self.ownership.runs_for_session(session_id)
+            runs = self.journal.context_run_summaries(
+                self.workspace_id,
+                direct_session,
+                task_run_id,
+                tuple(w.workflow_run_id for w in owned),
             )
-            workflow_runs = self.journal.workflows.list_runs(self.workspace_id)
-            extra = []
-            for workflow in workflow_runs:
-                if workflow.root_task_run_id != task_run_id:
-                    continue
-                for node in self.journal.workflows.list_nodes(
-                    self.workspace_id, workflow.workflow_run_id
-                ):
-                    if node.agent_run_id:
-                        leaf = self.journal.get_agent_run(self.workspace_id, node.agent_run_id)
-                        if leaf is not None:
-                            extra.append(leaf)
-            runs = tuple(
-                sorted(
-                    {r.agent_run_id: r for r in (*runs, *extra)}.values(),
-                    # Preserve journal admission order when timestamps share a second.
-                    key=lambda r: r.created_at,
-                )
-            )
-        elif session_id is not None:
-            runs = self.journal.list_session_agent_runs(self.workspace_id, session_id)
         run = None
         if agent_run_id is not None:
             run = self.journal.get_agent_run(self.workspace_id, agent_run_id)
@@ -103,10 +98,14 @@ class ContextManagementQueries:
                 task_run_id is not None and run.agent_run_id not in {r.agent_run_id for r in runs}
             ):
                 raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "agent run is missing")
-            if session_id is not None and run.session_id != session_id and run not in runs:
+            if (
+                session_id is not None
+                and run.session_id != session_id
+                and run.agent_run_id not in {r.agent_run_id for r in runs}
+            ):
                 raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "agent run is missing")
         elif runs:
-            run = runs[-1]
+            run = self.journal.get_agent_run(self.workspace_id, runs[-1].agent_run_id)
         if run is not None and session_id is None:
             session_id = run.session_id
         if run is not None and task_run_id is None:
@@ -115,7 +114,54 @@ class ContextManagementQueries:
         if run is not None and not runs:
             runs = (run,)
         snapshot = run.snapshot if run is not None else None
+        requests, total_requests = (
+            self.journal.recent_model_requests(self.workspace_id, run.agent_run_id, 100)
+            if run
+            else ((), 0)
+        )
+        revisions = {}
+        if selected_request is None and requests:
+            selected_request = requests[-1]
         selected = []
+        evidence_entries = {}
+        evidence_pages = {}
+        if selected_request is not None and selected_request.context_manifest is not None:
+            from morrow.application.compaction_evidence import (
+                evidence_history_page,
+                validate_saved_evidence,
+            )
+            from morrow.application.compaction_persistence import (
+                compaction_checkpoint_id,
+                entry_from_compaction_checkpoint,
+            )
+            from morrow.core.compaction_evidence import EvidenceCompactionEntry
+
+            for source in selected_request.context_manifest.sources:
+                if source.kind == "compaction_evidence" and source.state == "included":
+                    checkpoint = self.journal.get_context_checkpoint(
+                        self.workspace_id, compaction_checkpoint_id(source.source_id)
+                    )
+                    if checkpoint is not None:
+                        try:
+                            entry = entry_from_compaction_checkpoint(checkpoint)
+                            if (
+                                not isinstance(entry, EvidenceCompactionEntry)
+                                or entry.entry_id != source.source_id
+                                or entry.session_id != run.session_id
+                                or entry.evidence_digest != source.version
+                            ):
+                                raise ValueError("compaction source is inconsistent")
+                            if entry.evidence.history is None:
+                                validate_saved_evidence(
+                                    entry.evidence, self.journal, self.workspace_id
+                                )
+                            else:
+                                evidence_pages[entry.entry_id] = evidence_history_page(
+                                    entry.evidence, self.journal, self.workspace_id, page
+                                )
+                        except ValueError:
+                            continue
+                        evidence_entries[entry.entry_id] = entry
         selection = None
         if snapshot is not None and snapshot.memory_selection_id:
             selection = self.journal.get_memory_selection(
@@ -138,7 +184,23 @@ class ContextManagementQueries:
                 "session_id": session_id,
                 "task_run_id": task_run_id,
                 "agent_run_id": run.agent_run_id if run else None,
-                "available_runs": [self._run_label(r) for r in runs],
+                "available_runs": [self._run_label(r, revisions) for r in runs],
+                "available_requests": [
+                    {
+                        "model_request_id": item.model_request_id,
+                        "attempt_ordinal": item.attempt_ordinal,
+                        "purpose": item.purpose.value,
+                        "state": item.state.value,
+                        "admitted_at": item.admitted_at,
+                    }
+                    for item in requests[-100:]
+                ],
+                "request_list_omitted_count": max(0, total_requests - len(requests)),
+                "request_inspection": self.provenance.inspect(
+                    selected_request,
+                    evidence_entries=evidence_entries,
+                    evidence_pages=evidence_pages,
+                ),
                 "status": "resolved" if snapshot else "not_started",
                 "preferences": snapshot.frozen_preferences if snapshot else (),
                 "profile": snapshot.profile if snapshot else None,
@@ -176,17 +238,22 @@ class ContextManagementQueries:
                 pass
         return "当前会话"
 
-    def _run_label(self, run) -> ContextRunLabel:
-        task_title = self._session_title(run.session_id)
+    def _run_label(self, run, revisions) -> ContextRunLabel:
+        task_title = (
+            (run.title or "当前会话")
+            if hasattr(run, "title")
+            else self._session_title(run.session_id)
+        )
         node_id = None
         node_title = None
         reference = getattr(run, "workflow_ref", None)
         if reference is not None:
             node_id = str(reference.node_id)
             try:
-                revision = self.journal.workflows.get_revision(
-                    self.workspace_id, reference.workflow_revision_id
-                )
+                key = reference.workflow_revision_id
+                if key not in revisions:
+                    revisions[key] = self.journal.workflows.get_revision(self.workspace_id, key)
+                revision = revisions[key]
                 node = next(
                     (item for item in revision.nodes if item.node_id == reference.node_id), None
                 )
@@ -194,13 +261,14 @@ class ContextManagementQueries:
                     node_title = str(node.task_contract.objective)
             except Exception:
                 node_title = None
-        label = f"{task_title} · {node_title or '对话运行'} · {run.created_at:%Y-%m-%d %H:%M}"
+        title = f"{task_title} · {node_title or '对话运行'}"
+        label = f"{title[:120]} · {run.created_at:%Y-%m-%d %H:%M:%S} · {run.agent_run_id[-8:]}"
         return ContextRunLabel(
             agent_run_id=run.agent_run_id,
             label=label,
-            task_title=task_title,
+            task_title=task_title[:128],
             node_id=node_id,
-            node_title=node_title,
+            node_title=node_title[:160] if node_title else None,
             created_at=run.created_at,
         )
 
@@ -306,6 +374,12 @@ class ContextManagementQueries:
             }
         )
 
+    def _workflow_nodes(self, session_id, task_run_id=None):
+        for run in self.ownership.runs_for_session(session_id):
+            for node in self.journal.workflows.list_nodes(self.workspace_id, run.workflow_run_id):
+                if task_run_id in {None, run.root_task_run_id, node.leaf_task_run_id}:
+                    yield node
+
     def _learning_task_scope(
         self, *, session_id: str | None = None, task_run_id: str | None = None
     ) -> tuple[str, ...] | None:
@@ -320,20 +394,26 @@ class ContextManagementQueries:
             raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "session is missing")
         if task_run_id is not None:
             task = self.api.get_task(task_run_id)
-            if task is None or (session_id is not None and task.session_id != session_id):
+            if task is None:
                 raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "task is missing")
-            tasks = (task,)
+            origin = self.ownership.origin_for_task(task)
+            if session_id is not None and session_id not in {task.session_id, origin}:
+                raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "task is missing")
+            session_id = session_id or origin
+            task_ids = {task.task_run_id}
         else:
-            tasks = self.journal.list_task_runs(self.workspace_id, session_id)
-        task_ids = {task.task_run_id for task in tasks}
-        for workflow in self.journal.workflows.list_runs(self.workspace_id):
-            if workflow.root_task_run_id not in task_ids:
-                continue
-            for node in self.journal.workflows.list_nodes(
-                self.workspace_id, workflow.workflow_run_id
-            ):
-                if node.leaf_task_run_id is not None:
-                    task_ids.add(node.leaf_task_run_id)
+            task_ids = {
+                task.task_run_id
+                for task in self.journal.list_task_runs(self.workspace_id, session_id)
+            }
+            task_ids.update(
+                run.root_task_run_id for run in self.ownership.runs_for_session(session_id)
+            )
+        task_ids.update(
+            node.leaf_task_run_id
+            for node in self._workflow_nodes(session_id, task_run_id)
+            if node.leaf_task_run_id is not None
+        )
         return tuple(sorted(task_ids))
 
     def _learning_source(self, review_id: str):
@@ -353,7 +433,7 @@ class ContextManagementQueries:
             "known": True,
             "review_id": review.review_id,
             "task_run_id": task.task_run_id,
-            "session_id": task.session_id,
+            "session_id": self.ownership.origin_for_task(task),
         }
 
     def _preference_source(self, job_id: str):
@@ -373,7 +453,7 @@ class ContextManagementQueries:
         return {
             "kind": "task",
             "known": True,
-            "session_id": task.session_id,
+            "session_id": self.ownership.origin_for_task(task),
             "task_run_id": task.task_run_id,
         }
 

@@ -22,10 +22,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime
 
-from morrow.application.api_context import request_digest
+from morrow.application.api_context import request_digest, require_command_match
 from morrow.core.application import ApplicationError, ApplicationErrorCode
 from morrow.core.contracts import PauseIntentFact, PauseReason
-from morrow.core.domain import sha256_digest
 from morrow.core.execution_pause import (
     LocalTurnPauseControl,
     PauseIntentRequest,
@@ -33,7 +32,8 @@ from morrow.core.execution_pause import (
     TurnPauseSignal,
     WorkflowPausePoint,
 )
-from morrow.core.models import utc_now
+from morrow.core.models import AgentStopCode, utc_now
+from morrow.core.workflows.runs import NodeRun, WorkflowStatus
 from morrow.core.workflows.segments import WorkflowNodeSegment
 
 PAUSE_OPERATION = "workflow_execution_pause"
@@ -97,11 +97,12 @@ class ExecutionPauseService:
                         ApplicationErrorCode.NEEDS_RECOVERY,
                         "pause acceptance evidence is incomplete",
                     )
-                if receipt.operation != PAUSE_OPERATION or receipt.request_digest != digest:
-                    raise ApplicationError(
-                        ApplicationErrorCode.CONFLICT,
-                        "pause command ID was reused with a different request",
-                    )
+                require_command_match(
+                    receipt,
+                    digest,
+                    operation=PAUSE_OPERATION,
+                    message="pause command ID was reused with a different request",
+                )
                 return existing
             if request.owner == "workflow_run":
                 run = txn.workflows.get_run(self.workspace_id, request.owner_id)
@@ -307,6 +308,303 @@ class ExecutionPauseService:
 
         return self.journal.transact(work)
 
+    def insert_workflow_pause_point(
+        self,
+        txn,
+        *,
+        workflow_run_id,
+        command_id,
+        reason,
+        suspended=False,
+        id_prefix="pause",
+        node_run_id=None,
+        segment_id=None,
+        safety=None,
+        now=None,
+    ):
+        """Record the run's pause cycle within its owning state transition."""
+        repo = txn.workflows.execution_pause
+        generation = repo.next_control_generation(
+            self.workspace_id, owner="workflow_run", owner_id=workflow_run_id
+        )
+        now = now or self.clock()
+        return repo.insert_pause_point(
+            WorkflowPausePoint(
+                pause_point_id=f"{id_prefix}_{workflow_run_id}_{generation}",
+                workspace_id=self.workspace_id,
+                fact=PauseIntentFact(
+                    control_generation=generation,
+                    command_id=command_id,
+                    owner="workflow_run",
+                    owner_id=workflow_run_id,
+                    reason=reason,
+                    lifecycle="suspended" if suspended else "requested",
+                    requested_at=now,
+                    suspended_at=now if suspended else None,
+                ),
+                node_run_id=node_run_id,
+                segment_id=segment_id,
+                safety=safety,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    def settle_workflow_pause(self, txn, point, segment, *, resumed):
+        now = self.clock()
+        fact = point.fact.model_copy(
+            update={
+                "lifecycle": "resumed" if resumed else "suspended",
+                "suspended_at": point.fact.suspended_at or now,
+                "resumed_at": now if resumed else None,
+            }
+        )
+        txn.workflows.execution_pause.save_pause_point(
+            point.model_copy(
+                update={
+                    "fact": fact,
+                    "node_run_id": point.node_run_id or (segment.node_run_id if segment else None),
+                    "segment_id": point.segment_id or (segment.segment_id if segment else None),
+                    "row_version": point.row_version + 1,
+                    "updated_at": now,
+                }
+            ),
+            expected_row_version=point.row_version,
+        )
+
+    def bind_targeted_continuation(
+        self, txn, point, *, command_id, text, node_run_id, segment_id, source_record_id
+    ):
+        """Bind the accepted input to its single suspended segment using pause OCC."""
+        repo = txn.workflows.execution_pause
+        repo.save_pause_point(
+            point.model_copy(
+                update={
+                    "continuation_command_id": command_id,
+                    "continuation_input": text,
+                    "continuation_target_node_run_id": node_run_id,
+                    "continuation_previous_segment_id": segment_id,
+                    "continuation_user_record_id": source_record_id,
+                    "row_version": point.row_version + 1,
+                    "updated_at": self.clock(),
+                }
+            ),
+            expected_row_version=point.row_version,
+        )
+
+    def record_chat_interruption(self, txn, *, session_id, state, terminal, now):
+        repo = txn.workflows.execution_pause
+        point = repo.latest_pause_point(self.workspace_id, owner="chat_turn", owner_id=session_id)
+        if point is None or point.fact.lifecycle == "resumed" or point.cancelled_at is not None:
+            generation = repo.next_control_generation(
+                self.workspace_id, owner="chat_turn", owner_id=session_id
+            )
+            reason = (
+                "user_interrupt"
+                if terminal.stop_code is AgentStopCode.USER_PAUSE
+                else "process_interrupt"
+                if terminal.stop_code is AgentStopCode.PROCESS_INTERRUPTED
+                else "provider_failure"
+            )
+            point = repo.insert_pause_point(
+                WorkflowPausePoint(
+                    pause_point_id=f"pause_{state.turn_id}",
+                    workspace_id=self.workspace_id,
+                    fact=PauseIntentFact(
+                        control_generation=generation,
+                        command_id=f"interrupt_{state.turn_id}",
+                        owner="chat_turn",
+                        owner_id=session_id,
+                        reason=reason,
+                        requested_at=now,
+                    ),
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        requests = (
+            txn.list_model_requests(self.workspace_id, state.agent_run_id)
+            if state.agent_run_id
+            else ()
+        )
+        safety = PauseSafetyPoint(
+            interrupted_request_id=requests[-1].model_request_id if requests else None,
+            task_run_id=state.task_run_id,
+            committed_position=terminal.sequence,
+            interrupted_turn_id=state.turn_id,
+            interrupted_agent_run_id=state.agent_run_id,
+            stop_code=terminal.stop_code,
+            closed_tool_call_ids=terminal.interrupted_call_ids[:64],
+        )
+        repo.save_pause_point(
+            point.model_copy(
+                update={
+                    "fact": point.fact.model_copy(
+                        update={"lifecycle": "suspended", "suspended_at": now}
+                    ),
+                    "safety": safety,
+                    "updated_at": now,
+                    "row_version": point.row_version + 1,
+                }
+            ),
+            expected_row_version=point.row_version,
+        )
+        txn.interactions.pause(session_id)
+
+    def suspend_workflow_node(self, workflow_run_id: str, node: NodeRun, terminal) -> bool:
+        """Close the node's active segment and suspend the pause cycle atomically.
+
+        The interrupted Turn already committed its terminal; this records the
+        bounded safe point so the run's drain can settle to ``paused`` and a
+        later continuation can be accepted on the same leaf.
+        """
+
+        from morrow.core.execution_pause import PauseSafetyPoint
+
+        def work(txn):
+            point = txn.workflows.execution_pause.latest_pause_point(
+                self.workspace_id,
+                owner="workflow_run",
+                owner_id=workflow_run_id,
+            )
+            if point is None:
+                # A user pause accepted without a command id (run pause button)
+                # leaves no pause-point row; create the cycle now so the safe
+                # point and the continuation refs have a durable owner.
+                from morrow.core.contracts import PauseIntentFact
+                from morrow.core.execution_pause import WorkflowPausePoint
+
+                generation = txn.workflows.execution_pause.next_control_generation(
+                    self.workspace_id, owner="workflow_run", owner_id=workflow_run_id
+                )
+                now = self.clock()
+                point = txn.workflows.execution_pause.insert_pause_point(
+                    WorkflowPausePoint(
+                        pause_point_id=f"pause_{workflow_run_id}_{generation}",
+                        workspace_id=self.workspace_id,
+                        fact=PauseIntentFact(
+                            control_generation=generation,
+                            command_id=f"auto_suspend_{workflow_run_id}_{generation}",
+                            owner="workflow_run",
+                            owner_id=workflow_run_id,
+                            reason="user_interrupt",
+                            lifecycle="requested",
+                            requested_at=now,
+                        ),
+                        node_run_id=None,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            if point.fact.lifecycle not in ("requested", "quiescing", "suspended"):
+                return False
+            segment = txn.workflows.current_segment(node.node_run_id) if node.node_run_id else None
+            if segment is not None and segment.status == "active":
+                txn.workflows.close_segment(
+                    self.workspace_id,
+                    segment.segment_id,
+                    status="interrupted",
+                    pause_reason=point.fact.reason,
+                    expected_row_version=segment.row_version,
+                )
+            if point.fact.lifecycle == "suspended":
+                # A sibling node already carried this run-level cycle to
+                # suspended. The point is a singleton, but the segment is
+                # per-node: ours was closed above, so report success without
+                # re-advancing the lifecycle or rewriting the recorded refs.
+                return True
+            if point.fact.lifecycle == "requested":
+                fact = point.fact.model_copy(update={"lifecycle": "quiescing"})
+                point = txn.workflows.execution_pause.save_pause_point(
+                    point.model_copy(
+                        update={
+                            "fact": fact,
+                            "row_version": point.row_version + 1,
+                            "updated_at": self.clock(),
+                        }
+                    ),
+                    expected_row_version=point.row_version,
+                )
+            now = self.clock()
+            requests = (
+                txn.list_model_requests(
+                    self.workspace_id,
+                    segment.agent_run_id if segment is not None else node.agent_run_id,
+                )
+                if (segment is not None and segment.agent_run_id) or node.agent_run_id
+                else ()
+            )
+            safety = PauseSafetyPoint(
+                stop_code=terminal.stop_code if terminal is not None else None,
+                task_run_id=node.leaf_task_run_id,
+                committed_position=terminal.sequence if terminal is not None else None,
+                interrupted_turn_id=(
+                    terminal.turn_id
+                    if terminal is not None and terminal.turn_id is not None
+                    else segment.turn_id
+                    if segment is not None
+                    else None
+                ),
+                interrupted_agent_run_id=(
+                    segment.agent_run_id if segment is not None else node.agent_run_id
+                ),
+                interrupted_request_id=requests[-1].model_request_id if requests else None,
+                closed_tool_call_ids=(
+                    terminal.interrupted_call_ids[:64] if terminal is not None else ()
+                ),
+                note="segment suspended after the typed interrupted terminal",
+            )
+            fact = point.fact.model_copy(update={"lifecycle": "suspended", "suspended_at": now})
+            txn.workflows.execution_pause.save_pause_point(
+                point.model_copy(
+                    update={
+                        "fact": fact,
+                        "safety": safety,
+                        "segment_id": segment.segment_id if segment is not None else None,
+                        "node_run_id": node.node_run_id,
+                        "row_version": point.row_version + 1,
+                        "updated_at": now,
+                    }
+                ),
+                expected_row_version=point.row_version,
+            )
+            return True
+
+        return self.journal.transact(work)
+
+    def create_workflow_continuation_turn(self, txn, node_run_id: str, turn) -> None:
+        """Insert a Turn only for the accepted continuation of a running node."""
+        node = txn.workflows.get_node(self.workspace_id, node_run_id)
+        run = (
+            txn.workflows.get_run(self.workspace_id, node.workflow_run_id)
+            if node is not None
+            else None
+        )
+        if (
+            node is None
+            or node.status is not WorkflowStatus.RUNNING
+            or run is None
+            or run.status.terminal
+        ):
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID,
+                "a continuation Turn requires a running node on an active run",
+            )
+        point = txn.workflows.execution_pause.latest_pause_point(
+            self.workspace_id, owner="workflow_run", owner_id=node.workflow_run_id
+        )
+        if (
+            point is None
+            or point.cancel_command_id is not None
+            or point.fact.lifecycle not in ("suspended", "resumed")
+            or point.continuation_command_id != turn.client_message_id
+        ):
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID,
+                "the Turn does not carry the accepted continuation command",
+            )
+        txn.create_workflow_continuation_turn(self.workspace_id, node_run_id, turn)
+
     def accept_continuation(
         self,
         *,
@@ -319,6 +617,7 @@ class ExecutionPauseService:
         turn_id: str | None = None,
         pause_reason: PauseReason = "user_interrupt",
         expected_run_row_version: int | None = None,
+        expected_control_generation: int | None = None,
         continuation_input: str | None = None,
     ) -> tuple[WorkflowNodeSegment, WorkflowPausePoint | None, object, bool]:
         """Accept a continuation turn atomically: segment + pause fact + receipt."""
@@ -336,6 +635,7 @@ class ExecutionPauseService:
                 turn_id=turn_id,
                 pause_reason=pause_reason,
                 expected_run_row_version=expected_run_row_version,
+                expected_control_generation=expected_control_generation,
                 continuation_input=continuation_input,
                 clock=self.clock,
                 new_segment_id=lambda: self._new_id("seg"),
@@ -468,6 +768,13 @@ class ExecutionPauseService:
         return RandomIdSource().new_id(prefix)
 
 
+def _continuation_receipt_id(command_id: str, node_run_id: str) -> str:
+    digest = request_digest(
+        CONTINUATION_OPERATION, {"command_id": command_id, "node_run_id": node_run_id}
+    )
+    return f"cmd_seg_{digest}"
+
+
 def accept_continuation_in_txn(
     txn,
     *,
@@ -481,6 +788,7 @@ def accept_continuation_in_txn(
     turn_id: str | None = None,
     pause_reason: PauseReason = "user_interrupt",
     expected_run_row_version: int | None = None,
+    expected_control_generation: int | None = None,
     continuation_input: str | None = None,
     clock: Callable[[], datetime] = utc_now,
     new_segment_id: Callable[[], str] | None = None,
@@ -502,34 +810,19 @@ def accept_continuation_in_txn(
             "continuation_input": continuation_input or "",
         },
     )
-    # The continuation receipt derives its own command id: the resume command
-    # already owns its receipt, and identities are never reused (contract §4).
-    # A parallel frontier consumes one resume command once per node, so later
-    # siblings receive a deterministic node-scoped suffix while preserving the
-    # historical ``<command>_seg`` id for the first sibling.
-    receipt_id = command_id + "_seg"
+    receipt_id = _continuation_receipt_id(command_id, node_run_id)
     point = txn.workflows.execution_pause.latest_pause_point(
         workspace_id, owner="workflow_run", owner_id=workflow_run_id
     )
+    targeted = point is not None and point.continuation_target_node_run_id is not None
     receipt = txn.get_application_command_receipt(workspace_id, receipt_id)
-    if (
-        point is not None
-        and point.continuation_segment_id is not None
-        and point.node_run_id != node_run_id
-        and (
-            receipt is None
-            or receipt.operation != CONTINUATION_OPERATION
-            or receipt.request_digest != digest
-        )
-    ):
-        receipt_id = f"{command_id[:96]}_seg_{sha256_digest(node_run_id.encode('utf-8'))[:16]}"
-        receipt = txn.get_application_command_receipt(workspace_id, receipt_id)
     if receipt is not None:
-        if receipt.operation != CONTINUATION_OPERATION or receipt.request_digest != digest:
-            raise ApplicationError(
-                ApplicationErrorCode.CONFLICT,
-                "continuation command ID was reused with a different request",
-            )
+        require_command_match(
+            receipt,
+            digest,
+            operation=CONTINUATION_OPERATION,
+            message="continuation command ID was reused with a different request",
+        )
         segment = txn.workflows.get_segment(workspace_id, receipt.result_id or "")
         if segment is None:
             raise ApplicationError(
@@ -550,15 +843,57 @@ def accept_continuation_in_txn(
     node = txn.workflows.get_node(workspace_id, node_run_id)
     if node is None or node.workflow_run_id != workflow_run_id:
         raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "NodeRun is missing")
-    ownership = txn.workflows.get_leaf_ownership(workspace_id, node_run_id)
-    if ownership != (leaf_session_id, leaf_task_run_id):
+    revision = txn.workflows.get_revision(workspace_id, run.workflow_revision_id)
+    node_def = (
+        next((item for item in revision.nodes if item.node_id == node.node_id), None)
+        if revision is not None
+        else None
+    )
+    if revision is None or node_def is None:
         raise ApplicationError(
-            ApplicationErrorCode.INVALID,
-            "continuation leaf references must match the node's leaf ownership",
+            ApplicationErrorCode.NEEDS_RECOVERY,
+            "Workflow revision node is missing for continuation",
         )
+    if expected_control_generation is not None and (
+        point is None or point.fact.control_generation != expected_control_generation
+    ):
+        raise ApplicationError(
+            ApplicationErrorCode.STALE,
+            "Workflow pause control generation changed; refresh and retry",
+        )
+    if point is not None and point.cancel_command_id is not None:
+        raise ApplicationError(
+            ApplicationErrorCode.INVALID, "a cancelled pause cycle cannot be resumed"
+        )
+    direct_scope = node_def.conversation_scope == "invoking_session"
+    _require_continuation_leaf(txn, run, node, leaf_session_id, leaf_task_run_id, direct_scope)
     now = clock()
     previous = txn.workflows.current_segment(node_run_id)
-    if previous is not None:
+    existing_segments = (
+        () if previous is not None else txn.workflows.segments_for_node(workspace_id, node_run_id)
+    )
+    if previous is None and existing_segments:
+        last = existing_segments[-1]
+        if last.status == "completed":
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID,
+                "a completed node does not accept continuations",
+            )
+        previous = last
+    if (
+        point is not None
+        and point.continuation_command_id is not None
+        and point.continuation_command_id != command_id
+    ):
+        raise ApplicationError(
+            ApplicationErrorCode.STALE,
+            "Workflow continuation command is stale for the current pause cycle",
+        )
+    if direct_scope:
+        _require_direct_predecessor(
+            previous, point, node, leaf_session_id, leaf_task_run_id, command_id
+        )
+    if previous is not None and previous.status == "active":
         txn.workflows.close_segment(
             workspace_id,
             previous.segment_id,
@@ -566,25 +901,41 @@ def accept_continuation_in_txn(
             pause_reason=pause_reason,
             expected_row_version=previous.row_version,
         )
-    elif txn.workflows.segments_for_node(workspace_id, node_run_id):
-        last = txn.workflows.segments_for_node(workspace_id, node_run_id)[-1]
-        if last.status == "completed":
-            raise ApplicationError(
-                ApplicationErrorCode.INVALID,
-                "a completed node does not accept continuations",
+    if targeted:
+        is_target = node_run_id == point.continuation_target_node_run_id
+        if (
+            command_id != point.continuation_command_id
+            or (
+                is_target
+                and (
+                    previous is None
+                    or previous.segment_id != point.continuation_previous_segment_id
+                    or continuation_input != point.continuation_input
+                )
             )
-        previous = last
-    ordinal = previous.ordinal + 1 if previous is not None else 1
+            or (not is_target and continuation_input is not None)
+        ):
+            raise ApplicationError(
+                ApplicationErrorCode.STALE, "Targeted continuation segment or input changed"
+            )
     if new_segment_id is None:
         from morrow.runtime.ids import RandomIdSource
 
-        new_segment_id = RandomIdSource().new_id
+        source = RandomIdSource()
+
+        def new_segment_id() -> str:
+            return source.new_id("seg")
+
+    if previous is None and node.agent_run_id is not None:
+        raise ApplicationError(
+            ApplicationErrorCode.NEEDS_RECOVERY, "Workflow execution segment is missing"
+        )
     segment = WorkflowNodeSegment(
         segment_id=new_segment_id(),
         workspace_id=workspace_id,
         workflow_run_id=workflow_run_id,
         node_run_id=node_run_id,
-        ordinal=ordinal,
+        ordinal=previous.ordinal + 1 if previous is not None else 1,
         leaf_session_id=leaf_session_id,
         leaf_task_run_id=leaf_task_run_id,
         agent_run_id=agent_run_id,
@@ -600,10 +951,6 @@ def accept_continuation_in_txn(
         workspace_id, owner="workflow_run", owner_id=workflow_run_id
     )
     if point is not None and point.fact.lifecycle != "resumed":
-        if point.cancel_command_id is not None:
-            raise ApplicationError(
-                ApplicationErrorCode.INVALID, "a cancelled pause cycle cannot be resumed"
-            )
         fact = point.fact.model_copy(update={"lifecycle": "resumed", "resumed_at": now})
         point = txn.workflows.execution_pause.save_pause_point(
             point.model_copy(
@@ -611,21 +958,99 @@ def accept_continuation_in_txn(
                     "fact": fact,
                     "continuation_segment_id": segment.segment_id,
                     "continuation_command_id": command_id,
-                    "continuation_input": continuation_input,
+                    "continuation_input": (
+                        point.continuation_input if targeted else continuation_input
+                    ),
                     "row_version": point.row_version + 1,
                     "updated_at": now,
                 }
             ),
             expected_row_version=point.row_version,
         )
-    receipt_model = _continuation_receipt(
-        txn, workspace_id, receipt_id, command_id, digest, segment, now
-    )
+    receipt_model = _continuation_receipt(workspace_id, receipt_id, digest, segment, now)
     txn.put_application_command_receipt_in_txn(workspace_id, receipt_model)
     return segment, point, receipt_model, False
 
 
-def _continuation_receipt(txn, workspace_id, receipt_id, command_id, digest, segment, now):
+def _require_continuation_leaf(txn, run, node, leaf_session_id, leaf_task_run_id, direct_scope):
+    workspace_id = run.workspace_id
+    if direct_scope:
+        from morrow.core.domain import TaskRunStatus
+
+        owner = txn.workflows.active_for_root(workspace_id, run.root_task_run_id)
+        if owner is None or owner.workflow_run_id != run.workflow_run_id:
+            raise ApplicationError(
+                ApplicationErrorCode.CONFLICT,
+                "Workflow root ownership moved before Direct continuation admission",
+            )
+        root = txn.get_task_run(workspace_id, run.root_task_run_id)
+        session = txn.get_session(workspace_id, leaf_session_id)
+        if (
+            root is None
+            or session is None
+            or leaf_task_run_id != run.root_task_run_id
+            or root.session_id != leaf_session_id
+            or session.current_task_run_id != root.task_run_id
+            or root.status is not TaskRunStatus.OPEN
+            or run.invoking_root_row_version is None
+            or root.row_version != run.invoking_root_row_version
+        ):
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID,
+                "Direct Workflow continuation root or session binding is invalid",
+            )
+        if node.agent_run_id is None or (node.conversation_session_id, node.leaf_task_run_id) != (
+            leaf_session_id,
+            leaf_task_run_id,
+        ):
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID,
+                "continuation leaf references must match the Direct node's admission binding",
+            )
+    else:
+        ownership = txn.workflows.get_leaf_ownership(workspace_id, node.node_run_id)
+        if ownership != (leaf_session_id, leaf_task_run_id):
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID,
+                "continuation leaf references must match the node's leaf ownership",
+            )
+
+
+def _require_direct_predecessor(
+    previous, point, node, leaf_session_id, leaf_task_run_id, command_id
+):
+    if previous is None:
+        raise ApplicationError(
+            ApplicationErrorCode.INVALID,
+            "Direct Workflow continuation requires a prior execution segment",
+        )
+    if (previous.leaf_session_id, previous.leaf_task_run_id) != (
+        leaf_session_id,
+        leaf_task_run_id,
+    ):
+        raise ApplicationError(
+            ApplicationErrorCode.INVALID,
+            "Direct Workflow continuation segment binding does not match previous segment",
+        )
+    if point is not None:
+        if point.node_run_id is not None and point.node_run_id != node.node_run_id:
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID,
+                "Direct Workflow pause point does not match the node",
+            )
+        if point.segment_id is not None and point.segment_id != previous.segment_id:
+            raise ApplicationError(
+                ApplicationErrorCode.STALE,
+                "Direct Workflow pause point segment is stale",
+            )
+        if point.fact.lifecycle == "resumed" and point.continuation_command_id != command_id:
+            raise ApplicationError(
+                ApplicationErrorCode.STALE,
+                "Workflow pause cycle was already resumed by another command",
+            )
+
+
+def _continuation_receipt(workspace_id, receipt_id, digest, segment, now):
     from morrow.core.application import ApplicationCommandReceipt
 
     return ApplicationCommandReceipt(
@@ -647,12 +1072,23 @@ def store_continuation_input_in_txn(
     command_id: str,
     text: str | None,
     clock: Callable[[], datetime] = utc_now,
+    defer_until_drained: bool = False,
 ) -> WorkflowPausePoint | None:
     """Bind the accepted continuation command text onto the suspended cycle."""
     point = txn.workflows.execution_pause.latest_pause_point(
         workspace_id, owner="workflow_run", owner_id=workflow_run_id
     )
-    if point is None or point.fact.lifecycle != "suspended":
+    if point is None:
+        if defer_until_drained:
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID, "Workflow pause must finish settling before resuming"
+            )
+        return None
+    if point.cancel_command_id is not None:
+        raise ApplicationError(ApplicationErrorCode.INVALID, "Workflow cancellation is pending")
+    if point.fact.lifecycle != "suspended" and (
+        not defer_until_drained or point.fact.lifecycle not in {"requested", "quiescing"}
+    ):
         return point
     if point.continuation_command_id is not None:
         if point.continuation_command_id != command_id:
@@ -691,7 +1127,7 @@ def pending_continuation(
     )
     if point is None or point.fact.lifecycle not in ("suspended", "resumed"):
         return None
-    if point.continuation_command_id is None:
+    if point.continuation_command_id is None or point.cancel_command_id is not None:
         return None
     if node_run_id is None:
         if point.fact.lifecycle != "suspended" or point.continuation_segment_id is not None:
@@ -700,6 +1136,12 @@ def pending_continuation(
         segments = journal.workflows.segments_for_node(workspace_id, node_run_id)
         if not segments or segments[-1].status != "interrupted":
             return None
+    if (
+        node_run_id is not None
+        and point.continuation_target_node_run_id == node_run_id
+        and segments[-1].segment_id != point.continuation_previous_segment_id
+    ):
+        return None
     return point
 
 

@@ -15,6 +15,7 @@ from filelock import FileLock, Timeout
 from pydantic import BaseModel, ValidationError
 
 from morrow.adapters.state.preference_yaml import PreferenceYamlStore
+from morrow.adapters.state.preference_yaml_io import PreferenceYamlIoError
 from morrow.adapters.state.preference_yaml_types import (
     PreferenceYamlConflict,
     PreferenceYamlLoadStatus,
@@ -52,6 +53,10 @@ def _fsync_directory(path: Path) -> None:
                 raise
     finally:
         os.close(descriptor)
+
+
+class _PublishedWithoutSync(OSError):
+    """Replacement succeeded, but directory durability could not be confirmed."""
 
 
 class YamlDocument:
@@ -108,8 +113,11 @@ class YamlDocument:
                 _fsync_directory(self.path.parent)
             self._fail("replace")
             os.replace(temp_path, self.path)
-            self._fail("directory_fsync")
-            _fsync_directory(self.path.parent)
+            try:
+                self._fail("directory_fsync")
+                _fsync_directory(self.path.parent)
+            except OSError as exc:
+                raise _PublishedWithoutSync from exc
         finally:
             temp_path.unlink(missing_ok=True)
             if backup_temp:
@@ -162,6 +170,48 @@ class YamlDocument:
         finally:
             self.path = original
 
+    def _write_locked(self, value: BaseModel, current_revision: int) -> StateWriteResult:
+        """Shared implementation called while the caller holds the document lock."""
+        try:
+            self._fail("validate")
+            candidate = value.model_copy(
+                update={"revision": current_revision + 1, "updated_at": utc_now()}
+            )
+            # model_copy does not validate updates. Reparse the actual serialized
+            # envelope, including nested entries, before touching either file.
+            value = self.model_type.model_validate(
+                candidate.model_dump(
+                    mode="json", warnings="error", exclude_none=self.workspace_envelope
+                )
+            )
+            data = yaml.safe_dump(
+                value.model_dump(mode="json", exclude_none=self.workspace_envelope),
+                allow_unicode=True,
+                sort_keys=False,
+            ).encode("utf-8")
+            try:
+                self._publish(data)
+            except _PublishedWithoutSync:
+                visible = self.load()
+                if (
+                    visible.status == StateLoadStatus.OK
+                    and visible.revision == current_revision + 1
+                    and self.path.read_bytes() == data
+                ):
+                    return StateWriteResult(
+                        status=StateWriteStatus.FAILED,
+                        revision=visible.revision,
+                        error="published_durability_unconfirmed",
+                    )
+                return StateWriteResult(
+                    status=StateWriteStatus.FAILED, error="publication_unconfirmed"
+                )
+            return StateWriteResult(
+                status=StateWriteStatus.OK, value=value, revision=current_revision + 1
+            )
+        except (OSError, ValidationError, ValueError) as exc:
+            return StateWriteResult(status=StateWriteStatus.FAILED, error=type(exc).__name__)
+
     def write(self, value: T, *, expected_revision: int | None = None) -> StateWriteResult:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -179,21 +229,7 @@ class YamlDocument:
                         revision=current_revision,
                         error="revision changed while the document was being updated",
                     )
-                self._fail("validate")
-                next_revision = current_revision + 1
-                value = value.model_copy(
-                    update={"revision": next_revision, "updated_at": utc_now()}
-                )
-                value = self.model_type.model_validate(value)
-                data = yaml.safe_dump(
-                    value.model_dump(mode="json", exclude_none=self.workspace_envelope),
-                    allow_unicode=True,
-                    sort_keys=False,
-                ).encode("utf-8")
-                self._publish(data)
-                return StateWriteResult(
-                    status=StateWriteStatus.OK, value=value, revision=next_revision
-                )
+                return self._write_locked(value, current_revision)
         except Timeout:
             return StateWriteResult(status=StateWriteStatus.FAILED, error="state is busy")
         except (OSError, ValidationError, ValueError) as exc:
@@ -247,6 +283,8 @@ class GlobalConfigYamlStore:
         try:
             updated = mutator(current.value)
             written = self.preference_store.write_global(updated, expected_revision=revision)
+        except PreferenceYamlIoError as exc:
+            return StateWriteResult(status=StateWriteStatus.FAILED, error=exc.code)
         except PreferenceYamlConflict:
             return StateWriteResult(status=StateWriteStatus.REVISION_CONFLICT, revision=revision)
         except (OSError, ValueError, ValidationError, RuntimeError) as exc:
@@ -341,29 +379,6 @@ class WorkspaceIndexYamlStore:
                 return self.document._write_locked(updated, revision), outcome
         except Timeout:
             return StateWriteResult(status=StateWriteStatus.FAILED, error="state is busy"), None
-
-
-def _write_locked(self: YamlDocument, value: BaseModel, current_revision: int) -> StateWriteResult:
-    """Shared implementation called while the caller holds the document lock."""
-    try:
-        self._fail("validate")
-        value = self.model_type.model_validate(
-            value.model_copy(update={"revision": current_revision + 1, "updated_at": utc_now()})
-        )
-        data = yaml.safe_dump(
-            value.model_dump(mode="json", exclude_none=self.workspace_envelope),
-            allow_unicode=True,
-            sort_keys=False,
-        ).encode("utf-8")
-        self._publish(data)
-        return StateWriteResult(
-            status=StateWriteStatus.OK, value=value, revision=current_revision + 1
-        )
-    except (OSError, ValidationError, ValueError) as exc:
-        return StateWriteResult(status=StateWriteStatus.FAILED, error=type(exc).__name__)
-
-
-YamlDocument._write_locked = _write_locked  # type: ignore[attr-defined]
 
 
 class ProjectStateYamlStore:

@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { ReactFlowProvider } from '@xyflow/react'
 import type { ApiClient } from '../api/client'
 import type { NodeExecutionWire, NodeViewWire } from '../api/types'
 import { buildGraphLayout } from './lib/graph'
 import { DirectNodeCard } from './DirectNodeCard'
 import { NodeDetail } from './NodeDetail'
 import { RunStatusCard } from './TaskPlanPanel'
+import { MorrowNode } from './workflow/CanvasNodes'
 import type { RevisionNodeInfo } from './lib/graph'
 
 const revisionNode: RevisionNodeInfo = {
@@ -50,15 +52,15 @@ const paused: NodeExecutionWire = {
 const client = {} as unknown as ApiClient
 
 describe('per-node execution projection display (BUG-GUI-002, P02)', () => {
-  it('DirectNodeCard shows business + paused execution as a dual label', () => {
+  it('DirectNodeCard uses effective paused execution as the single primary label', () => {
     const html = renderToStaticMarkup(
       <DirectNodeCard nodeView={nodeView(paused)} revisionNode={revisionNode} selected={false} onSelect={() => {}} />,
     )
-    expect(html).toContain('运行中')
     expect(html).toContain('已暂停')
+    expect(html).not.toContain('运行中')
   })
 
-  it('DirectNodeCard shows pausing while the drain is open', () => {
+  it('DirectNodeCard uses pausing as the single primary label while the drain is open', () => {
     const html = renderToStaticMarkup(
       <DirectNodeCard
         nodeView={nodeView({ state: 'pausing', segment_id: null, control_generation: 1, reason: 'user_interrupt', settled_at: null })}
@@ -67,8 +69,8 @@ describe('per-node execution projection display (BUG-GUI-002, P02)', () => {
         onSelect={() => {}}
       />,
     )
-    expect(html).toContain('运行中')
     expect(html).toContain('正在暂停')
+    expect(html).not.toContain('运行中')
   })
 
   it('DirectNodeCard never fabricates a pause on pre-P02 servers (no execution field)', () => {
@@ -81,20 +83,51 @@ describe('per-node execution projection display (BUG-GUI-002, P02)', () => {
     expect(html).not.toContain('待恢复')
   })
 
-  it('NodeDetail renders the read-only execution facts next to the business status', () => {
+  it('MorrowNode renders effective paused execution as the primary label without 运行中', () => {
+    const layout = buildGraphLayout(
+      { name: null, nodes: [revisionNode], edges: [] },
+      [nodeView(paused)],
+    )
+    const html = renderToStaticMarkup(
+      <ReactFlowProvider>
+        <MorrowNode
+          id="alpha"
+          type="morrowNode"
+          data={layout.nodes[0].data}
+          selected={false}
+          dragging={false}
+          zIndex={0}
+          isConnectable={false}
+          positionAbsoluteX={0}
+          positionAbsoluteY={0}
+          draggable={false}
+          selectable={true}
+          deletable={false}
+        />
+      </ReactFlowProvider>,
+    )
+    expect(html).toContain('已暂停')
+    expect(html).toContain('bg-paused')
+    expect(html).not.toContain('运行中')
+  })
+
+  it('NodeDetail leads with effective execution status and places persisted node status in details', () => {
     const html = renderToStaticMarkup(
       <NodeDetail nodeView={nodeView(paused)} revisionNode={revisionNode} client={client} />,
     )
-    expect(html).toContain('运行中')
-    expect(html).toContain('已暂停')
-    expect(html).toContain('执行状态')
-    expect(html).toContain('paused')
-    expect(html).toContain('控制代次')
-    expect(html).toContain('暂停原因')
-    expect(html).toContain('user_interrupt')
-    expect(html).toContain('落定时间')
-    // segment id renders in short form (already short here, shown verbatim)
-    expect(html).toContain('seg_aaa111')
+    const [visible, details] = html.split('<details')
+    expect(visible).toContain('已暂停')
+    expect(visible).not.toContain('运行中')
+    expect(visible).toContain('暂停时间')
+    expect(visible).not.toContain('seg_aaa111')
+    expect(details).toContain('技术诊断信息')
+    expect(details).toContain('running')
+    expect(details).toContain('执行状态')
+    expect(details).toContain('paused')
+    expect(details).toContain('暂停轮次')
+    expect(details).toContain('暂停原因')
+    expect(details).toContain('user_interrupt')
+    expect(details).toContain('seg_aaa111')
   })
 
   it('NodeDetail omits execution rows when the server projects nothing', () => {
@@ -102,11 +135,12 @@ describe('per-node execution projection display (BUG-GUI-002, P02)', () => {
       <NodeDetail nodeView={nodeView(undefined)} revisionNode={revisionNode} client={client} />,
     )
     expect(html).toContain('运行中')
+    expect(html).not.toContain('技术诊断信息')
     expect(html).not.toContain('执行状态')
     expect(html).not.toContain('已暂停')
   })
 
-  it('RunStatusCard node rows pair the business label with the execution badge', () => {
+  it('RunStatusCard node rows show execution phase while paused', () => {
     const view = {
       binding: null,
       draft: null,
@@ -148,7 +182,7 @@ describe('per-node execution projection display (BUG-GUI-002, P02)', () => {
     const html = renderToStaticMarkup(
       <RunStatusCard view={view as unknown as import('../api/types').TaskPlanViewWire} phase="paused" />,
     )
-    expect(html).toContain('alpha · 运行中 · 已暂停')
+    expect(html).toContain('alpha · 已暂停')
     expect(html).toContain('beta · 排队中')
   })
 

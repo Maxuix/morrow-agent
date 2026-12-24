@@ -2,11 +2,13 @@
 import { createRoot, type Root } from 'react-dom/client'
 import { act, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiClient } from '../../api/client'
 import type { LearningPage, ResolvedContext } from '../../api/management'
 import { InspectorStore, type InspectorScope } from '../../state/inspector'
 import { inspectorResources } from '../../state/inspectorResources'
+import { SyncStore } from '../../state/sync'
+import { TaskPlanStore } from '../../state/taskPlan'
 import { ChatInspector } from './ChatInspector'
 
 const scope: InspectorScope = { workspaceId: 'ws_1', sessionId: 'se_1' }
@@ -165,5 +167,287 @@ describe('Inspector context and learning bodies', () => {
     expect(decision?.body).toContain('command_id')
     expect(calls.filter(call => call.method === 'GET').every(call => call.url.includes('session_id=se_1'))).toBe(true)
     expect(screen.getByRole('status').textContent).toContain('审阅决定已提交')
+    expect(container.textContent).toContain('接受后作用于：当前项目画像')
+  })
+
+  it('hides counts and pager when learning has 0 items, hides next page on single page, and syncs scope on workspace/task switch', async () => {
+    let taskMode = 'empty'
+    const pageClient = new ApiClient({
+      baseUrl: '',
+      token: '',
+      fetchImpl: async url => {
+        const path = String(url)
+        if (path.includes('task_run_id=task_empty')) {
+          return jsonResponse({
+            candidates: [], proposals: [], next_cursor: null, limit: 50,
+            candidate_count: 0, proposal_count: 0, total_count: 0, unknown_source_count: 0, source_scope: 'task',
+          })
+        }
+        if (path.includes('task_run_id=task_single')) {
+          return jsonResponse({
+            ...learningFixture,
+            next_cursor: null,
+            source_scope: 'task',
+          })
+        }
+        if (path.includes('task_run_id=task_multi')) {
+          return jsonResponse({
+            ...learningFixture,
+            next_cursor: 'cursor_2',
+            source_scope: 'task',
+          })
+        }
+        return jsonResponse({ ...learningFixture, source_scope: taskMode === 'ws2' ? 'workspace' : 'session' })
+      },
+    })
+    const onNavigate = vi.fn()
+    act(() => {
+      store.openInspectorTab('learning')
+      root.render(
+        <ChatInspector
+          store={store}
+          bodyProps={{ client: pageClient, workspaceId: 'ws_1', sessionId: 'se_1', currentTaskRunId: 'task_empty', onNavigate }}
+        />,
+      )
+    })
+    expect(await screen.findByText('本任务没有待审阅的学习候选。')).toBeTruthy()
+    expect(container.textContent).not.toContain('候选 0')
+    expect(screen.queryByRole('button', { name: '上一页' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '下一页' })).toBeNull()
+    await userEvent.setup().click(screen.getByRole('button', { name: '查看项目学习记录' }))
+    expect(onNavigate).toHaveBeenCalledWith({ kind: 'knowledge', section: 'knowledge', focus: 'learning' })
+
+    // Single page with items: no 下一页 button
+    act(() => {
+      root.render(
+        <ChatInspector
+          store={store}
+          bodyProps={{ client: pageClient, workspaceId: 'ws_1', sessionId: 'se_1', currentTaskRunId: 'task_single', onNavigate }}
+        />,
+      )
+    })
+    expect(await screen.findByText('当前项目画像')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '下一页' })).toBeNull()
+
+    // Multi page + workspace switch updates header & scope synchronously
+    act(() => {
+      root.render(
+        <ChatInspector
+          store={store}
+          bodyProps={{ client: pageClient, workspaceId: 'ws_1', sessionId: 'se_1', currentTaskRunId: 'task_multi', onNavigate }}
+        />,
+      )
+    })
+    expect(await screen.findByRole('button', { name: '下一页' })).toBeTruthy()
+
+    taskMode = 'ws2'
+    const ws2Store = new InspectorStore()
+    ws2Store.setScope({ workspaceId: 'ws_2', sessionId: 'se_2' })
+    act(() => {
+      ws2Store.openInspectorTab('learning')
+      root.render(
+        <ChatInspector
+          store={ws2Store}
+          bodyProps={{ client: pageClient, workspaceId: 'ws_2', sessionId: 'se_2', currentTaskRunId: null, onNavigate }}
+        />,
+      )
+    })
+    expect(await screen.findByText('学习审阅 · 当前项目')).toBeTruthy()
+  })
+
+  it('shows only one empty conclusion in PlanWorkflowInspector for ordinary tasks without generating plans or runs, and jumps to current step when active', async () => {
+    const postCalls: string[] = []
+    const wfClient = new ApiClient({
+      baseUrl: '',
+      token: '',
+      fetchImpl: async (url, init) => {
+        const path = String(url)
+        if ((init?.method ?? 'GET') !== 'GET') postCalls.push(path)
+        if (path.includes('/task-plan')) {
+          return jsonResponse({
+            draft: null, version: null, run: null, candidate: null, generation: null,
+            operations: [], binding: null, plan: null, ownership: null, allowed_actions: [],
+            control: { state: 'none' }, execution: { allowed: false, binding_started: false, blockers: [] },
+          })
+        }
+        return jsonResponse({ workflow_runs: [], next_cursor: null })
+      },
+    })
+    const syncStore = new SyncStore({ client: wfClient, token: '' })
+    const planStore = new TaskPlanStore(wfClient, 'ws_1', 'se_1')
+    await planStore.refresh()
+    const onNavigate = vi.fn()
+
+    act(() => {
+      store.openInspectorTab('workflow')
+      root.render(
+        <ChatInspector
+          store={store}
+          bodyProps={{ client: wfClient, workspaceId: 'ws_1', sessionId: 'se_1', syncStore, planStore, connection: 'live', runs: [], onNavigate }}
+        />,
+      )
+    })
+    expect(await screen.findByText('这次任务没有计划')).toBeTruthy()
+    expect(container.textContent).not.toContain('未生成计划')
+    expect(container.textContent).not.toContain('暂无运行记录')
+    await userEvent.setup().click(screen.getByRole('button', { name: '前往创建计划' }))
+    expect(onNavigate).toHaveBeenCalledWith({ kind: 'editor', target: 'workflows' })
+    expect(postCalls).toEqual([])
+  })
+
+  it('shows progress, blockers, pending confirmation and direct jump to active step when plan/run exists', async () => {
+    vi.stubGlobal('ResizeObserver', class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    })
+    try {
+      const wfClient = new ApiClient({
+        baseUrl: '',
+        token: '',
+        fetchImpl: async url => {
+          const path = String(url)
+          if (path.includes('/task-plan')) {
+            return jsonResponse({
+              draft: null,
+              version: null,
+              run: {
+                workflow_run_id: 'wrun_1',
+                status: 'paused',
+                result_status: null,
+                pause_requested: true,
+                row_version: 2,
+                lineage_root_run_id: 'wrun_1',
+                origin: 'initial',
+                active_node_ids: ['implement'],
+                nodes: [
+                  { node_id: 'plan', status: 'completed' },
+                  { node_id: 'implement', status: 'paused' },
+                ],
+              },
+              candidate: {
+                candidate_id: 'cand_1',
+                origin: 'replan',
+                parent_run_id: 'wrun_1',
+                past_node_ids: ['plan'],
+                stable: true,
+              },
+              generation: null,
+              operations: [],
+              binding: { mode: 'initial', planning_binding_id: 'pb_1', status: 'active' },
+              plan: null,
+              ownership: { role: 'root', issues: [], workflow_run_id: null },
+              allowed_actions: [],
+              control: { state: 'paused' },
+              execution: { allowed: false, binding_started: true, blockers: ['invalid_draft'] },
+            })
+          }
+          if (path.includes('/replans')) return jsonResponse({ proposals: [] })
+          if (path.includes('/tasks/')) {
+            return jsonResponse({
+              task: {
+                task_run_id: 'task_1',
+                workspace_id: 'ws_1',
+                session_id: 'se_1',
+                status: 'open',
+                row_version: 1,
+                purpose: 'workflow',
+                created_at: '2026-12-04T00:05:00Z',
+                updated_at: '2026-12-04T00:05:00Z',
+              },
+            })
+          }
+          if (path.includes('/workflow-runs/wrun_1')) {
+            return jsonResponse({
+              view: {
+                run: {
+                  workflow_run_id: 'wrun_1',
+                  workflow_definition_id: 'def_1',
+                  workflow_revision_id: 'rev_1',
+                  status: 'paused',
+                  run_relation: 'initial',
+                  root_task_run_id: 'task_1',
+                  result_status: null,
+                  pause_requested: true,
+                  row_version: 2,
+                  budget_snapshot: { max_agent_generation_requests: 10 },
+                  allowed_actions: ['resume', 'cancel'],
+                  unavailable_actions: {},
+                },
+                revision: {
+                  workflow_revision_id: 'rev_1',
+                  source: {
+                    name: '验证计划',
+                    nodes: [
+                      { node_id: 'plan', role: 'research', resolved_model_ref: { provider_id: 'p', model_id: 'm1' }, task_contract: { objective: '梳理现状' }, access_mode: 'read' },
+                      { node_id: 'implement', role: 'implementation', resolved_model_ref: { provider_id: 'p', model_id: 'm1' }, task_contract: { objective: '修复界面' }, access_mode: 'write' },
+                    ],
+                    edges: [{ from_node_id: 'plan', to_node_id: 'implement' }],
+                  },
+                },
+                nodes: [
+                  {
+                    node: {
+                      node_run_id: 'nr_1', workflow_run_id: 'wrun_1', node_id: 'plan', status: 'completed',
+                      attempt: 1, row_version: 1, started_at: '2026-12-04T00:05:00Z', completed_at: '2026-12-04T00:06:00Z',
+                      conversation_session_id: null, leaf_task_run_id: null, agent_run_id: null, effective_node_generation_request_cap: 3,
+                    },
+                    output_bindings: [],
+                    artifacts: [],
+                    approval_pending: false,
+                    agent_generation_request_count: 1,
+                    execution: null,
+                  },
+                  {
+                    node: {
+                      node_run_id: 'nr_2', workflow_run_id: 'wrun_1', node_id: 'implement', status: 'paused',
+                      attempt: 1, row_version: 1, started_at: '2026-12-04T00:06:00Z', completed_at: null,
+                      conversation_session_id: null, leaf_task_run_id: null, agent_run_id: null, effective_node_generation_request_cap: 3,
+                    },
+                    output_bindings: [],
+                    artifacts: [],
+                    approval_pending: false,
+                    agent_generation_request_count: 1,
+                    execution: null,
+                  },
+                ],
+                pre_run_summary: {
+                  node_count: 2,
+                  models: ['p/m1'],
+                  max_agent_generation_requests: 10,
+                  max_concurrency: 1,
+                  writer_node_ids: ['implement'],
+                },
+                agent_generation_request_count: 1,
+                lineage_agent_generation_request_count: 1,
+                effective_outputs: [],
+                inherited_artifacts: [],
+                pending_replan_count: 1,
+              },
+            })
+          }
+          return jsonResponse({ workflow_runs: [], next_cursor: null })
+        },
+      })
+      const syncStore = new SyncStore({ client: wfClient, token: '' })
+      const planStore = new TaskPlanStore(wfClient, 'ws_1', 'se_1')
+      await planStore.refresh()
+      act(() => {
+        store.openInspectorTab('workflow')
+        root.render(
+          <ChatInspector
+            store={store}
+            bodyProps={{ client: wfClient, workspaceId: 'ws_1', sessionId: 'se_1', syncStore, planStore, connection: 'live', showRun: true }}
+          />,
+        )
+      })
+      expect(await screen.findByText(/进度：已暂停 · 1\/2 步完成/)).toBeTruthy()
+      expect(screen.getByText(/阻塞：当前草稿未通过完整校验/)).toBeTruthy()
+      expect(screen.getByText(/待确认：计划调整待确认/)).toBeTruthy()
+      await userEvent.setup().click(screen.getByRole('button', { name: '定位当前步骤（implement）' }))
+      expect(await screen.findByRole('region', { name: '节点 implement 详情' })).toBeTruthy()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

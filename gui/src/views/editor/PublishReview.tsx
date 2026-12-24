@@ -1,7 +1,7 @@
 import type { WorkflowDraftDiagnosticWire } from '../../api/types'
 import type { DraftCheckState, DraftSaveState } from '../../state/workflowDraft'
 import { draftStalenessBlocksFreeze } from '../lib/editor'
-import { diagnosticSummary } from './diagnostics'
+import { diagnosticSummary, uniqueDiagnostics } from './diagnostics'
 
 export type PublishDraftStatus = 'draft' | 'validating' | 'valid' | 'invalid' | 'rejected' | 'frozen'
 
@@ -23,12 +23,6 @@ function checkLabel(state: DraftCheckState, status: PublishDraftStatus): string 
   return '尚未检查'
 }
 
-function versionLabel(status: PublishDraftStatus, revisionId: string | null): string {
-  if (status === 'frozen') return revisionId === null ? '已发布 · 只读' : `已发布 · ${revisionId}`
-  if (status === 'rejected') return '已拒绝 · 不可编辑'
-  return '尚未生成发布版本'
-}
-
 export function publishBlockReason({
   status,
   saveState,
@@ -44,14 +38,14 @@ export function publishBlockReason({
   staleReasons: string[]
   unresolved: boolean
 }): string | null {
-  if (status === 'frozen') return '该 Draft 已冻结；请创建新草稿继续编辑。'
-  if (status === 'rejected') return '该 Draft 已被拒绝；请创建新草稿重新整理。'
+  if (status === 'frozen') return '这个模板版本已发布。再次编辑会创建新草稿。'
+  if (status === 'rejected') return '草稿已被拒绝，请创建新草稿。'
   if (unresolved || saveState === 'conflict' || saveState === 'unknown') return '保存结果需要先核对服务器版本；本地内容仍保留。'
   if (dirty || saveState === 'scheduled' || saveState === 'saving') return '仍有本地修改，发布前会先保存并检查最新内容。'
-  if (draftStalenessBlocksFreeze(staleReasons)) return '工作流定义事实发生变化，请重新核对后再发布。'
-  if (staleReasons.length > 0) return '目录有更新；当前精确 Agent 引用仍由 Compiler 检查。'
-  if (status === 'invalid' || checkState === 'blocked') return '存在阻断问题；请先在检查摘要中修复。'
-  if (status !== 'valid' || checkState === 'idle') return '请先检查 Draft，确认当前 Source 可以发布。'
+  if (draftStalenessBlocksFreeze(staleReasons)) return '模板当前版本已变化，请重新核对后再发布。'
+  if (staleReasons.length > 0) return '助手目录已更新，发布时会校验所选助手。'
+  if (status === 'invalid' || checkState === 'blocked') return '存在阻断问题；请先修复后再发布。'
+  if (status !== 'valid' || checkState === 'idle') return '请先检查草稿的定义配置。'
   return null
 }
 
@@ -65,6 +59,7 @@ export function PublishReview({
   diagnostics,
   busy,
   unresolved,
+  serverVersionAvailable,
   message,
   onCheck,
   onUpdateDefinition,
@@ -72,6 +67,7 @@ export function PublishReview({
   onReconcile,
   onUseServer,
   onNewDraft,
+  onLocateIssues,
 }: {
   status: PublishDraftStatus
   frozenRevisionId: string | null
@@ -82,6 +78,7 @@ export function PublishReview({
   diagnostics: WorkflowDraftDiagnosticWire[]
   busy: boolean
   unresolved: boolean
+  serverVersionAvailable: boolean
   message: string | null
   onCheck: () => void
   onUpdateDefinition: () => void
@@ -89,6 +86,7 @@ export function PublishReview({
   onReconcile: () => void
   onUseServer: () => void
   onNewDraft: () => void
+  onLocateIssues?: () => void
 }) {
   const terminal = status === 'frozen' || status === 'rejected'
   const canCheck = !busy && !terminal && !unresolved
@@ -97,26 +95,39 @@ export function PublishReview({
     && !draftStalenessBlocksFreeze(staleReasons)
     && (dirty || checkState === 'passed' || checkState === 'warning')
   const reason = publishBlockReason({ status, saveState, checkState, dirty, staleReasons, unresolved })
+  const uniqueIssues = uniqueDiagnostics(diagnostics)
   return (
-    <section className="workflow-publish-review workflow-canvas-toolbar" aria-label="发布审核">
-      {message !== null && !['草稿已保存并检查。', '版本已发布。'].includes(message) && <span role="status" className="workflow-summary-hint">{message}</span>}
+    <section className="workflow-publish-review workflow-canvas-toolbar flex-wrap" aria-label="发布审核">
+      {message !== null && !['草稿已保存并检查。', '版本已发布。'].includes(message) && <span role="status" className="text-xs text-secondary whitespace-normal break-words">{message}</span>}
       <span className={`workflow-status-pill workflow-status-${status}`}>
         {terminal ? (status === 'frozen' ? '已发布' : '已拒绝') : dirty || saveState !== 'saved' ? saveLabel(saveState, dirty) : checkLabel(checkState, status)}
       </span>
-      {frozenRevisionId && <details className="text-xs"><summary>版本详情</summary>{versionLabel(status, frozenRevisionId)}</details>}
-      {diagnostics.length > 0 && <span className="workflow-summary-hint">{diagnosticSummary(diagnostics)}</span>}
-      {reason !== null && !terminal && <span className="workflow-stale-label" title={staleReasons.join('，')}>{reason}</span>}
+      {frozenRevisionId && <details className="text-xs"><summary>技术诊断信息</summary><span className="break-all">发布版本 · {frozenRevisionId}</span></details>}
+      {uniqueIssues.length > 0 && (
+        onLocateIssues ? (
+          <button type="button" className="editor-button border-blocked text-blocked" onClick={onLocateIssues}>
+            {uniqueIssues.length} 项问题 · 查看并定位
+          </button>
+        ) : (
+          <span className="text-xs text-secondary whitespace-normal break-words">{diagnosticSummary(uniqueIssues)}</span>
+        )
+      )}
+      {reason !== null && !terminal && <span className="text-xs text-blocked whitespace-normal break-words">{reason}</span>}
       <div className="flex flex-wrap items-center gap-2">
         {terminal ? <button type="button" className="editor-button border-accent text-accent" disabled={busy} onClick={onNewDraft}>创建新草稿继续编辑</button> : <>
           <button type="button" className="editor-button" disabled={!canCheck} onClick={onCheck}>检查草稿</button>
-          <button type="button" className="editor-button" disabled={!canUpdate} onClick={onUpdateDefinition}>更新可复用定义</button>
-          <button type="button" className="editor-button border-accent text-accent" disabled={!canPublish} onClick={onPublish}>发布版本</button>
+          <button type="button" className="editor-button border-accent text-accent" disabled={!canPublish} onClick={onPublish}>发布模板版本</button>
         </>}
         {unresolved && <>
           <button type="button" className="editor-button" disabled={busy} onClick={onReconcile}>核对服务器结果</button>
-          <button type="button" className="editor-button" disabled={busy} onClick={onUseServer}>采用服务器版本</button>
+          {serverVersionAvailable && <button type="button" className="editor-button" disabled={busy} onClick={onUseServer}>采用服务器版本</button>}
         </>}
       </div>
+      {!terminal && <details className="text-xs text-secondary">
+        <summary className="cursor-pointer">高级操作</summary>
+        <p className="mt-2 mb-1">保存模板配置到目录。已发布版本继续用于运行。</p>
+        <button type="button" className="editor-button" disabled={!canUpdate} onClick={onUpdateDefinition}>更新模板配置</button>
+      </details>}
     </section>
   )
 }

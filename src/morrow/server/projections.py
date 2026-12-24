@@ -13,6 +13,11 @@ from __future__ import annotations
 from typing import Any
 
 from morrow.application.workflows.queries import node_execution_wire
+from morrow.application.workflows.session_ownership import (
+    SessionWorkflowOwnership,
+    run_origin_session,
+)
+from morrow.application.workflows.transitions import available_run_actions
 from morrow.core.application import ApplicationCommandReceipt, ApplicationEvent
 from morrow.core.artifacts import ArtifactMetadata
 from morrow.core.domain import DurableAgentRun, DurableSession, DurableTaskRun, TaskOutcome
@@ -23,7 +28,12 @@ from morrow.core.execution import (
     session_scope_allowed,
 )
 from morrow.core.models import ModelRef
-from morrow.core.workflows.runs import NodeRun, WorkflowArtifactImport, WorkflowRun
+from morrow.core.workflows.runs import (
+    NodeRun,
+    WorkflowArtifactImport,
+    WorkflowRun,
+    workflow_run_action_reason,
+)
 
 
 def _dump(model: Any, fields: tuple[str, ...]) -> dict[str, Any]:
@@ -64,19 +74,33 @@ def event_wire(event: ApplicationEvent) -> dict[str, Any]:
     )
 
 
+_SESSION_WIRE_FIELDS = (
+    "session_id",
+    "lifecycle",
+    "health",
+    "created_at",
+    "updated_at",
+    "current_task_run_id",
+    "parent_session_id",
+)
+
+
 def session_wire(session: DurableSession) -> dict[str, Any]:
-    return _dump(
-        session,
-        (
-            "session_id",
-            "lifecycle",
-            "health",
-            "created_at",
-            "updated_at",
-            "current_task_run_id",
-            "parent_session_id",
-        ),
-    )
+    return _dump(session, _SESSION_WIRE_FIELDS)
+
+
+def session_directory_wire(
+    session: DurableSession, metadata: dict[str, Any], execution_status: str
+) -> dict[str, Any]:
+    """Project a scoped directory row from display metadata and Core status."""
+    item = _dump(session, _SESSION_WIRE_FIELDS)
+    item["metadata"] = {
+        "title": metadata["title"],
+        "pinned": metadata["pinned"],
+        "revision": metadata["revision"],
+    }
+    item["execution_status"] = execution_status
+    return item
 
 
 def task_wire(task: DurableTaskRun) -> dict[str, Any]:
@@ -144,8 +168,13 @@ def artifact_wire(metadata: ArtifactMetadata) -> dict[str, Any]:
     )
 
 
-def run_wire(run: WorkflowRun) -> dict[str, Any]:
-    return _dump(
+def runs_wire(runs: tuple[WorkflowRun, ...], *, journal, workspace_id: str) -> list[dict[str, Any]]:
+    roots = SessionWorkflowOwnership(journal, workspace_id).root_sessions_for_runs(runs)
+    return [run_wire(run, journal=journal, root_sessions=roots) for run in runs]
+
+
+def run_wire(run: WorkflowRun, *, journal, root_sessions=None) -> dict[str, Any]:
+    data = _dump(
         run,
         (
             "workflow_run_id",
@@ -167,6 +196,22 @@ def run_wire(run: WorkflowRun) -> dict[str, Any]:
             "superseded_reason",
         ),
     )
+    if root_sessions is None:
+        root_sessions = SessionWorkflowOwnership(journal, run.workspace_id).root_sessions_for_runs(
+            (run,)
+        )
+    data["root_session_id"] = root_sessions.get(run.root_task_run_id)
+    data["origin_session_id"] = run_origin_session(run, data["root_session_id"])
+    data["allowed_actions"] = available_run_actions(journal, run)
+    data["unavailable_actions"] = {
+        action: (
+            workflow_run_action_reason(run, action)
+            or "Workflow pause is settling before it can continue"
+        )
+        for action in ("pause", "resume", "cancel")
+        if action not in data["allowed_actions"]
+    }
+    return data
 
 
 def node_wire(node: NodeRun) -> dict[str, Any]:
@@ -358,15 +403,17 @@ def agent_run_observation_wire(observation) -> dict[str, Any]:
             if observation.retry_progress is not None
             else None
         ),
+        "settlement_incomplete": getattr(observation, "settlement_incomplete", False) is True,
         "requests": [model_request_observation_wire(item) for item in observation.requests],
     }
 
 
-def run_view_wire(view) -> dict[str, Any]:
+def run_view_wire(view, *, journal) -> dict[str, Any]:
     """The observer's full run projection, including lineage-aware outputs."""
 
     return {
-        "run": run_wire(view.run),
+        "run": run_wire(view.run, journal=journal),
+        "root_task": task_wire(view.root_task) if view.root_task is not None else None,
         "revision": view.revision.model_dump(mode="json"),
         "nodes": [node_view_wire(item) for item in view.nodes],
         "input_artifacts": [artifact_wire(item) for item in view.input_artifacts],
@@ -389,6 +436,8 @@ def run_view_wire(view) -> dict[str, Any]:
             outcome_wire(view.terminal_outcome) if view.terminal_outcome is not None else None
         ),
         "actionable_status": view.actionable_status,
+        "continuation_input_undelivered": view.continuation_input_undelivered,
+        "pending_replan_count": view.pending_replan_count,
     }
 
 
@@ -426,6 +475,8 @@ def approval_wire(
     approval: DurableApproval,
     execution: DurableToolExecution,
     agent_run: DurableAgentRun | None = None,
+    *,
+    origin_session_id: str | None = None,
 ) -> dict[str, Any]:
     """The §8.5 approval surface: requester identity, operation type, affected
     objects, risk level and bounded redacted previews — never a bare prompt."""
@@ -438,6 +489,7 @@ def approval_wire(
         "tool_execution_id": approval.tool_execution_id,
         "tool_name": execution.tool_name,
         "session_id": execution.session_id,
+        "origin_session_id": origin_session_id,
         "task_run_id": execution.task_run_id,
         "agent_run_id": execution.agent_run_id,
         "workflow_run_id": workflow_ref.workflow_run_id if workflow_ref else None,
@@ -446,7 +498,9 @@ def approval_wire(
         "agent_id": definition_ref.definition_id if definition_ref else None,
         "effect_class": effect.value,
         "risk_level": approval_risk_level(effect, execution.isolation).value,
-        "session_scope_allowed": session_scope_allowed(effect, execution.isolation),
+        "session_scope_allowed": session_scope_allowed(
+            effect, execution.isolation, tool_name=execution.tool_name
+        ),
         "affected_objects": _affected_objects(execution),
         "requested_scope": approval.requested_scope,
         "granted_scope": approval.granted_scope,
@@ -463,7 +517,7 @@ def provider_wire(
     provider_id: str,
     config,
     *,
-    credential_configured: bool,
+    credential_status: str,
     active_model: ModelRef | None,
 ) -> dict[str, Any]:
     """Provider catalog entries never carry the credential reference value."""
@@ -472,7 +526,7 @@ def provider_wire(
         "provider_id": provider_id,
         "adapter": config.adapter,
         "base_url": config.base_url,
-        "credential_configured": credential_configured,
+        "credential_status": credential_status,
         "models": [
             {
                 "model_id": model_id,

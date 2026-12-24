@@ -67,6 +67,7 @@ class LocalSearchAdapter:
         relative_root: str,
         query: SearchQuery,
         max_line_chars: int | None = None,
+        excluded_roots: tuple[Path, ...] = (),
     ) -> SearchScan:
         if max_line_chars is not None and (
             isinstance(max_line_chars, bool)
@@ -91,6 +92,7 @@ class LocalSearchAdapter:
                     query=query,
                     rg_path=rg_path,
                     max_line_chars=max_line_chars,
+                    excluded_roots=excluded_roots,
                 )
             except SearchAdapterError as exc:
                 if exc.code != "rg_unavailable":
@@ -101,6 +103,7 @@ class LocalSearchAdapter:
             relative_root=relative_root,
             query=query,
             max_line_chars=max_line_chars,
+            excluded_roots=excluded_roots,
         )
 
     def _search_rg(
@@ -111,6 +114,7 @@ class LocalSearchAdapter:
         query: SearchQuery,
         rg_path: str,
         max_line_chars: int | None,
+        excluded_roots: tuple[Path, ...] = (),
     ) -> SearchScan:
         argv = [
             rg_path,
@@ -129,6 +133,16 @@ class LocalSearchAdapter:
             "--glob",
             "!**/{build,dist}/**",
         ]
+        for excluded in excluded_roots:
+            try:
+                rel_excluded = excluded.resolve(strict=False).relative_to(
+                    workspace_root.resolve(strict=False)
+                )
+            except ValueError:
+                continue
+            posix = rel_excluded.as_posix()
+            if posix and posix != ".":
+                argv.extend(("--glob", f"!/{posix}/**", "--glob", f"!/{posix}"))
         if query.literal:
             argv.append("--fixed-strings")
         if query.case is SearchCase.INSENSITIVE:
@@ -166,6 +180,8 @@ class LocalSearchAdapter:
                 query=query,
                 relative_root=relative_root,
                 max_line_chars=max_line_chars,
+                workspace_root=workspace_root,
+                excluded_roots=excluded_roots,
             )
         except BaseException:
             proc.kill()
@@ -218,6 +234,8 @@ class LocalSearchAdapter:
         query: SearchQuery,
         relative_root: str,
         max_line_chars: int | None,
+        workspace_root: Path | None = None,
+        excluded_roots: tuple[Path, ...] = (),
     ) -> tuple[SearchScan, bool]:
         contexts: dict[tuple[str, int], str] = {}
         match_records: list[tuple[str, int, int, str]] = []
@@ -242,6 +260,12 @@ class LocalSearchAdapter:
             if not isinstance(path_text, str) or not isinstance(line_number, int):
                 continue
             relative = _normalize_rg_path(path_text, relative_root)
+            if (
+                workspace_root is not None
+                and excluded_roots
+                and _path_in_excluded(workspace_root / relative, excluded_roots)
+            ):
+                continue
             snippet = str(lines_data.get("text", "")).rstrip("\r\n")
             contexts[(relative, line_number)] = _snippet(snippet, max_line_chars)
             cap_reached = len(match_records) >= query.max_results
@@ -310,6 +334,7 @@ class LocalSearchAdapter:
         relative_root: str,
         query: SearchQuery,
         max_line_chars: int | None,
+        excluded_roots: tuple[Path, ...] = (),
     ) -> SearchScan:
         effective_case = _effective_case(query.case, query.pattern)
         regex = None if query.literal else re.compile(query.pattern, _regex_flags(effective_case))
@@ -351,7 +376,9 @@ class LocalSearchAdapter:
                     truncated, reason = True, "timeout"
                     break
                 relative = _relative_path(workspace_root, Path(entry.path))
-                if _ignored(relative, workspace_root):
+                if _path_in_excluded(Path(entry.path), excluded_roots) or _ignored(
+                    relative, workspace_root
+                ):
                     continue
                 try:
                     metadata = entry.stat(follow_symlinks=False)
@@ -364,13 +391,19 @@ class LocalSearchAdapter:
                             break
                         stack.append((Path(entry.path), depth + 1))
                     continue
+                if query.glob and not _matches_glob(relative, query.glob):
+                    continue
                 if scanned_files >= PYTHON_MAX_FILES:
                     truncated, reason = True, "max_files"
                     break
                 if stat.S_ISLNK(metadata.st_mode):
                     try:
                         target = Path(entry.path).resolve(strict=True)
-                        if not target.is_relative_to(workspace_root) or not target.is_file():
+                        if (
+                            not target.is_relative_to(workspace_root)
+                            or _path_in_excluded(target, excluded_roots)
+                            or not target.is_file()
+                        ):
                             continue
                         metadata = target.stat()
                         read_path = target
@@ -480,11 +513,73 @@ def _relative_path(root: Path, path: Path) -> str:
     return value or "."
 
 
+def _matches_glob(relative: str, pattern: str) -> bool:
+    """Match basename globs or workspace paths, with ** spanning whole components."""
+    parts = relative.split("/")
+    if "/" not in pattern:
+        return fnmatch.fnmatchcase(parts[-1], pattern)
+    positions = {0}
+    for component in pattern.split("/"):
+        if not positions:
+            return False
+        if component == "**":
+            positions = set(range(min(positions), len(parts) + 1))
+        else:
+            positions = {
+                i + 1
+                for i in positions
+                if i < len(parts) and fnmatch.fnmatchcase(parts[i], component)
+            }
+    return len(parts) in positions
+
+
 def _validate_glob(value: str) -> None:
     if not value or "\x00" in value or "\\" in value or value.startswith("/"):
         raise SearchAdapterError("invalid_glob", "文件匹配模式无效")
     if any(part == ".." for part in value.split("/")):
         raise SearchAdapterError("invalid_glob", "文件匹配模式无效")
+
+
+def _path_in_excluded(candidate: Path, excluded_roots: tuple[Path, ...]) -> bool:
+    if not excluded_roots:
+        return False
+    norm_excluded = [os.path.normcase(os.fspath(e.resolve(strict=False))) for e in excluded_roots]
+    resolved_excluded = [e.resolve(strict=False) for e in excluded_roots]
+    inodes: set[tuple[int, int]] = set()
+    for excl in resolved_excluded:
+        try:
+            st = os.stat(excl)
+        except OSError:
+            continue
+        inodes.add((st.st_dev, st.st_ino))
+    probes = [candidate.expanduser().absolute()]
+    try:
+        resolved = candidate.resolve(strict=False)
+        if resolved != probes[0]:
+            probes.append(resolved)
+    except OSError:
+        pass
+    for probe in probes:
+        probe_norm = os.path.normcase(os.fspath(probe))
+        for excl, excl_norm in zip(resolved_excluded, norm_excluded, strict=True):
+            if probe == excl or probe.is_relative_to(excl):
+                return True
+            if probe_norm == excl_norm or probe_norm.startswith(excl_norm + os.sep):
+                return True
+    if inodes:
+        for probe in probes:
+            current = probe
+            while True:
+                try:
+                    info = os.lstat(current)
+                except OSError:
+                    info = None
+                if info is not None and (info.st_dev, info.st_ino) in inodes:
+                    return True
+                if current.parent == current:
+                    break
+                current = current.parent
+    return False
 
 
 def _ignored(relative: str, root: Path) -> bool:

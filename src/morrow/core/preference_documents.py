@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
+from morrow.core.credentials import DEFAULT_CREDENTIAL_BACKEND, CredentialBackend
 from morrow.core.domain import canonical_json_bytes, validate_prefixed_id
 from morrow.core.models import ChatSettings, ModelRef, ProtocolModel, ProviderConfig, utc_now
 from morrow.core.preference_models import (
@@ -71,6 +72,7 @@ class GlobalConfig(ProtocolModel):
     schema_version: Literal[GLOBAL_CONFIG_SCHEMA_VERSION] = GLOBAL_CONFIG_SCHEMA_VERSION
     revision: int = Field(default=0, ge=0)
     updated_at: datetime = Field(default_factory=utc_now)
+    credential_store: CredentialBackend = DEFAULT_CREDENTIAL_BACKEND
     preferences: PreferenceEntriesPayload = Field(default_factory=PreferenceEntriesPayload)
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     active_model: ModelRef | None = None

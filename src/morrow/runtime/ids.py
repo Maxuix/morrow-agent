@@ -7,4 +7,4 @@ import secrets
 
 class RandomIdSource:
     def new_id(self, prefix: str) -> str:
-        return f"{prefix}_{secrets.token_urlsafe(12)}"
+        return f"{prefix}_{secrets.token_hex(12)}"

@@ -90,6 +90,8 @@ class SqliteExecutionPauseJournal:
     ) -> WorkflowPausePoint:
         """OCC update of the mutable pause lifecycle columns."""
 
+        value = WorkflowPausePoint.model_validate(value.model_dump())
+
         def work():
             current = self.backend.read_one(
                 "SELECT body_json, row_version FROM workflow_pause_points WHERE pause_point_id=?",
@@ -99,15 +101,44 @@ class SqliteExecutionPauseJournal:
                 raise ValueError("WorkflowPausePoint is missing")
             if int(current[1]) != expected_row_version:
                 raise ValueError("WorkflowPausePoint revision conflict")
+            if value.row_version != expected_row_version + 1:
+                raise ValueError("WorkflowPausePoint revision conflict")
+            existing = self._load((current[0],))
+            if existing is None:
+                raise ValueError("WorkflowPausePoint is missing")
+            if (
+                existing.pause_point_id,
+                existing.workspace_id,
+                existing.fact.owner,
+                existing.fact.owner_id,
+                existing.fact.control_generation,
+                existing.fact.command_id,
+                existing.fact.reason,
+                _unix(existing.fact.requested_at),
+                _unix(existing.created_at),
+            ) != (
+                value.pause_point_id,
+                value.workspace_id,
+                value.fact.owner,
+                value.fact.owner_id,
+                value.fact.control_generation,
+                value.fact.command_id,
+                value.fact.reason,
+                _unix(value.fact.requested_at),
+                _unix(value.created_at),
+            ):
+                raise ValueError("WorkflowPausePoint immutable fields cannot change")
             fact = value.fact
             self.backend.executor().execute(
-                "UPDATE workflow_pause_points SET lifecycle=?, suspended_at_unix=?, "
-                "resumed_at_unix=?, continuation_segment_id=?, continuation_command_id=?, "
-                "continuation_input=?, cancel_command_id=?, cancel_reason=?, "
-                "cancelled_at_unix=?, row_version=?, updated_at_unix=?, body_json=? "
-                "WHERE pause_point_id=? AND row_version=?",
+                "UPDATE workflow_pause_points SET lifecycle=?, node_run_id=?, segment_id=?, "
+                "suspended_at_unix=?, resumed_at_unix=?, continuation_segment_id=?, "
+                "continuation_command_id=?, continuation_input=?, cancel_command_id=?, "
+                "cancel_reason=?, cancelled_at_unix=?, row_version=?, updated_at_unix=?, "
+                "body_json=? WHERE pause_point_id=? AND row_version=?",
                 (
                     fact.lifecycle,
+                    value.node_run_id,
+                    value.segment_id,
                     _unix(fact.suspended_at) if fact.suspended_at else None,
                     _unix(fact.resumed_at) if fact.resumed_at else None,
                     value.continuation_segment_id,
@@ -123,6 +154,9 @@ class SqliteExecutionPauseJournal:
                     expected_row_version,
                 ),
             )
+            changed = self.backend.executor().execute("SELECT changes()")
+            if not changed or int(changed[0][0]) != 1:
+                raise ValueError("WorkflowPausePoint revision conflict")
             return value
 
         return self.backend.transact(work)

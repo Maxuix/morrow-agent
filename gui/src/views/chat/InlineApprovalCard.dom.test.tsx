@@ -33,7 +33,7 @@ function fakeClient(overrides: Partial<Record<keyof ApiClient, unknown>> = {}) {
       run_ids: [], next_run_cursor: null, snapshot: null, grants: [], next_grant_cursor: null,
       session_scopes: {items: [], next_cursor: null},
     })),
-    revokeChatPermission: vi.fn(async () => ({disposition: 'applied'})),
+    revokeChatPermission: vi.fn(async () => ({disposition: 'accepted'})),
     ...overrides,
   } as unknown as ApiClient & {
     resolveApproval: ReturnType<typeof vi.fn>
@@ -56,6 +56,58 @@ describe('InlineApprovalCard', () => {
   afterEach(() => {
     act(() => root.unmount())
     container.remove()
+  })
+
+  it('blocks an unverified decision before and after the disabled control renders', async () => {
+    const source = approval()
+    const resolveApproval = vi.fn(async () => resultFor(source, 'allow_once'))
+    const client = fakeClient({resolveApproval, listApprovals: vi.fn(async () => [source])})
+    let fresh = true
+    const render = (checking: boolean) => root.render(<InlineApprovalCard
+      approval={source} client={client} workspace="ws"
+      approvalAccess={{checking, canDecide: () => fresh}} />)
+    await act(async () => render(false))
+    const allow = screen.getByRole<HTMLButtonElement>('button', {name:'允许本次执行'})
+    expect(allow.disabled).toBe(false)
+    fresh = false
+    await act(async () => allow.click())
+    expect(resolveApproval).not.toHaveBeenCalled()
+    expect(client.listApprovals).toHaveBeenCalledWith(false)
+    await act(async () => render(true))
+    expect(screen.getByRole('button', {name:'允许本次执行'})).toBe(allow)
+    expect(allow.disabled).toBe(true)
+  })
+
+  it('keeps pending decisions disabled and offers a status retry after a failed check', async () => {
+    const client = fakeClient()
+    const onRetryCheck = vi.fn()
+    await act(async () => root.render(<InlineApprovalCard approval={approval()} client={client} workspace="ws"
+      approvalAccess={{checking:true, error:'审批状态核对失败，请重试', onRetryCheck, canDecide: () => false}} />))
+    expect(screen.getByText('审批状态核对失败，请重试')).toBeDefined()
+    expect(screen.getByRole<HTMLButtonElement>('button', {name:'允许本次执行'}).disabled).toBe(true)
+    await act(async () => screen.getByRole('button', {name:'重新核对审批状态'}).click())
+    expect(onRetryCheck).toHaveBeenCalledOnce()
+    expect(client.resolveApproval).not.toHaveBeenCalled()
+  })
+
+  it('shows the check in progress and its retry in an unknown outcome', async () => {
+    const source = approval()
+    const client = fakeClient()
+    const onRetryCheck = vi.fn()
+    client.resolveApproval.mockRejectedValueOnce(new Error('network lost'))
+    const render = (checking: boolean, error: string | null) => root.render(<InlineApprovalCard
+      approval={source} client={client} workspace="ws"
+      approvalAccess={{checking, error, onRetryCheck, canDecide: () => !checking}} />)
+    await act(async () => render(false, null))
+    await act(async () => screen.getByRole('button', {name:'允许本次执行'}).click())
+    await act(async () => render(true, null))
+    expect(screen.getByText('正在核对审批状态…')).toBeDefined()
+    expect(screen.getByRole<HTMLButtonElement>('button', {name:'重试相同决定'}).disabled).toBe(true)
+    await act(async () => render(true, '审批状态核对失败，请重试'))
+    expect(screen.getByText('审批状态核对失败，请重试')).toBeDefined()
+    await act(async () => screen.getByRole('button', {name:'重新核对审批状态'}).click())
+    expect(onRetryCheck).toHaveBeenCalledOnce()
+    expect(client.resolveApproval).toHaveBeenCalledOnce()
   })
 
   it('shows a bounded safe preview and submits only one command on a double click', async () => {
@@ -141,6 +193,37 @@ describe('InlineApprovalCard', () => {
     await waitFor(() => expect(client.revokeChatPermission).toHaveBeenCalledTimes(1))
     expect(client.revokeChatPermission.mock.calls[0][2]).toMatchObject({kind: 'session_scope', subject_id: source.approval_id, expected_revision: 4})
     expect(container.textContent).toContain('已撤销此授权')
+  })
+
+  it.each(['paged', 'renewed', 'inactive'])('does not revoke another grant or guess from list absence: %s', async scenario => {
+    const source = approval({resolution:'approved', granted_scope:'session:workspace_read'})
+    const client = fakeClient()
+    client.chatPermissions.mockResolvedValue({
+      session_scopes: {items: [{scope:source.granted_scope, revision:1, approval_id:'different'}],
+        next_cursor: scenario === 'paged' ? 'more' : null},
+      ...(scenario === 'inactive' ? {scope_authority:{approval_id:source.approval_id, active:false, revision:1}} : {}),
+    })
+    await act(async () => root.render(<InlineApprovalCard approval={source} client={client} workspace="ws" />))
+    await userEvent.click(screen.getByRole('button',{name:'撤销此授权'}))
+    await screen.findByText(scenario === 'inactive' ? '已撤销此授权' : '重试撤销此授权')
+    expect(client.revokeChatPermission).not.toHaveBeenCalled()
+  })
+
+  it.each(['replay', 'conflict', 'stale', 'still-active'])('checks revocation receipts and conflicts: %s', async scenario => {
+    const source = approval({resolution: 'approved', granted_scope: 'session:workspace_read'})
+    const client = fakeClient()
+    const authority = {approval_id: source.approval_id, active: true, revision: 2}
+    client.chatPermissions.mockResolvedValueOnce({scope_authority: authority})
+      .mockResolvedValueOnce({scope_authority: {...authority, active: scenario === 'still-active'}})
+    if (scenario === 'stale' || scenario === 'still-active') {
+      client.revokeChatPermission.mockRejectedValueOnce({status: 409})
+    } else {
+      client.revokeChatPermission.mockResolvedValueOnce({disposition: scenario})
+    }
+    await act(async () => root.render(<InlineApprovalCard approval={source} client={client} workspace="ws" />))
+    await userEvent.click(screen.getByRole('button', {name: '撤销此授权'}))
+    await screen.findByText(['stale', 'replay'].includes(scenario) ? '已撤销此授权' : '重试撤销此授权')
+    expect(client.revokeChatPermission).toHaveBeenCalledTimes(1)
   })
 
   it('shows an expired request without sending it', async () => {

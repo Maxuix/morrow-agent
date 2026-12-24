@@ -12,11 +12,10 @@ from pathlib import Path
 
 import typer
 
-from morrow.bootstrap import build_application
 from morrow.core.capabilities import PermissionPreset, PermissionProfile
+from morrow.interfaces.cli_support import build_cli_application
+from morrow.interfaces.cli_support import resolve_registered_workspace as _identity
 from morrow.interfaces.serve_cli import _LOOPBACK_BINDS, _serve_core
-from morrow.interfaces.workflow_cli import _identity
-from morrow.server.static import DEFAULT_GUI_STATIC_DIR, gui_assets_available
 from morrow.services.workspace import WorkspaceError
 
 
@@ -44,6 +43,7 @@ def gui(
     gui_dir: Path | None = typer.Option(None, "--gui-dir", hidden=True),
 ) -> None:
     """启动 Core 服务器并打开 Web GUI（前台 Chat 与管理工作台）。"""
+    from morrow.server.static import DEFAULT_GUI_STATIC_DIR, gui_assets_available
 
     if bind not in _LOOPBACK_BINDS:
         typer.echo(
@@ -59,7 +59,7 @@ def gui(
             err=True,
         )
         raise typer.Exit(code=2)
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     try:
         identity = _initial_gui_identity(application, workspace_id, directory)
     except WorkspaceError as exc:

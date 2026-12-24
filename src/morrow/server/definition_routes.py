@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, TypeAdapter
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
@@ -23,6 +23,7 @@ class DefinitionAction(CommandRequest):
     new_definition_id: str | None = Field(default=None, max_length=128)
     expected_source_revision: int = Field(default=0, ge=0)
     name: str | None = Field(default=None, max_length=128)
+    include_details: bool = False
 
 
 class WorkflowSourceWrite(CommandRequest):
@@ -38,9 +39,16 @@ def definition_routes(host, parse):
             cmd.catalog_agent_definition if kind == "agent" else cmd.catalog_workflow_definition
         )(identity)
 
+    def version_owner(c, kind, identity):
+        if kind == "agent":
+            version = c.journal.agent_definitions.get_version(c.workspace_id, identity)
+            return version.source.definition_id if version else None
+        revision = c.journal.workflows.get_revision(c.workspace_id, identity)
+        return revision.workflow_definition_id if revision else None
+
     async def action(request):
         kind = request.path_params["kind"]
-        identity = request.path_params["definition_id"]
+        version_target = request.path_params.get("version_id")
         if kind not in {"agent", "workflow"}:
             raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Definition kind is unavailable")
         body = await parse(request, DefinitionAction)
@@ -48,55 +56,52 @@ def definition_routes(host, parse):
         def run():
             c = host.context
             service = c.management
-            current = view(c, kind, identity)
+            identity = request.path_params.get("definition_id")
+            if version_target is not None:
+                if body.action != "revoke" or body.version_id != version_target:
+                    raise ApplicationError(
+                        ApplicationErrorCode.INVALID, "Select the exact version to revoke"
+                    )
+                identity = version_owner(c, kind, version_target)
+                if identity is None:
+                    raise ApplicationError(
+                        ApplicationErrorCode.NOT_FOUND, "Published version is missing"
+                    )
             if body.action == "validate":
                 validation = getattr(service, "validate_" + kind)(identity)
                 diagnostics = getattr(validation, "diagnostics", ())
                 return {
-                    "definition": current,
+                    "definition": view(c, kind, identity),
                     "diagnostics": [
                         d.model_dump(mode="json") if hasattr(d, "model_dump") else str(d)
                         for d in diagnostics
                     ],
                 }
 
+            details = None
+
             def apply():
+                nonlocal details
                 target = identity
                 if body.action in {"enable", "disable"}:
-                    getattr(service, "set_" + kind + "_enabled")(
+                    details = getattr(service, "set_" + kind + "_enabled")(
                         identity,
                         enabled=body.action == "enable",
                         expected_head_revision=body.expected_head_revision,
                     )
                 elif body.action == "revoke":
-                    # Any exact historical revision may be revoked, after checking its definition.
-                    version = (
-                        c.journal.agent_definitions.get_version(
-                            c.workspace_id, body.version_id or ""
-                        )
-                        if kind == "agent"
-                        else c.journal.workflows.get_revision(c.workspace_id, body.version_id or "")
-                    )
-                    owner = (
-                        (
-                            version.source.definition_id
-                            if kind == "agent"
-                            else version.workflow_definition_id
-                        )
-                        if version
-                        else None
-                    )
+                    owner = version_owner(c, kind, body.version_id or "")
                     if owner != identity or body.version_id is None:
                         raise ApplicationError(
                             ApplicationErrorCode.INVALID,
                             "Select an exact version belonging to this definition",
                         )
-                    getattr(
+                    details = getattr(
                         service,
                         "revoke_agent_version" if kind == "agent" else "revoke_workflow_revision",
                     )(body.version_id, reason=body.reason, command_id=body.command_id)
                 elif body.action == "publish":
-                    getattr(service, "publish_" + kind)(
+                    details = getattr(service, "publish_" + kind)(
                         identity,
                         expected_head_revision=body.expected_head_revision,
                         command_id=body.command_id,
@@ -108,7 +113,7 @@ def definition_routes(host, parse):
                         )
                     target = body.new_definition_id
                     if kind == "workflow":
-                        service.clone_workflow_source(
+                        details = service.clone_workflow_source(
                             identity,
                             new_definition_id=target,
                             name=body.name,
@@ -119,19 +124,45 @@ def definition_routes(host, parse):
                         source = source.model_copy(
                             update={"definition_id": target, "name": body.name or source.name}
                         )
-                        service.create_agent_source(
+                        details = service.create_agent_source(
                             source, expected_source_revision=body.expected_source_revision
                         )
                 return view(c, kind, target), target
 
-            value, receipt = ServerCommands(c)._idempotent(
-                "definition_" + kind + "_" + body.action,
-                body.command_id,
-                {"definition_id": identity, **body.model_dump(exclude={"command_id"})},
-                apply,
-                lambda receipt: view(c, kind, receipt.result_id),
-                result_kind=kind + "_definition",
-            )
+            def execute(_txn=None):
+                return ServerCommands(c)._idempotent(
+                    "definition_" + kind + "_" + body.action,
+                    body.command_id,
+                    {
+                        "definition_id": identity,
+                        **body.model_dump(exclude={"command_id", "include_details"}),
+                    },
+                    apply,
+                    lambda receipt: view(c, kind, receipt.result_id),
+                    result_kind=kind + "_definition",
+                )
+
+            value, receipt = c.journal.transact(execute) if body.action == "publish" else execute()
+            if body.include_details:
+                if details is None:
+                    definition = value[kind + "_definition"]
+                    if body.action in {"enable", "disable"}:
+                        details = definition["head"]
+                    elif body.action == "clone":
+                        details = {key: definition[key] for key in ("source", "source_revision")}
+                    elif body.action == "publish":
+                        if kind == "agent":
+                            details = service.restore_agent_publication(body.command_id)
+                        else:
+                            details = service.restore_workflow_publication(body.command_id)
+                    else:
+                        repo = (
+                            c.journal.agent_definitions if kind == "agent" else c.journal.workflows
+                        )
+                        details = repo.get_revocation(c.workspace_id, body.version_id)
+                if details is not None and not isinstance(details, dict):
+                    details = TypeAdapter(type(details)).dump_python(details, mode="json")
+                value["details"] = details
             return {**value, "receipt": receipt.model_dump(mode="json")}
 
         return JSONResponse(await host.execute_command(run))
@@ -170,6 +201,7 @@ def definition_routes(host, parse):
 
     return [
         Route("/v1/definition-actions/{kind}/{definition_id}", action, methods=["POST"]),
+        Route("/v1/definition-versions/{kind}/{version_id}/revoke", action, methods=["POST"]),
         Route("/v1/workflow-definitions", source, methods=["POST"]),
         Route("/v1/workflow-definitions/{definition_id}", source, methods=["PUT"]),
     ]

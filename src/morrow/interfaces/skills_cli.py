@@ -6,20 +6,21 @@ from pathlib import Path
 
 import typer
 
-from morrow.adapters.state.journal import SqliteOperationalJournal
 from morrow.adapters.state.operational import OperationalStore
 from morrow.application.skills.drafts import SkillDraftServiceError
 from morrow.application.skills.lifecycle import SkillLifecycleError
 from morrow.application.skills.queries import SkillQueryError
 from morrow.application.skills.usage import SkillUsageServiceError
-from morrow.bootstrap import build_application, build_skill_services
 from morrow.core.skills.trust import SourceKind
 from morrow.core.store import StorageError, StorageErrorCode, StoreOpenMode
+from morrow.interfaces.cli_support import build_cli_application
 
 skill_app = typer.Typer(help="Skill 验证、安装与 Binding 生命周期管理。")
 
 
 def _open_journal(application):
+    from morrow.adapters.state.journal import SqliteOperationalJournal
+
     store = OperationalStore(application.data_root.root)
     try:
         handle = store.open(StoreOpenMode.READ_WRITE)
@@ -50,7 +51,9 @@ def skill_list(
     all_scopes: bool = typer.Option(False, "--all-scopes"),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
+    from morrow.bootstrap import build_skill_services
+
+    application = build_cli_application(state_root=state_root)
     services = build_skill_services(application, workspace_id=workspace)
     try:
         scopes = (None, workspace) if all_scopes and workspace else (workspace,)
@@ -73,7 +76,9 @@ def skill_show(
     workspace: str | None = typer.Option(None, "--workspace", "--workspace-id"),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
+    from morrow.bootstrap import build_skill_services
+
+    application = build_cli_application(state_root=state_root)
     services = build_skill_services(application, workspace_id=workspace)
     try:
         item = services.queries.show(skill_id, scope_id=workspace)
@@ -100,7 +105,9 @@ def skill_validate(
     path: Path,
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
+    from morrow.bootstrap import build_skill_services
+
+    application = build_cli_application(state_root=state_root)
     services = build_skill_services(application)
     report = services.lifecycle.validate(path)
     typer.echo(f"valid: {'yes' if report.valid and not report.conflicts else 'no'}")
@@ -125,7 +132,9 @@ def skill_install(
     yes: bool = typer.Option(False, "--yes", help="确认安装；默认只显示预览。"),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
+    from morrow.bootstrap import build_skill_services
+
+    application = build_cli_application(state_root=state_root)
     handle = None
     try:
         handle, journal = _open_journal(application)
@@ -170,7 +179,9 @@ def skill_install(
 def _binding_command(
     operation: str, skill_id: str, workspace: str | None, state_root: Path | None, **kwargs
 ):
-    application = build_application(state_root=state_root)
+    from morrow.bootstrap import build_skill_services
+
+    application = build_cli_application(state_root=state_root)
     handle = None
     try:
         handle, journal = _open_journal(application)
@@ -266,6 +277,8 @@ def skill_remove(
 
 
 def _draft_services(application, workspace: str):
+    from morrow.bootstrap import build_skill_services
+
     if not workspace:
         raise typer.BadParameter("Draft 操作需要 --workspace")
     handle, journal = _open_journal(application)
@@ -281,7 +294,7 @@ def skill_draft_list(
     workspace: str = typer.Option(..., "--workspace", "--workspace-id"),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     handle = None
     try:
         handle, services = _draft_services(application, workspace)
@@ -304,7 +317,7 @@ def skill_draft_create(
     workspace: str = typer.Option(..., "--workspace", "--workspace-id"),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     handle = None
     try:
         handle, services = _draft_services(application, workspace)
@@ -327,7 +340,7 @@ def skill_draft_show(
     workspace: str = typer.Option(..., "--workspace", "--workspace-id"),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     handle = None
     try:
         handle, services = _draft_services(application, workspace)
@@ -361,7 +374,7 @@ def skill_draft_validate(
     workspace: str = typer.Option(..., "--workspace", "--workspace-id"),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     handle = None
     try:
         handle, services = _draft_services(application, workspace)
@@ -387,7 +400,7 @@ def skill_draft_accept(
     yes: bool = typer.Option(False, "--yes", help="确认发布 immutable version；不会启用 Binding。"),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     handle = None
     try:
         if not yes and not typer.confirm("确认接受 Draft 并发布版本（Binding 保持不变）？"):
@@ -412,7 +425,7 @@ def skill_draft_reject(
     workspace: str = typer.Option(..., "--workspace", "--workspace-id"),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     handle = None
     try:
         handle, services = _draft_services(application, workspace)
@@ -433,7 +446,7 @@ def skill_usage(
     version_id: str | None = typer.Option(None, "--version"),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     handle = None
     try:
         handle, services = _draft_services(application, workspace)

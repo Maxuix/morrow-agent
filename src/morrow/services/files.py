@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -16,8 +17,10 @@ from typing import Literal
 from morrow.adapters.local.filesystem import (
     CAPTURE_NAME_PREFIX,
     ConfinedFileState,
+    DirectoryItem,
     FileSystemAdapter,
     FileSystemMutationError,
+    FileSystemReadError,
 )
 from morrow.core.domain import sha256_digest
 from morrow.core.local_tools import (
@@ -163,7 +166,7 @@ def _json_size(value: object) -> int:
 class WorkspacePathResolver:
     """Resolve only existing objects whose inspected path remains inside root."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, excluded_roots: tuple[Path, ...] = ()) -> None:
         try:
             canonical = root.expanduser().absolute().resolve(strict=True)
         except OSError as exc:
@@ -171,6 +174,65 @@ class WorkspacePathResolver:
         if not canonical.is_dir():
             raise LocalFileError("workspace_unavailable", "工作空间不是目录")
         self.root = canonical
+        normalized: list[Path] = []
+        for candidate in excluded_roots:
+            resolved_excluded = candidate.expanduser().absolute().resolve(strict=False)
+            if self.root == resolved_excluded or self.root.is_relative_to(resolved_excluded):
+                raise LocalFileError(
+                    "state_root_overlap",
+                    "工作区不能与状态目录重合或位于状态目录内；请更换状态目录或工作区路径",
+                )
+            normalized.append(resolved_excluded)
+        self.excluded_roots: tuple[Path, ...] = tuple(normalized)
+        self._excluded_norm: tuple[str, ...] = tuple(
+            os.path.normcase(os.fspath(path)) for path in self.excluded_roots
+        )
+
+    def _excluded_inodes(self) -> set[tuple[int, int]]:
+        inodes: set[tuple[int, int]] = set()
+        for excluded in self.excluded_roots:
+            try:
+                info = os.stat(excluded)
+            except OSError:
+                continue
+            inodes.add((info.st_dev, info.st_ino))
+        return inodes
+
+    def is_excluded(self, candidate: Path) -> bool:
+        """Return True if candidate or its resolved target lies within an excluded state root."""
+        if not self.excluded_roots:
+            return False
+        probes = [candidate.expanduser().absolute()]
+        try:
+            resolved = candidate.resolve(strict=False)
+            if resolved != probes[0]:
+                probes.append(resolved)
+        except OSError:
+            pass
+        for probe in probes:
+            probe_norm = os.path.normcase(os.fspath(probe))
+            for excluded, excluded_norm in zip(
+                self.excluded_roots, self._excluded_norm, strict=True
+            ):
+                if probe == excluded or probe.is_relative_to(excluded):
+                    return True
+                if probe_norm == excluded_norm or probe_norm.startswith(excluded_norm + os.sep):
+                    return True
+        inodes = self._excluded_inodes()
+        if inodes:
+            for probe in probes:
+                current = probe
+                while True:
+                    try:
+                        info = os.lstat(current)
+                    except OSError:
+                        info = None
+                    if info is not None and (info.st_dev, info.st_ino) in inodes:
+                        return True
+                    if current == self.root or current.parent == current:
+                        break
+                    current = current.parent
+        return False
 
     @staticmethod
     def validate_relative_path(value: str, *, allow_root: bool = True) -> str:
@@ -208,13 +270,23 @@ class WorkspacePathResolver:
             try:
                 entry = os.lstat(current)
             except OSError as exc:
-                raise LocalFileError("not_found", "路径不存在") from exc
+                code = (
+                    "not_found"
+                    if isinstance(exc, (FileNotFoundError, NotADirectoryError))
+                    else "path_unavailable"
+                )
+                raise LocalFileError(code, "路径不可用") from exc
             if stat.S_ISLNK(entry.st_mode) or not stat.S_ISDIR(entry.st_mode):
                 raise LocalFileError("invalid_path", "路径包含不可穿越的目录组件")
         try:
             return os.lstat(lexical)
         except OSError as exc:
-            raise LocalFileError("not_found", "路径不存在") from exc
+            code = (
+                "not_found"
+                if isinstance(exc, (FileNotFoundError, NotADirectoryError))
+                else "path_unavailable"
+            )
+            raise LocalFileError(code, "路径不可用") from exc
 
     def resolve_existing(self, value: str) -> ResolvedWorkspacePath:
         lexical, relative, parts = self._lexical(value)
@@ -234,7 +306,7 @@ class WorkspacePathResolver:
                 target_stat = os.stat(target)
             except OSError as exc:
                 raise LocalFileError("invalid_path", "符号链接目标不可用") from exc
-            if not self._inside(target):
+            if not self._inside(target) or self.is_excluded(target):
                 raise LocalFileError("outside_workspace", "目标不在当前工作空间内")
             target_kind = self._kind_for(target_stat.st_mode)
             if target_kind == "directory":
@@ -244,6 +316,8 @@ class WorkspacePathResolver:
             else:
                 kind = "special"
             return ResolvedWorkspacePath(lexical, target, relative, kind, True)
+        if self.is_excluded(lexical):
+            raise LocalFileError("outside_workspace", "目标不在当前工作空间内")
         kind = self._kind_for(entry.st_mode)
         return ResolvedWorkspacePath(lexical, lexical, relative, kind, False)
 
@@ -261,6 +335,8 @@ class WorkspacePathResolver:
 
     def resolve_mutation(self, value: str) -> ResolvedWorkspacePath:
         lexical, relative, parts = self._lexical(value, allow_root=False)
+        if self.is_excluded(lexical):
+            raise LocalFileError("outside_workspace", "目标不在当前工作空间内")
         current = self.root
         for index, part in enumerate(parts):
             current = current / part
@@ -307,10 +383,24 @@ class WorkspaceFileService:
     def preflight_directory(self, path: str) -> ResolvedWorkspacePath:
         return self.resolver.resolve_directory(path)
 
+    def read_resolved_bytes(self, target: Path, *, max_bytes: int) -> bytes:
+        """Read bytes after the caller has resolved and authorized the target."""
+        try:
+            return self.filesystem.read_bytes(target, max_bytes=max_bytes)
+        except FileSystemReadError as exc:
+            message = "文件超过读取上限" if exc.code == "file_too_large" else "文件读取失败"
+            raise LocalFileError(exc.code, message) from exc
+
+    def _iter_directory(self, directory: Path) -> Iterator[DirectoryItem]:
+        try:
+            yield from self.filesystem.iter_directory(directory)
+        except FileSystemReadError as exc:
+            raise LocalFileError(exc.code, "目录读取失败") from exc
+
     def read_source_text(self, path: str) -> SourceText:
         resolved = self.resolver.resolve_file(path)
         relative = resolved.relative_path
-        raw = self.filesystem.read_bytes(resolved.target, max_bytes=MAX_SOURCE_FILE_BYTES)
+        raw = self.read_resolved_bytes(resolved.target, max_bytes=MAX_SOURCE_FILE_BYTES)
         revision = self._revision(resolved.target, raw)
         bom = raw.startswith(b"\xef\xbb\xbf")
         content = raw[3:] if bom else raw
@@ -426,6 +516,7 @@ class WorkspaceFileService:
         max_bytes: int | None = None,
         max_lines: int | None = None,
         start_byte: int | None = None,
+        allow_partial_window: bool = False,
     ) -> ReadFileResult:
         if start_line < 1 or line_count < 1 or line_count > MAX_READ_LINES:
             raise LocalFileError("invalid_range", "读取行范围超出限制")
@@ -501,6 +592,12 @@ class WorkspaceFileService:
             start_byte=(window_start_byte if start_byte is not None or partial_line else None),
             next_start_byte=next_start_byte,
         )
+        if (
+            allow_partial_window
+            and output
+            and _json_size(payload.model_dump(mode="json")) > result_limit
+        ):
+            payload = payload.model_copy(update={"start_byte": window_start_byte})
         return self._fit_read_result(payload, result_limit)
 
     def list_directory(
@@ -522,7 +619,9 @@ class WorkspaceFileService:
         truncated = False
         while queue:
             directory, directory_relative, level = queue.pop(0)
-            for item in self.filesystem.iter_directory(directory):
+            for item in self._iter_directory(directory):
+                if self.resolver.is_excluded(item.path):
+                    continue
                 relative = _join_relative(directory_relative, item.name)
                 entry = DirectoryEntry(path=relative, kind=item.kind, size=item.size)
                 entries.append(entry)
@@ -574,7 +673,9 @@ class WorkspaceFileService:
         truncated = False
         while stack:
             directory, directory_relative = stack.pop()
-            for item in self.filesystem.iter_directory(directory):
+            for item in self._iter_directory(directory):
+                if self.resolver.is_excluded(item.path):
+                    continue
                 relative = _join_relative(directory_relative, item.name)
                 if item.kind is LocalFileKind.DIRECTORY:
                     if item.name != ".git":
@@ -585,7 +686,11 @@ class WorkspaceFileService:
                 if item.kind is LocalFileKind.SYMLINK:
                     try:
                         target = item.path.resolve(strict=True)
-                        if not target.is_relative_to(self.resolver.root) or not target.is_file():
+                        if (
+                            not target.is_relative_to(self.resolver.root)
+                            or self.resolver.is_excluded(target)
+                            or not target.is_file()
+                        ):
                             continue
                     except OSError:
                         continue
@@ -624,8 +729,11 @@ class WorkspaceFileService:
             return result
         if result.start_byte is not None or result.next_start_byte is not None:
             start_byte = result.start_byte or 0
-            text = result.text
-            while text:
+            lo, hi = 1, len(result.text)
+            best = None
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                text = result.text[:mid]
                 next_byte = start_byte + len(text.encode("utf-8"))
                 candidate = result.model_copy(
                     update={
@@ -641,8 +749,12 @@ class WorkspaceFileService:
                     }
                 )
                 if _json_size(candidate.model_dump(mode="json")) <= result_limit:
-                    return candidate
-                text = text[:-1]
+                    best = candidate
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if best is not None:
+                return best
             raise LocalFileError("output_budget", "读取结果无法放入当前预算")
         selected = result.text.splitlines(keepends=True)
         while (
@@ -980,6 +1092,9 @@ class WorkspaceMutationService:
     def discard_previews(self, run_id: str, call_id: str) -> None:
         self._previews.pop((run_id, call_id), None)
 
+    def pending_captures(self, run_id: str, call_id: str) -> tuple[ChangeCaptureDraft, ...]:
+        return tuple(self._captures.get((run_id, _durable_capture_call_id(call_id)), ()))
+
     def take_captures(self, run_id: str, call_id: str) -> tuple[ChangeCaptureDraft, ...]:
         return tuple(self._captures.pop((run_id, _durable_capture_call_id(call_id)), ()))
 
@@ -1166,7 +1281,7 @@ class WorkspaceMutationService:
                             mode=mode,
                             workspace_root=self.files.resolver.root,
                         )
-                        after_raw = self.files.filesystem.read_bytes(
+                        after_raw = self.files.read_resolved_bytes(
                             plan.target, max_bytes=MAX_SOURCE_FILE_BYTES
                         )
                         after_revision = self.files._revision(plan.target, after_raw)
@@ -1267,6 +1382,10 @@ class WorkspaceMutationService:
                 path.rmdir()
             except OSError:
                 pass
+
+    def revalidate(self, plan: MutationPlan) -> None:
+        """Check the frozen plan before capture. Publication repeats this under lock."""
+        self._revalidate(plan)
 
     def _revalidate(self, plan: MutationPlan) -> MutationPlan:
         if plan.operation is MutationOperation.DELETE:
@@ -1589,7 +1708,9 @@ def _apply_exact_edits(text: str, edits: tuple[ExactEdit, ...]) -> str:
             if found < 0:
                 break
             positions.append(found)
-            start = found + len(old)
+            if len(positions) == 2:
+                break
+            start = found + 1
         if not positions:
             raise LocalFileError("edit_not_found", "精确编辑目标不存在")
         if len(positions) != 1:

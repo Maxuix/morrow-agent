@@ -294,6 +294,7 @@ export function SteerInput({identity, onSteer}: {
       const result = await onSteer(identity, trimmed)
       setReceipt(result === 'accepted' ? '已接纳，将在当前动作完成后生效' : '原请求回执')
     } catch {
+      setText(current => current || trimmed)
       setReceipt('发送失败，请重试')
     } finally {
       busy.current = false

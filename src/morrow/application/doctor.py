@@ -19,6 +19,7 @@ from morrow.adapters.state.operational import OperationalStore
 from morrow.adapters.state.preference_yaml import PreferenceYamlStore
 from morrow.adapters.state.preference_yaml_types import PreferenceYamlLoadStatus
 from morrow.adapters.state.preset_preference_yaml import AgentPresetPreferenceYamlStore
+from morrow.adapters.state.schema_reconcile import index_drift
 from morrow.application.agent_definitions.integrity import verify_definition_rows
 from morrow.application.computer_visuals import validate_visual_source
 from morrow.application.learning.learning_doctor import inspect_learning
@@ -27,7 +28,10 @@ from morrow.application.preferences.backup import verify_preference_references
 from morrow.application.preferences.run_projection import render_frozen_run_preferences
 from morrow.application.preferences.writer import PreferenceWriter
 from morrow.application.skills.doctor import inspect_skills
-from morrow.application.workflows.integrity import verify_workflow_rows
+from morrow.application.workflows.integrity import (
+    diagnose_workflow_rows,
+    inspect_workflow_controls,
+)
 from morrow.core.artifacts import (
     ARTIFACT_FILE_SUFFIX,
     ARTIFACT_TEMP_SUFFIX,
@@ -127,7 +131,7 @@ class OperationalDoctor:
                     self._issue(
                         "unsupported_schema",
                         DoctorSeverity.ERROR,
-                        "operational schema is not the current version; recreate or restore the store",
+                        "Unsupported operational schema. Use a new data root or a matching backup.",
                     )
                 ],
             )
@@ -137,6 +141,37 @@ class OperationalDoctor:
             handle = self.store.open(StoreOpenMode.DIAGNOSE)
             journal = SqliteOperationalJournal(handle)
             integrity, foreign_keys = handle.run_read(self._sqlite_checks)
+            checks.append("turn_receipts")
+            missing = handle.run_read(
+                lambda db: db.execute(
+                    "SELECT count(*) FROM turns t JOIN sessions s USING(session_id) "
+                    "LEFT JOIN command_receipts c ON c.receipt_kind='turn_submit' "
+                    "AND c.receipt_key=t.session_id || ':' || t.client_message_id "
+                    "AND c.workspace_id=s.workspace_id AND c.session_id=t.session_id "
+                    "AND c.client_message_id=t.client_message_id "
+                    "AND json_extract(c.payload_json,'$.turn_id')=t.turn_id "
+                    "WHERE s.workspace_id=? AND c.receipt_key IS NULL",
+                    (workspace_id,),
+                )[0][0]
+            )
+            if missing:
+                issues.append(
+                    self._issue(
+                        "turn_receipt_missing",
+                        DoctorSeverity.ERROR,
+                        "Committed turns lack matching submission receipts",
+                        count=missing,
+                    )
+                )
+            checks.append("index_definition")
+            for name in handle.run_read(index_drift):
+                issues.append(
+                    self._issue(
+                        "index_definition",
+                        DoctorSeverity.ERROR,
+                        f"Missing or incompatible operational index {name}",
+                    )
+                )
             if integrity != "ok":
                 issues.append(
                     self._issue(
@@ -151,6 +186,36 @@ class OperationalDoctor:
                         "SQLite foreign-key check found inconsistent rows",
                         count=len(foreign_keys),
                     )
+                )
+            # SQL audits can still report individual Workflow corruptions when
+            # a typed journal read of the same store cannot decode a record.
+            checks.append("workflow_controls")
+            invalid_controls = handle.run_read(inspect_workflow_controls)
+            issues.extend(
+                self._issue(
+                    f"{table}_invalid",
+                    DoctorSeverity.ERROR,
+                    f"Invalid Workflow control records in {table}",
+                    count=count,
+                )
+                for table, count in invalid_controls.items()
+            )
+            checks.append("workflow_contracts")
+            workflow_ok, workflow_diagnostics = handle.run_read(diagnose_workflow_rows)
+            if not workflow_ok:
+                issues.append(
+                    self._issue(
+                        "workflow_integrity",
+                        DoctorSeverity.ERROR,
+                        workflow_diagnostics[0].summary
+                        if workflow_diagnostics
+                        else "Workflow integrity failed",
+                    )
+                )
+                issues.extend(
+                    self._issue(item.code, DoctorSeverity.ERROR, item.summary, count=item.count)
+                    for item in workflow_diagnostics
+                    if item.code != "workflow_integrity"
                 )
             checks.extend(
                 (
@@ -224,13 +289,6 @@ class OperationalDoctor:
                         DoctorSeverity.WARNING,
                         "Desired Agent source is invalid; published versions remain usable",
                     )
-                )
-            checks.append("workflow_contracts")
-            workflow_ok, codes = handle.run_read(verify_workflow_rows)
-            if not workflow_ok:
-                issues.extend(
-                    self._issue(code, DoctorSeverity.ERROR, "Workflow integrity failed")
-                    for code in codes
                 )
             try:
                 desired = WorkflowDefinitionYamlStore(self.data_root).load(workspace_id)
@@ -427,6 +485,24 @@ class OperationalDoctor:
                         )
             for checkpoint in journal.list_context_checkpoints(workspace_id, session.session_id):
                 counts["checkpoints"] += 1
+                if checkpoint.codec == "pi_compaction":
+                    from morrow.application.compaction_evidence import validate_saved_evidence
+                    from morrow.application.compaction_persistence import (
+                        entry_from_compaction_checkpoint,
+                    )
+
+                    try:
+                        entry = entry_from_compaction_checkpoint(checkpoint)
+                        if hasattr(entry, "evidence"):
+                            validate_saved_evidence(entry.evidence, journal, workspace_id)
+                    except (ValueError, StorageError):
+                        issues.append(
+                            self._issue(
+                                "compaction_evidence_invalid",
+                                DoctorSeverity.ERROR,
+                                "compaction checkpoint/evidence is inconsistent",
+                            )
+                        )
                 if checkpoint.session_id != session.session_id:
                     issues.append(
                         self._issue(
@@ -995,8 +1071,32 @@ class OperationalDoctor:
                     continue
                 counts["agent_run_observations"] += 1
                 counts["agent_run_model_requests"] += len(observation.requests)
+                if any(request.context_manifest is not None for request in observation.requests):
+                    try:
+                        journal.verify_context_history(workspace_id, run.agent_run_id)
+                    except (ValueError, StorageError):
+                        issues.append(
+                            self._issue(
+                                "context_revision_lineage",
+                                DoctorSeverity.ERROR,
+                                "Request context revision lineage does not match admission",
+                            )
+                        )
                 if observation.terminal_metrics is not None:
                     counts["agent_run_terminal_metrics"] += 1
+                    metrics = observation.terminal_metrics
+                    # A refusal may increment the attempt counter before admission.
+                    # Successful turns must retain the complete admitted sequence.
+                    if metrics.finish_reason == "stop" and metrics.model_attempts != len(
+                        observation.requests
+                    ):
+                        issues.append(
+                            self._issue(
+                                "model_request_count",
+                                DoctorSeverity.ERROR,
+                                "Completed AgentRun request count differs from its ledger",
+                            )
+                        )
                 open_requests = sum(item.state.value == "admitted" for item in observation.requests)
                 counts["agent_run_open_model_requests"] += open_requests
                 if open_requests:

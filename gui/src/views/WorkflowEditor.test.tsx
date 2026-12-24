@@ -35,9 +35,10 @@ describe('Workflow draft repair', () => {
     expect(source.required_outputs).toEqual([{ node_id: 'deleted', output_slot: 'result' }])
   })
 
-  it('prevents connection deletion while disconnected or touching an admitted node', () => {
-    for (const html of [render(true), render(false, { agent: 'running' }), render(false, { deleted: 'completed' })]) {
+  it('protects connections into admitted nodes and allows editing their outgoing connections', () => {
+    for (const html of [render(true), render(false, { deleted: 'completed' })]) {
       expect(html).toMatch(/aria-label="删除连接 agent → deleted" disabled=""/)
     }
+    expect(render(false, { agent: 'running' })).not.toMatch(/aria-label="删除连接 agent → deleted" disabled=""/)
   })
 })

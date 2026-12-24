@@ -9,6 +9,8 @@ from morrow.core.models import ProtocolModel
 
 class OrphanCleanupReport(ProtocolModel):
     dry_run: bool
+    scope: str = "data-root"
+    preview_digest: str | None = None
     inspected: int = Field(ge=0)
     eligible: int = Field(ge=0)
     removed: int = Field(ge=0)

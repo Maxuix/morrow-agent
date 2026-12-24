@@ -21,6 +21,7 @@ from morrow.core.domain import (
 from morrow.core.models import ProtocolModel, utc_now
 
 BACKUP_MANIFEST_VERSION = 2
+BACKUP_MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 BACKUP_MAX_FILES = 16_384
 BACKUP_MAX_REFERENCES = 8_192
 BACKUP_MAX_YAML_DOCUMENTS = 512
@@ -29,6 +30,7 @@ BACKUP_MAX_SKILL_VERSIONS = 2_048
 
 class ArtifactBackupStatus(StrEnum):
     COPIED = "copied"
+    EXPIRED = "expired"
 
 
 class BackupArtifactEntry(ProtocolModel):
@@ -41,6 +43,14 @@ class BackupArtifactEntry(ProtocolModel):
     copied: bool = False
     verified: bool = False
     path: str
+
+    @model_validator(mode="after")
+    def expired_metadata_only(self):
+        if (self.status is ArtifactBackupStatus.EXPIRED) != (self.state == "expired"):
+            raise ValueError("expired Artifact backup status disagrees with metadata")
+        if self.status is ArtifactBackupStatus.EXPIRED and (self.copied or self.verified):
+            raise ValueError("expired Artifact bytes must not be claimed as copied")
+        return self
 
     @field_validator("artifact_id")
     @classmethod
@@ -172,7 +182,7 @@ class BackupSkillEntry(ProtocolModel):
     skill_id: str
     version_id: str
     source_kind: Literal["imported", "generated"]
-    effective_trust: Literal["builtin", "user", "generated", "imported", "unknown"] = "unknown"
+    effective_trust: Literal["generated", "imported"]
     scope_id: str | None = None
     tree_digest: str
     envelope_sha256: str
@@ -198,6 +208,12 @@ class BackupSkillEntry(ProtocolModel):
         if len(normalized) != len(set(normalized)):
             raise ValueError("Skill backup file paths must be unique")
         return normalized
+
+    @model_validator(mode="after")
+    def matching_trust_for_source_kind(self) -> BackupSkillEntry:
+        if self.effective_trust != self.source_kind:
+            raise ValueError("Skill backup effective_trust must match source_kind")
+        return self
 
 
 class BackupReference(ProtocolModel):
@@ -270,6 +286,10 @@ class BackupManifest(ProtocolModel):
             raise ValueError("backup database file is missing")
         for item in self.artifacts:
             file_item = file_by_path.get(item.path)
+            if item.status is ArtifactBackupStatus.EXPIRED:
+                if file_item is not None:
+                    raise ValueError("expired Artifact must not have a payload file")
+                continue
             if file_item is None or file_item.kind is not BackupFileKind.ARTIFACT:
                 raise ValueError("backup Artifact file is missing")
             if item.status is not ArtifactBackupStatus.COPIED:
@@ -329,13 +349,16 @@ class BackupManifest(ProtocolModel):
             if reference.kind == "yaml" and reference.target not in yaml_paths:
                 raise ValueError("backup YAML reference is missing")
         payload_model = self.model_dump(mode="json")
+        full_payload = canonical_json_bytes(payload_model)
+        if len(full_payload) > BACKUP_MAX_MANIFEST_BYTES:
+            raise ValueError(
+                f"backup manifest exceeds its byte limit ({len(full_payload)} > "
+                f"{BACKUP_MAX_MANIFEST_BYTES})"
+            )
         # This is a boolean exclusion assertion, not credential material. Keep
         # the generic scanner focused on values and opaque evidence fields.
         payload_model.pop("credentials_excluded", None)
-        payload = canonical_json_bytes(payload_model)
-        if len(payload) > 512 * 1024:
-            raise ValueError("backup manifest exceeds its budget")
-        refuse_secret_material(payload, label="backup manifest")
+        refuse_secret_material(canonical_json_bytes(payload_model), label="backup manifest")
         return self
 
 
@@ -344,6 +367,7 @@ class BackupVerificationReport(ProtocolModel):
     manifest_ok: bool
     database_integrity_ok: bool
     foreign_keys_ok: bool
+    database_schema_ok: bool = True
     files_ok: bool
     yaml_ok: bool
     skills_ok: bool
@@ -354,18 +378,22 @@ class BackupVerificationReport(ProtocolModel):
 
     @property
     def ok(self) -> bool:
-        return all(
-            (
-                self.manifest_ok,
-                self.database_integrity_ok,
-                self.foreign_keys_ok,
-                self.files_ok,
-                self.yaml_ok,
-                self.skills_ok,
-                self.artifacts_ok,
-                self.references_ok,
-                self.credentials_excluded,
+        return (
+            all(
+                (
+                    self.manifest_ok,
+                    self.database_integrity_ok,
+                    self.foreign_keys_ok,
+                    self.database_schema_ok,
+                    self.files_ok,
+                    self.yaml_ok,
+                    self.skills_ok,
+                    self.artifacts_ok,
+                    self.references_ok,
+                    self.credentials_excluded,
+                )
             )
+            and not self.issues
         )
 
 
@@ -390,15 +418,23 @@ class BackupRestoreReport(ProtocolModel):
     bundle_name: str
     target_root: str
     restored: bool
+    durability_confirmed: bool = True
     issues: tuple[str, ...] = ()
+    diagnostic_reason: str | None = None
+    next_step: str | None = None
 
     @property
     def ok(self) -> bool:
-        return self.restored and not self.issues
+        return self.restored and self.durability_confirmed and not self.issues
 
 
 __all__ = [
     "BACKUP_MANIFEST_VERSION",
+    "BACKUP_MAX_MANIFEST_BYTES",
+    "BACKUP_MAX_FILES",
+    "BACKUP_MAX_REFERENCES",
+    "BACKUP_MAX_YAML_DOCUMENTS",
+    "BACKUP_MAX_SKILL_VERSIONS",
     "ArtifactBackupStatus",
     "BackupBundleReport",
     "BackupArtifactEntry",

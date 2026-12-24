@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ApiClient } from '../api/client'
 import type { ActivityItem } from '../api/activity'
-import type { ApprovalWire } from '../api/types'
+import type { ApprovalWire, NodeExecutionWire } from '../api/types'
 import type { StageFrame } from '../api/chat'
 import {
   buildRunNodes,
@@ -14,7 +14,9 @@ import {
   type ActivityRun,
   type RegionPart,
 } from '../state/activity'
+import { pauseReasonLabel } from './lib/labels'
 import { elapsedText, stageText } from './lib/stages'
+import { nodeExecutionBadge, workflowPhaseLabel } from './lib/execution'
 import {
   ActivityIcon,
   ApprovalLine,
@@ -26,7 +28,7 @@ import {
   ToolRow,
   ThinkingBlock,
 } from './ActivityItem'
-import { InlineApprovalCard } from './chat/InlineApprovalCard'
+import { InlineApprovalCard, type ApprovalAccess } from './chat/InlineApprovalCard'
 import { uniqueApprovals } from '../state/approvalDecision'
 
 /** Consecutive tool rows visible before the 显示其余 N 条 expander. */
@@ -58,8 +60,8 @@ const partKey = (part: RegionPart): string =>
  * scroll locally; the chat page owns the main scroll.
  */
 export function ActivityTimeline({
-  client, run, content, status, connection, stages, busy, approvals, workspace, onApprovalSettled, onSteer,
-  ownerStatus, expandedOverride, nowOverride, frozen,
+  client, run, content, status, connection, stages, busy, approvals, workspace, onApprovalSettled, approvalAccess, onSteer,
+  ownerStatus, nodeExecution, expandedOverride, nowOverride, frozen, awaitingAcceptance = false,
 }: {
   client: ApiClient
   run: ActivityRun
@@ -71,9 +73,11 @@ export function ActivityTimeline({
   busy: boolean
   /** Durable lifecycle of this region's owner (workflow run); null when unknown. */
   ownerStatus?: string | null
+  nodeExecution?: (nodeId: string) => NodeExecutionWire | null
   approvals: ApprovalWire[]
   /** Workspace is explicit so chat cards share the same revoke route. */
   workspace?: string
+  approvalAccess?: ApprovalAccess
   onApprovalSettled?: (result: import('../api/types').ApprovalResolveResultWire) => void
   onSteer?: (identity: ActivityItem['identity'], text: string) => Promise<string>
   /** Test seam: pin the overview expansion instead of deriving it. */
@@ -83,6 +87,7 @@ export function ActivityTimeline({
   /** P10.3: paused / needs-recovery execution — the clock stops instead of
    * running a ghost timer, and elapsed spans exclude the frozen interval. */
   frozen?: boolean
+  awaitingAcceptance?: boolean
 }) {
   const bodyId = useId()
   const items = run.items
@@ -132,9 +137,27 @@ export function ActivityTimeline({
   }, [activeNow])
 
   const visibleApprovals = useMemo(() => uniqueApprovals(approvals), [approvals])
-  const waiting = facts.waiting || visibleApprovals.length > 0
+  const waiting = facts.waiting || visibleApprovals.some(approval => approval.resolution === 'pending')
   let overview = runOverview(facts, {busy, syncing: status === 'reconnecting' || status === 'offline', stageText: stageSummary, now: clock})
   if (waiting && overview.kind !== 'settled') overview = {kind: 'waiting', text: '等待批准', tone: 'attention'}
+  if (run.key.startsWith('wf:')) {
+    const providerInterrupted = nodes.some(node => {
+      const id = node.items[0]?.identity.node_id
+      return !!id && nodeExecution?.(id)?.reason === 'provider_failure'
+    })
+    const phase = workflowPhaseLabel(ownerStatus, providerInterrupted)
+    if (phase) overview = {kind: 'settled', text: phase, tone: 'normal'}
+    else if (ownerStatus === 'running' && !facts.active && overview.kind === 'settled') {
+      overview = {kind: 'running', text: '工作流执行中', tone: 'normal'}
+    }
+  }
+  if (awaitingAcceptance && overview.kind === 'settled' && !facts.failed && !facts.cancelled && !facts.interrupted) {
+    const extra = overview.text === '已完成' ? '' : overview.text
+    overview = {
+      ...overview,
+      text: extra ? `执行完成，等待验收 · ${extra}` : '执行完成，等待验收',
+    }
+  }
   if (overview.kind === 'empty' && !overview.text) return null
 
   const expanded = expandedOverride ?? (pin ?? (activeNow || openDetails.size > 0))
@@ -157,6 +180,9 @@ export function ActivityTimeline({
       case 'retry':
         return <RetryLine key={partKey(part)} item={part.item} now={clock}/>
       case 'approval':
+        if (visibleApprovals.some(approval =>
+          part.item.payload.kind === 'approval' && approval.approval_id === part.item.payload.approval_id,
+        )) return null
         return <ApprovalLine key={partKey(part)} item={part.item}/>
       case 'control':
       case 'compaction':
@@ -200,18 +226,24 @@ export function ActivityTimeline({
   const renderNode = (node: (typeof nodes)[number]) => {
     const collapsed = collapsedNodes.has(node.key)
     const identity = onSteer ? steerIdentity(node.items) : null
+    const nodeId = node.items[0]?.identity.node_id
+    const execution = nodeId ? nodeExecution?.(nodeId) : null
     return <section key={node.key} className="exec-node">
       <div className="exec-node-head">
         <button type="button" className="exec-node-toggle" aria-expanded={!collapsed}
           aria-controls={`${bodyId}-${node.key}`} onClick={() => toggle(collapsedNodes, node.key, setCollapsedNodes)}>
           <ActivityIcon name="chevron" className="exec-icon exec-chev"/>
           <span className="exec-node-label">{node.label && `节点 ${node.label}`}</span>
-          <span className="exec-node-meta" aria-hidden="true">{nodeStatusText(node.items, clock)}</span>
+          <span className="exec-node-meta">{nodeExecutionBadge(execution) ?? (execution?.state === 'running' ? '执行中' : null) ??
+            (ownerStatus === 'cancelled' && node.items.some(item => item.state === 'cancelled') ? '已取消' : nodeStatusText(node.items, clock))}</span>
         </button>
         {identity && onSteer && <button type="button" className="exec-link"
           onClick={() => toggle(steerNodes, node.key, setSteerNodes)}>{steerNodes.has(node.key) ? '收起纠偏' : '纠偏'}</button>}
       </div>
-      {!collapsed && <div className="exec-node-body" id={`${bodyId}-${node.key}`}>{renderParts(node.parts)}</div>}
+      {!collapsed && <div className="exec-node-body" id={`${bodyId}-${node.key}`}>
+        {execution?.reason && <details className="text-xs"><summary>执行段详情</summary><span>{pauseReasonLabel(execution.reason)}</span></details>}
+        {renderParts(node.parts)}
+      </div>}
       {identity && onSteer && steerNodes.has(node.key) && <SteerInput identity={identity} onSteer={onSteer}/>}
     </section>
   }
@@ -224,7 +256,11 @@ export function ActivityTimeline({
       <button type="button" className="exec-overview-toggle" aria-expanded={expanded} aria-controls={bodyId}
         onClick={() => setPin(!expanded)}>
         <ActivityIcon name="chevron" className={`exec-icon exec-chev${expanded ? ' is-open' : ''}`}/>
-        <span className="exec-overview-text">{overview.text}</span>
+        <span className="exec-overview-text">
+          {awaitingAcceptance && overview.text === '执行完成，等待验收'
+            ? (expanded ? '收起执行过程' : '查看执行过程')
+            : overview.text}
+        </span>
       </button>
     </div>
     <span className="visually-hidden" role="status">{livePhrase}</span>
@@ -235,6 +271,7 @@ export function ActivityTimeline({
         client={client}
         workspace={workspace ?? run.items[0]?.identity.workspace_id ?? ''}
         onSettled={onApprovalSettled}
+        approvalAccess={approvalAccess}
       />)}
     </div>}
     {expanded && <div id={bodyId} className="exec-body">

@@ -9,20 +9,26 @@ content read.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
+from functools import cache
 from typing import Any
 
 from morrow.application.html_preview import media_type_for
-from morrow.application.workflows.deliveries import read_submission_marker
+from morrow.application.workflows.deliveries import delivery_matches_node, read_submission_marker
+from morrow.application.workflows.session_ownership import SessionWorkflowOwnership
+from morrow.core.accounting import task_accounting_summary
 from morrow.core.application import ApplicationError, ApplicationErrorCode
 from morrow.core.artifacts import (
     ArtifactError,
     ArtifactKind,
     ArtifactMetadata,
+    ArtifactProvenanceKind,
     ArtifactState,
 )
 from morrow.core.domain import DurableTaskRun, TaskRunPurpose
+from morrow.core.store import StorageError
 from morrow.core.task_artifacts import (
     TASK_ARTIFACT_PREVIEW_MAX_BYTES,
     TASK_ARTIFACT_PREVIEW_TOTAL_BYTES,
@@ -43,6 +49,7 @@ _CONTENT_READ_MAX_BYTES = TASK_ARTIFACT_PREVIEW_MAX_BYTES
 _DOWNLOAD_MAX_BYTES = 20 * 1024 * 1024
 _COMMAND_TOOLS = frozenset({"bash", "run_command"})
 _DIFF_KINDS = frozenset({ArtifactKind.PATCH, ArtifactKind.DIFF})
+_EXECUTION_ARTIFACT_KINDS = _DIFF_KINDS | {ArtifactKind.COMMAND_OUTPUT, ArtifactKind.TEST_REPORT}
 _IMAGE_SUFFIXES = frozenset({"png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "ico"})
 _TEXT_MEDIA_PREFIXES = ("text/", "application/json", "application/javascript", "image/svg+xml")
 
@@ -133,6 +140,7 @@ class TaskArtifactsService:
         self.artifacts = artifacts
         self.workflow_queries = workflow_queries
         self.workspace_id = workspace_id
+        self.ownership = SessionWorkflowOwnership(journal, workspace_id)
 
     def view(
         self,
@@ -142,16 +150,116 @@ class TaskArtifactsService:
         workflow_run_id: str | None = None,
         node_run_id: str | None = None,
     ) -> TaskArtifactsWire:
+        scope, metadata = self._listing_inputs(
+            session_id,
+            task_run_id=task_run_id,
+            workflow_run_id=workflow_run_id,
+            node_run_id=node_run_id,
+        )
+        budget = TASK_ARTIFACT_PREVIEW_TOTAL_BYTES
+        entries = []
+        for item in metadata.values():
+            content = None
+            failure = None
+            limit = self._preview_limit(item, budget)
+            if limit:
+                try:
+                    content = self.artifacts.read(item.artifact_id, max_bytes=limit).content
+                    budget -= len(content)
+                except ArtifactError as exc:
+                    failure = exc.code.value
+            entries.append(self._preview_entry(scope, item, content, failure))
+        fields, executions = self._listing_facts(scope)
+        return self._build(fields, executions, metadata, entries)
+
+    async def view_async(self, session_id: str, **selectors) -> TaskArtifactsWire:
+        # Authorization and naming see the same verified marker within this
+        # request. Both finish on the Journal owner before preview I/O yields.
+        read_marker = cache(self._read_delivery_marker)
+        scope, metadata = self._listing_inputs(session_id, read_marker=read_marker, **selectors)
+        fields, executions = self._listing_facts(scope)
+        names = {
+            item.artifact_id: (item.artifact_id, None, "application/octet-stream")
+            for item in metadata.values()
+            if item.kind is ArtifactKind.DELIVERABLE
+        }
+        names.update(self._delivery_names_for(scope, set(names), read_marker))
+        reports = tuple(
+            item
+            for item in metadata.values()
+            if self._preview_limit(item, TASK_ARTIFACT_PREVIEW_TOTAL_BYTES)
+        )
+        previews = {}
+        if reports:
+            previews = await asyncio.to_thread(
+                self._read_previews, self.artifacts.filesystem, reports
+            )
+        entries = [
+            self._preview_entry(
+                scope,
+                item,
+                *previews.get(item.artifact_id, (None, None)),
+                delivery_names=names.get(item.artifact_id),
+            )
+            for item in metadata.values()
+        ]
+        return self._build(fields, executions, metadata, entries)
+
+    @staticmethod
+    def _read_previews(filesystem, reports):
+        budget = TASK_ARTIFACT_PREVIEW_TOTAL_BYTES
+        previews = {}
+        for item in reports:
+            if budget <= 0:
+                break
+            try:
+                content = filesystem.read(item, max_bytes=min(_CONTENT_READ_MAX_BYTES, budget))
+                budget -= len(content)
+                previews[item.artifact_id] = content, None
+            except ArtifactError as exc:
+                previews[item.artifact_id] = None, exc.code.value
+        return previews
+
+    def _listing_inputs(
+        self,
+        session_id,
+        *,
+        task_run_id=None,
+        workflow_run_id=None,
+        node_run_id=None,
+        read_marker=None,
+    ):
         scope = self._resolve(
             session_id,
             task_run_id=task_run_id,
             workflow_run_id=workflow_run_id,
             node_run_id=node_run_id,
         )
-        return self._build(scope)
+        metadata = self._authorized_artifacts(
+            scope, include_execution_evidence=True, read_marker=read_marker
+        )
+        ordered = sorted(metadata.values(), key=lambda value: (value.created_at, value.artifact_id))
+        return scope, {item.artifact_id: item for item in ordered}
+
+    def _preview_limit(self, item, budget):
+        if (
+            self.artifacts is not None
+            and item.state is ArtifactState.AVAILABLE
+            and item.kind in _REPORT_KINDS
+        ):
+            return min(_CONTENT_READ_MAX_BYTES, budget)
+        return 0
+
+    def _preview_entry(self, scope, item, content, failure, *, delivery_names=None):
+        availability = self._artifact_availability(item)
+        if failure is not None:
+            availability = "missing" if failure == "artifact_missing" else "corrupt"
+        return self._artifact_entry(
+            item, scope, _ArtifactRead(content, availability), delivery_names=delivery_names
+        )
 
     def authorized_artifacts_for_task(
-        self, session_id: str, task_run_id: str
+        self, session_id: str, task_run_id: str, *, workflow_run_id: str | None = None
     ) -> dict[str, ArtifactMetadata]:
         """The authorized Artifact set for one explicit historical task.
 
@@ -162,7 +270,7 @@ class TaskArtifactsService:
         """
 
         scope = self._resolve(
-            session_id, task_run_id=task_run_id, workflow_run_id=None, node_run_id=None
+            session_id, task_run_id=task_run_id, workflow_run_id=workflow_run_id, node_run_id=None
         )
         return self._authorized_artifacts(scope)
 
@@ -177,65 +285,81 @@ class TaskArtifactsService:
     ) -> dict[str, Any]:
         """Read one bounded Artifact only after rebuilding its auth scope."""
 
-        scope = self._resolve(
+        scope, metadata = self._resolve_content(
             session_id,
+            artifact_id,
             task_run_id=task_run_id,
             workflow_run_id=workflow_run_id,
             node_run_id=node_run_id,
         )
-        allowed = self._authorized_artifacts(scope)
-        metadata = allowed.get(artifact_id)
-        if metadata is None:
-            raise ApplicationError(
-                ApplicationErrorCode.NOT_FOUND, "Artifact is outside this Task scope"
-            )
-        if self.artifacts is None:
-            raise ApplicationError(
-                ApplicationErrorCode.UNAVAILABLE, "Artifact content is unavailable"
-            )
-        try:
-            result = self.artifacts.read(artifact_id, max_bytes=_CONTENT_READ_MAX_BYTES)
-        except ArtifactError:
-            raise ApplicationError(
-                ApplicationErrorCode.UNAVAILABLE, "Artifact content is unavailable"
-            ) from None
-        text, cut_tail, is_text = _decode_bounded(result.content)
-        described = self._content_metadata(scope, metadata, is_text=is_text)
+        content = self._read_content_sync(metadata, _CONTENT_READ_MAX_BYTES)
+        return self._content_wire(scope, metadata, content)
+
+    async def read_content_async(self, session_id, artifact_id, **selectors):
+        scope, metadata = self._resolve_content(session_id, artifact_id, **selectors)
+        names = self._artifact_names(scope, metadata)
+        content = await self._read_content_bytes(metadata, _CONTENT_READ_MAX_BYTES)
+        return self._content_wire(scope, metadata, content, names=names)
+
+    def _content_wire(self, scope, metadata, content, *, names=None):
+        text, cut_tail, is_text = _decode_bounded(content)
         return {
-            # The optional fields describe exactly the bytes returned here; the
-            # full bytes stay behind download().
             "content": text if is_text else None,
-            "truncated": metadata.byte_size > len(result.content) or cut_tail,
+            "truncated": metadata.byte_size > len(content) or cut_tail,
             "byte_size": metadata.byte_size,
             "encoding": "utf8" if is_text else "binary",
             "content_kind": "text" if is_text else "binary",
-            **described,
+            **self._content_metadata(scope, metadata, is_text=is_text, names=names),
         }
 
     def download(
-        self,
-        session_id: str,
-        artifact_id: str,
-        *,
-        task_run_id: str | None = None,
-        workflow_run_id: str | None = None,
-        node_run_id: str | None = None,
+        self, session_id, artifact_id, *, task_run_id=None, workflow_run_id=None, node_run_id=None
     ) -> tuple[bytes, str, str]:
-        """Full raw bytes with the real file name and media type.
-
-        Scope validation is exactly :meth:`read_content`; only the delivery
-        path knows a real name, so anything else falls back to the Artifact
-        identity rather than inventing one.
-        """
-
-        scope = self._resolve(
+        metadata, name, mime = self._download_scope(
             session_id,
+            artifact_id,
             task_run_id=task_run_id,
             workflow_run_id=workflow_run_id,
             node_run_id=node_run_id,
         )
-        allowed = self._authorized_artifacts(scope)
-        metadata = allowed.get(artifact_id)
+        return self._read_content_sync(metadata, _DOWNLOAD_MAX_BYTES), name, mime
+
+    async def download_async(self, session_id, artifact_id, **selectors) -> tuple[bytes, str, str]:
+        metadata, name, mime = self._download_scope(session_id, artifact_id, **selectors)
+        return await self._read_content_bytes(metadata, _DOWNLOAD_MAX_BYTES), name, mime
+
+    def _download_scope(self, session_id, artifact_id, **selectors):
+        scope, metadata = self._resolve_content(session_id, artifact_id, **selectors)
+        if metadata.byte_size > _DOWNLOAD_MAX_BYTES:
+            raise ApplicationError(ApplicationErrorCode.INVALID, "Artifact 超过 20 MiB 下载上限")
+        name, _path, mime = self._artifact_names(scope, metadata)
+        return metadata, name, mime
+
+    def _read_content_sync(self, metadata, limit):
+        try:
+            return self.artifacts.read(metadata.artifact_id, max_bytes=limit).content
+        except ArtifactError:
+            raise ApplicationError(
+                ApplicationErrorCode.UNAVAILABLE, "Artifact content is unavailable"
+            ) from None
+
+    async def _read_content_bytes(self, metadata, limit):
+        try:
+            return (
+                await self.artifacts.read_async(
+                    metadata.artifact_id, max_bytes=limit, mark_integrity=False
+                )
+            ).content
+        except ArtifactError:
+            raise ApplicationError(
+                ApplicationErrorCode.UNAVAILABLE, "Artifact content is unavailable"
+            ) from None
+
+    def _resolve_content(self, session_id, artifact_id, **selectors):
+        scope = self._resolve(session_id, **selectors)
+        metadata = self._authorized_artifacts(scope, include_execution_evidence=True).get(
+            artifact_id
+        )
         if metadata is None:
             raise ApplicationError(
                 ApplicationErrorCode.NOT_FOUND, "Artifact is outside this Task scope"
@@ -244,16 +368,7 @@ class TaskArtifactsService:
             raise ApplicationError(
                 ApplicationErrorCode.UNAVAILABLE, "Artifact content is unavailable"
             )
-        if metadata.byte_size > _DOWNLOAD_MAX_BYTES:
-            raise ApplicationError(ApplicationErrorCode.INVALID, "Artifact 超过 20 MiB 下载上限")
-        try:
-            content = self.artifacts.read(artifact_id, max_bytes=_DOWNLOAD_MAX_BYTES).content
-        except ArtifactError:
-            raise ApplicationError(
-                ApplicationErrorCode.UNAVAILABLE, "Artifact content is unavailable"
-            ) from None
-        name, _path, mime = self._artifact_names(scope, metadata)
-        return content, name, mime
+        return scope, metadata
 
     def read_bytes(
         self,
@@ -266,26 +381,19 @@ class TaskArtifactsService:
     ) -> bytes:
         """Artifact 的受控下载：范围与 :meth:`read_content` 完全一致。"""
 
-        scope = self._resolve(
+        _, metadata = self._resolve_content(
             session_id,
+            artifact_id,
             task_run_id=task_run_id,
             workflow_run_id=workflow_run_id,
             node_run_id=node_run_id,
         )
-        allowed = self._authorized_artifacts(scope)
-        metadata = allowed.get(artifact_id)
-        if metadata is None:
-            raise ApplicationError(
-                ApplicationErrorCode.NOT_FOUND, "Artifact is outside this Task scope"
-            )
-        if self.artifacts is None:
-            raise ApplicationError(
-                ApplicationErrorCode.UNAVAILABLE, "Artifact content is unavailable"
-            )
         if metadata.byte_size > _DOWNLOAD_MAX_BYTES:
             raise ApplicationError(ApplicationErrorCode.INVALID, "Artifact 超过 20 MiB 下载上限")
         try:
-            return self.artifacts.read(artifact_id, max_bytes=_DOWNLOAD_MAX_BYTES).content
+            return self.artifacts.read(
+                artifact_id, max_bytes=_DOWNLOAD_MAX_BYTES, mark_integrity=False
+            ).content
         except ArtifactError:
             raise ApplicationError(
                 ApplicationErrorCode.UNAVAILABLE, "Artifact content is unavailable"
@@ -308,12 +416,10 @@ class TaskArtifactsService:
             node = self.journal.workflows.get_node(self.workspace_id, node_run_id)
             if node is None:
                 raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Workflow node is missing")
-            run = self.journal.workflows.get_run(self.workspace_id, node.workflow_run_id)
-            if run is None:
-                raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Workflow run is missing")
+            owner = self.ownership.for_run(node.workflow_run_id)
+            run, root = owner["run"], owner["root_task"]
             self._require_run_selector(run, workflow_run_id)
-            root = self._root_task(run)
-            root_owned = root is not None and root.session_id == session_id
+            root_owned = session_id in {owner["execution_session_id"], owner["origin_session_id"]}
             node_owned = node.conversation_session_id == session_id
             if not root_owned and not node_owned:
                 raise ApplicationError(
@@ -331,11 +437,9 @@ class TaskArtifactsService:
             return _Scope(session_id, selected_task, (run,), (node,))
 
         if workflow_run_id is not None:
-            run = self.journal.workflows.get_run(self.workspace_id, workflow_run_id)
-            if run is None:
-                raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Workflow run is missing")
-            root = self._root_task(run)
-            if root is not None and root.session_id == session_id:
+            owner = self.ownership.for_run(workflow_run_id)
+            run, root = owner["run"], owner["root_task"]
+            if session_id in {owner["execution_session_id"], owner["origin_session_id"]}:
                 nodes = self._nodes_for_run(run.workflow_run_id)
                 selected_task = root
             else:
@@ -365,7 +469,24 @@ class TaskArtifactsService:
 
         if task_run_id is not None:
             task = self.journal.get_task_run(self.workspace_id, task_run_id)
-            if task is None or task.session_id != session_id:
+            if task is None:
+                raise ApplicationError(
+                    ApplicationErrorCode.NOT_FOUND, "Task is outside this Session"
+                )
+            if task.session_id != session_id:
+                if task.purpose is TaskRunPurpose.USER:
+                    runs = tuple(
+                        run
+                        for run in self.ownership.runs_for_session(session_id)
+                        if run.root_task_run_id == task_run_id
+                    )
+                    if runs:
+                        nodes = tuple(
+                            node
+                            for run in runs
+                            for node in self._nodes_for_run(run.workflow_run_id)
+                        )
+                        return _Scope(session_id, task, runs, nodes)
                 raise ApplicationError(
                     ApplicationErrorCode.NOT_FOUND, "Task is outside this Session"
                 )
@@ -403,10 +524,21 @@ class TaskArtifactsService:
     def _default_task(self, session_id: str) -> DurableTaskRun | None:
         session = self.journal.get_session(self.workspace_id, session_id)
         current = session.current_task_run_id if session is not None else None
-        if current:
-            task = self.journal.get_task_run(self.workspace_id, current)
-            if task is not None and task.session_id == session_id:
-                return task
+        task = self.journal.get_task_run(self.workspace_id, current) if current else None
+        if (
+            task is not None
+            and task.session_id == session_id
+            and task.purpose is TaskRunPurpose.WORKFLOW_NODE
+        ):
+            return task
+        selected = self.journal.default_evidence_task(self.workspace_id, session_id, current)
+        if selected is not None:
+            return selected
+        root = self.journal.latest_isolated_root_task(self.workspace_id, session_id)
+        if root is not None:
+            return root
+        if task is not None and task.session_id == session_id:
+            return task
         tasks = tuple(
             task
             for task in self.journal.list_task_runs(self.workspace_id, session_id)
@@ -469,52 +601,59 @@ class TaskArtifactsService:
 
     # Projection -------------------------------------------------------------
 
-    def _build(self, scope: _Scope) -> TaskArtifactsWire:
-        selected_task = scope.task
-        title = self._title(scope)
-        task_wire = self._task_wire(selected_task) if selected_task is not None else None
-        outcomes = self._outcomes(scope.task_ids)
-        metadata = self._authorized_artifacts(scope)
-
-        read_budget = TASK_ARTIFACT_PREVIEW_TOTAL_BYTES
-        artifact_entries: list[TaskArtifactWire] = []
-        for item in sorted(
-            metadata.values(), key=lambda value: (value.created_at, value.artifact_id)
-        ):
-            entry, payload, used = self._artifact_entry(item, read_budget, scope)
-            read_budget = max(0, read_budget - used)
-            artifact_entries.append(entry)
-
-        files = self._file_changes(scope, metadata, artifact_entries, outcomes)
-        commands = self._command_outputs(scope, metadata)
-        availability = self._overall_availability(artifact_entries, files, commands)
-        workflow_ids = tuple(run.workflow_run_id for run in scope.runs)
-        primary_workflow = workflow_ids[-1] if workflow_ids else None
-        primary_node = scope.nodes[0].node_run_id if len(scope.nodes) == 1 else None
-        message = None
-        if selected_task is None:
-            message = "此会话还没有可显示的任务产物。"
-        elif not artifact_entries and not files and not commands and not outcomes:
-            message = "该历史任务没有登记产物或命令输出。"
+    def _listing_facts(self, scope):
+        task = scope.task
         changes = getattr(self.journal, "workspace_changes", None)
-        return TaskArtifactsWire(
+        accounting = getattr(self.journal, "accounting", None)
+        try:
+            ledger = (
+                accounting.root_task(self.workspace_id, task.task_run_id)
+                if accounting is not None
+                and task is not None
+                and task.purpose is TaskRunPurpose.USER
+                else None
+            )
+            summary = task_accounting_summary(ledger) if ledger is not None else None
+        except (StorageError, ValueError):
+            summary = None
+        workflow_ids = tuple(run.workflow_run_id for run in scope.runs)
+        fields = dict(
+            accounting=summary,
             validation_historical=bool(
                 changes and changes.has_restore(self.workspace_id, scope.task_ids)
             ),
             session_id=scope.session_id,
-            task_run_id=selected_task.task_run_id if selected_task is not None else None,
-            title=title,
-            status=selected_task.status.value if selected_task is not None else None,
-            purpose=selected_task.purpose.value if selected_task is not None else None,
-            workflow_run_id=primary_workflow,
+            task_run_id=task.task_run_id if task else None,
+            title=self._title(scope),
+            status=task.status.value if task else None,
+            purpose=task.purpose.value if task else None,
+            workflow_run_id=workflow_ids[-1] if workflow_ids else None,
             workflow_run_ids=workflow_ids,
-            node_run_id=primary_node,
-            task=task_wire,
-            outcomes=tuple(outcomes),
+            node_run_id=scope.nodes[0].node_run_id if len(scope.nodes) == 1 else None,
+            task=self._task_wire(task) if task else None,
+            outcomes=tuple(self._outcomes(scope.task_ids)),
+        )
+        executions = tuple(
+            execution
+            for task_id in scope.task_ids
+            for execution in self.journal.list_task_executions(self.workspace_id, task_id)
+        )
+        return fields, executions
+
+    def _build(self, fields, executions, metadata, artifact_entries) -> TaskArtifactsWire:
+        files = self._file_changes(executions, artifact_entries, fields["outcomes"])
+        commands = self._command_outputs(executions, metadata)
+        message = None
+        if fields["task"] is None:
+            message = "此会话还没有可显示的任务产物。"
+        elif not artifact_entries and not files and not commands and not fields["outcomes"]:
+            message = "该历史任务没有登记产物或命令输出。"
+        return TaskArtifactsWire(
+            **fields,
             artifacts=tuple(artifact_entries),
             files=tuple(files),
             command_outputs=tuple(commands),
-            availability=availability,
+            availability=self._overall_availability(artifact_entries, files, commands),
             message=message,
         )
 
@@ -529,7 +668,7 @@ class TaskArtifactsService:
             if objective:
                 return objective[:256]
         if selected is not None:
-            title = self._session_title(selected.session_id)
+            title = self._session_title(self.ownership.origin_for_task(selected))
             return title[:256]
         return self._session_title(scope.session_id)[:256]
 
@@ -604,16 +743,37 @@ class TaskArtifactsService:
                 )
         return sorted(values, key=lambda item: (item["created_at"], item["outcome_id"]))
 
-    def _authorized_artifacts(self, scope: _Scope) -> dict[str, ArtifactMetadata]:
+    def _authorized_artifacts(
+        self, scope: _Scope, *, include_execution_evidence: bool = False, read_marker=None
+    ) -> dict[str, ArtifactMetadata]:
         values: dict[str, ArtifactMetadata] = {}
+        cross_session = scope.task is not None and scope.task.session_id != scope.session_id
+        if cross_session:
+            for run in scope.runs:
+                for binding in run.input_artifacts:
+                    item = self.journal.get_artifact(self.workspace_id, binding.artifact_id)
+                    if item is not None and (item.session_id, item.task_run_id) == (
+                        scope.task.session_id,
+                        scope.task.task_run_id,
+                    ):
+                        values[item.artifact_id] = item
+        nodes = {node.leaf_task_run_id: node for node in scope.nodes}
         for task_id in scope.task_ids:
-            node = next(
-                (item for item in scope.nodes if item.leaf_task_run_id == task_id),
-                None,
-            )
+            node = nodes.get(task_id)
+            if cross_session and (not include_execution_evidence or node is None):
+                continue
             expected_session = (
-                node.conversation_session_id if node is not None else scope.session_id
+                node.conversation_session_id if node is not None else scope.task.session_id
             )
+            executions = (
+                self.journal.list_task_executions(self.workspace_id, task_id)
+                if cross_session
+                else ()
+            )
+            execution_ids = {execution.tool_execution_id for execution in executions}
+            execution_artifacts = {
+                ref.artifact_id for execution in executions for ref in execution.artifact_refs
+            }
             for item in self.journal.list_artifacts(self.workspace_id, task_run_id=task_id):
                 if (
                     item.workspace_id != self.workspace_id
@@ -622,14 +782,30 @@ class TaskArtifactsService:
                     or item.kind is ArtifactKind.WORKSPACE_SNAPSHOT
                 ):
                     continue
+                if cross_session and (
+                    item.kind not in _EXECUTION_ARTIFACT_KINDS
+                    or (
+                        item.kind in _DIFF_KINDS
+                        and (item.contract is None or item.contract.kind != "ChangeCapture")
+                    )
+                    or not (
+                        item.artifact_id in execution_artifacts
+                        or any(
+                            ref.kind is ArtifactProvenanceKind.TOOL_EXECUTION
+                            and ref.reference_id in execution_ids
+                            for ref in item.provenance_refs
+                        )
+                    )
+                ):
+                    continue
                 values[item.artifact_id] = item
         # Effective outputs are added separately in _workflow_outputs.  This
         # method is also the content-read allowlist, so it must include every
         # node output reachable through the already authorized scope.
-        values.update(self._workflow_outputs(scope))
+        values.update(self._workflow_outputs(scope, read_marker or self._read_delivery_marker))
         return values
 
-    def _workflow_outputs(self, scope: _Scope) -> dict[str, ArtifactMetadata]:
+    def _workflow_outputs(self, scope: _Scope, read_marker) -> dict[str, ArtifactMetadata]:
         values: dict[str, ArtifactMetadata] = {}
         if self.workflow_queries is None:
             return values
@@ -648,7 +824,7 @@ class TaskArtifactsService:
                 # Registered delivery snapshots never occupy the node contract
                 # columns; they are authorized through the verified marker of
                 # this already in-scope node run.
-                self._add_node_delivery_snapshots(values, node_view.node)
+                self._add_node_delivery_snapshots(values, node_view.node, read_marker)
             # For inherited/effective outputs, verify the output belongs to a
             # node in the scope before adding it.  This is the root -> run ->
             # node -> source session -> Artifact authorization chain.
@@ -661,10 +837,14 @@ class TaskArtifactsService:
                         values[output.artifact.artifact_id] = output.artifact
                     continue
                 if output.inherited:
-                    self._add_authorized_inherited_output(values, scope, run, view, output)
+                    self._add_authorized_inherited_output(
+                        values, scope, run, view, output, read_marker
+                    )
         return values
 
-    def _add_authorized_inherited_output(self, values, scope, run, view, output) -> None:
+    def _add_authorized_inherited_output(
+        self, values, scope, run, view, output, read_marker
+    ) -> None:
         import_row = next(
             (
                 item
@@ -698,7 +878,7 @@ class TaskArtifactsService:
             scope.task is not None
             and scope.task.purpose is TaskRunPurpose.USER
             and source_root is not None
-            and source_root.session_id == scope.session_id
+            and scope.session_id in {source_root.session_id, source_run.origin_session_id}
             and source_root.task_run_id == scope.task.task_run_id
         )
         leaf_owned = source_node.conversation_session_id == scope.session_id
@@ -706,17 +886,15 @@ class TaskArtifactsService:
             values[source_artifact.artifact_id] = source_artifact
             # A continuation exports the source node's registered deliveries
             # too; the marker edge is re-verified against the source node.
-            marker = read_submission_marker(
-                self.artifacts, node_run_id=import_row.source_node_run_id
-            )
+            marker = read_marker(import_row.source_node_run_id)
             self._add_slot_delivery_snapshots(
                 values, marker, slot=output.output_slot, node=source_node
             )
 
-    def _add_node_delivery_snapshots(self, values, node) -> None:
+    def _add_node_delivery_snapshots(self, values, node, read_marker) -> None:
         """Every delivery snapshot one already authorized node run registered."""
 
-        marker = read_submission_marker(self.artifacts, node_run_id=node.node_run_id)
+        marker = read_marker(node.node_run_id)
         if marker is None:
             return
         for descriptor in marker.deliverables:
@@ -743,25 +921,10 @@ class TaskArtifactsService:
     def _delivery_belongs_to_node(self, item: ArtifactMetadata, node, marker) -> bool:
         """A marker may only name snapshots the node itself really published."""
 
-        if self.artifacts is None or item.kind is not ArtifactKind.DELIVERABLE:
-            return False
-        if item.workspace_id != self.workspace_id:
-            return False
-        if item.producer_node_run_id is not None or item.output_slot is not None:
-            return False
-        if self._leaf_task(node) is None:
-            return False
-        if item.session_id != node.conversation_session_id:
-            return False
-        if item.task_run_id != node.leaf_task_run_id:
-            return False
-        if marker.tool_execution_id is None:
-            return True
-        return any(
-            ref.kind.value == "tool_execution"
-            and ref.reference_id == marker.tool_execution_id
-            and ref.role == "delivery_submission"
-            for ref in item.provenance_refs
+        return (
+            item.workspace_id == self.workspace_id
+            and self._leaf_task(node) is not None
+            and delivery_matches_node(item, node, marker)
         )
 
     def _artifact_names(
@@ -769,7 +932,9 @@ class TaskArtifactsService:
     ) -> tuple[str, str | None, str]:
         """The most specific name/path/MIME this scope can prove for one Artifact."""
 
-        delivery = self._delivery_names(scope, metadata.artifact_id)
+        delivery = self._delivery_names_for(
+            scope, {metadata.artifact_id}, self._read_delivery_marker
+        ).get(metadata.artifact_id)
         if delivery is not None:
             return delivery
         if metadata.kind is ArtifactKind.DELIVERABLE:
@@ -840,7 +1005,9 @@ class TaskArtifactsService:
         if self.artifacts is None:
             return None
         for node in scope.nodes:
-            marker = read_submission_marker(self.artifacts, node_run_id=node.node_run_id)
+            marker = read_submission_marker(
+                self.artifacts, node_run_id=node.node_run_id, mark_integrity=False
+            )
             if marker is None:
                 continue
             for descriptor in marker.deliverables:
@@ -853,16 +1020,18 @@ class TaskArtifactsService:
         if metadata is None or metadata.byte_size > _DOWNLOAD_MAX_BYTES:
             raise ApplicationError(ApplicationErrorCode.INVALID, "交付快照超过 20 MiB 读取上限")
         try:
-            return self.artifacts.read(artifact_id, max_bytes=_DOWNLOAD_MAX_BYTES).content
+            return self.artifacts.read(
+                artifact_id, max_bytes=_DOWNLOAD_MAX_BYTES, mark_integrity=False
+            ).content
         except ArtifactError:
             raise ApplicationError(ApplicationErrorCode.UNAVAILABLE, "交付快照不可用") from None
 
     def _content_metadata(
-        self, scope: _Scope, metadata: ArtifactMetadata, *, is_text: bool
+        self, scope: _Scope, metadata: ArtifactMetadata, *, is_text: bool, names=None
     ) -> dict[str, Any]:
         """Name, path, MIME and preview family of the bytes a content read returns."""
 
-        name, path, mime = self._artifact_names(scope, metadata)
+        name, path, mime = names or self._artifact_names(scope, metadata)
         preview = _preview_family(name, mime)
         if preview == "binary" and is_text:
             # The bytes really decoded as UTF-8; a markerless Artifact type
@@ -870,23 +1039,41 @@ class TaskArtifactsService:
             preview = "text"
         return {"name": name, "path": path, "mime": mime, "preview": preview}
 
-    def _delivery_names(self, scope: _Scope, artifact_id: str) -> tuple[str, str, str] | None:
-        """The verified delivery name/path/MIME of one snapshot in this scope."""
+    def _read_delivery_marker(self, node_run_id: str):
+        return read_submission_marker(self.artifacts, node_run_id=node_run_id, mark_integrity=False)
 
+    def _delivery_names_for(
+        self, scope: _Scope, pending: set[str], read_marker
+    ) -> dict[str, tuple[str, str, str]]:
+        """Pick the first matching entry or resource in scope order."""
+
+        names: dict[str, tuple[str, str, str]] = {}
         if self.artifacts is None:
-            return None
+            return names
         for node in scope.nodes:
-            marker = read_submission_marker(self.artifacts, node_run_id=node.node_run_id)
+            if not pending:
+                break
+            marker = read_marker(node.node_run_id)
             if marker is None:
                 continue
             for descriptor in marker.deliverables:
-                if descriptor.artifact_id == artifact_id:
-                    return descriptor.name, descriptor.path, descriptor.mime
+                if descriptor.artifact_id in pending:
+                    names[descriptor.artifact_id] = (
+                        descriptor.name,
+                        descriptor.path,
+                        descriptor.mime,
+                    )
+                    pending.remove(descriptor.artifact_id)
                 for resource in descriptor.resources:
-                    if resource.artifact_id == artifact_id:
+                    if resource.artifact_id in pending:
                         name = resource.path.rsplit("/", 1)[-1] or resource.path
-                        return name, resource.path, media_type_for(resource.path)
-        return None
+                        names[resource.artifact_id] = (
+                            name,
+                            resource.path,
+                            media_type_for(resource.path),
+                        )
+                        pending.remove(resource.artifact_id)
+        return names
 
     def _artifact_belongs_to_node(self, item: ArtifactMetadata, node) -> bool:
         return (
@@ -897,26 +1084,10 @@ class TaskArtifactsService:
             and item.task_run_id == node.leaf_task_run_id
         )
 
-    def _artifact_entry(self, item: ArtifactMetadata, budget: int, scope: _Scope):
-        read = _ArtifactRead(None, self._artifact_availability(item))
-        payload = None
-        used = 0
-        if (
-            self.artifacts is not None
-            and item.state is ArtifactState.AVAILABLE
-            and item.kind in _REPORT_KINDS
-            and budget > 0
-        ):
-            read_limit = min(_CONTENT_READ_MAX_BYTES, budget)
-            try:
-                content = self.artifacts.read(item.artifact_id, max_bytes=read_limit).content
-                read = _ArtifactRead(content, "available")
-                used = len(content)
-                payload = self._parse_payload(item, content)
-            except ArtifactError as exc:
-                read = _ArtifactRead(
-                    None, "missing" if exc.code.value == "artifact_missing" else "corrupt"
-                )
+    def _artifact_entry(
+        self, item: ArtifactMetadata, scope: _Scope, read: _ArtifactRead, *, delivery_names=None
+    ):
+        payload = self._parse_payload(item, read.content) if read.content is not None else None
         path, operation, status, diff, complete, omission, encoding = self._artifact_facts(
             item, read.content, payload
         )
@@ -930,7 +1101,7 @@ class TaskArtifactsService:
         if item.kind is ArtifactKind.DELIVERABLE:
             # A registered delivery reports its real name and type from the
             # verified marker of this scope; nothing is guessed from bytes.
-            delivery_name, delivery_path, mime = self._artifact_names(scope, item)
+            delivery_name, delivery_path, mime = delivery_names or self._artifact_names(scope, item)
             name = delivery_name
             path = delivery_path or path
         message = omission
@@ -993,7 +1164,7 @@ class TaskArtifactsService:
         )
         if message and entry.omission_reason is None:
             entry = entry.model_copy(update={"omission_reason": message})
-        return entry, payload, used
+        return entry
 
     @staticmethod
     def _artifact_availability(item: ArtifactMetadata) -> str:
@@ -1061,6 +1232,8 @@ class TaskArtifactsService:
         return "text/plain"
 
     def _artifact_source(self, item: ArtifactMetadata):
+        if item.kind is ArtifactKind.DELIVERABLE:
+            return "workflow_delivery"
         if item.kind is ArtifactKind.COMMAND_OUTPUT:
             return "command_output"
         if item.producer_node_run_id is not None:
@@ -1071,7 +1244,7 @@ class TaskArtifactsService:
             return "task_evidence"
         return "registered_result"
 
-    def _file_changes(self, scope, metadata, artifact_entries, outcomes):
+    def _file_changes(self, executions, artifact_entries, outcomes):
         entries_by_id = {item.artifact_id: item for item in artifact_entries}
         changes: dict[str, TaskFileChangeWire] = {}
 
@@ -1107,41 +1280,40 @@ class TaskArtifactsService:
                     )
                 )
 
-        for task_id in scope.task_ids:
-            for execution in self.journal.list_task_executions(self.workspace_id, task_id):
-                if execution.facts is None:
-                    continue
-                for evidence in execution.facts.files:
-                    artifact_id = capture_by_tool.get(
-                        (execution.tool_execution_id, evidence.relative_path)
+        for execution in executions:
+            if execution.facts is None:
+                continue
+            for evidence in execution.facts.files:
+                artifact_id = capture_by_tool.get(
+                    (execution.tool_execution_id, evidence.relative_path)
+                )
+                artifact = entries_by_id.get(artifact_id) if artifact_id else None
+                put(
+                    TaskFileChangeWire(
+                        path=evidence.relative_path,
+                        operation=evidence.operation,
+                        status=evidence.status or "recorded",
+                        artifact_id=artifact_id,
+                        source="task_evidence",
+                        availability=artifact.availability if artifact else "missing",
+                        mime=artifact.mime if artifact else "text/x-diff",
+                        diff=artifact.diff if artifact else None,
+                        diff_truncated=artifact.diff_truncated if artifact else False,
+                        content_complete=artifact.content_complete if artifact else False,
+                        content_encoding=artifact.content_encoding if artifact else "unknown",
+                        omission_reason=(
+                            artifact.omission_reason
+                            if artifact
+                            else "历史记录仅保存路径，未保存 Diff"
+                        ),
+                        message=(
+                            artifact.omission_reason
+                            if artifact
+                            else "历史记录仅保存路径，未保存 Diff"
+                        ),
+                        updated_at=artifact.updated_at if artifact else execution.closed_at,
                     )
-                    artifact = entries_by_id.get(artifact_id) if artifact_id else None
-                    put(
-                        TaskFileChangeWire(
-                            path=evidence.relative_path,
-                            operation=evidence.operation,
-                            status=evidence.status or "recorded",
-                            artifact_id=artifact_id,
-                            source="task_evidence",
-                            availability=artifact.availability if artifact else "missing",
-                            mime=artifact.mime if artifact else "text/x-diff",
-                            diff=artifact.diff if artifact else None,
-                            diff_truncated=artifact.diff_truncated if artifact else False,
-                            content_complete=artifact.content_complete if artifact else False,
-                            content_encoding=artifact.content_encoding if artifact else "unknown",
-                            omission_reason=(
-                                artifact.omission_reason
-                                if artifact
-                                else "历史记录仅保存路径，未保存 Diff"
-                            ),
-                            message=(
-                                artifact.omission_reason
-                                if artifact
-                                else "历史记录仅保存路径，未保存 Diff"
-                            ),
-                            updated_at=artifact.updated_at if artifact else execution.closed_at,
-                        )
-                    )
+                )
 
         for outcome in outcomes:
             for path in outcome.get("changed_paths", ()):
@@ -1169,55 +1341,54 @@ class TaskArtifactsService:
             value.updated_at.isoformat() if value.updated_at else "",
         )
 
-    def _command_outputs(self, scope, metadata):
+    def _command_outputs(self, executions, metadata):
         result: list[CommandOutputWire] = []
         by_id = metadata
-        for task_id in scope.task_ids:
-            for execution in self.journal.list_task_executions(self.workspace_id, task_id):
-                if execution.tool_name not in _COMMAND_TOOLS:
-                    continue
-                facts = (
-                    execution.facts.commands[0]
-                    if execution.facts and execution.facts.commands
-                    else None
+        for execution in executions:
+            if execution.tool_name not in _COMMAND_TOOLS:
+                continue
+            facts = (
+                execution.facts.commands[0]
+                if execution.facts and execution.facts.commands
+                else None
+            )
+            artifact = self._command_artifact(execution, by_id)
+            output_availability = (
+                self._artifact_availability(artifact) if artifact else "not_persisted"
+            )
+            output_source = "artifact" if artifact is not None else "none"
+            message = None
+            if artifact is None:
+                message = "历史执行只保留元数据，输出正文未保存。"
+            elif output_availability == "missing":
+                message = "命令输出 Artifact 已登记，但正文文件已缺失。"
+            elif output_availability == "corrupt":
+                message = "命令输出 Artifact 完整性校验失败。"
+            elif facts is None:
+                message = "旧记录未保存命令 cwd、退出码与耗时的完整元数据。"
+            result.append(
+                CommandOutputWire(
+                    tool_execution_id=execution.tool_execution_id,
+                    tool_name=execution.tool_name,
+                    command_class=facts.command_class if facts else None,
+                    cwd=facts.cwd if facts else None,
+                    ordinal=execution.ordinal,
+                    state=execution.state.value,
+                    disposition=execution.disposition.value,
+                    started_at=execution.created_at,
+                    ended_at=execution.closed_at,
+                    duration_ms=facts.duration_ms if facts else None,
+                    exit_code=facts.exit_code if facts else None,
+                    signal=facts.signal if facts else None,
+                    output_artifact_id=artifact.artifact_id if artifact else None,
+                    output_availability=output_availability,
+                    output_excerpt=artifact.excerpt if artifact else "",
+                    output_truncated=(facts.output_truncated if facts else False)
+                    or bool(artifact and artifact.byte_size > _CONTENT_READ_MAX_BYTES),
+                    output_source=output_source,
+                    message=message,
                 )
-                artifact = self._command_artifact(execution, by_id)
-                output_availability = (
-                    self._artifact_availability(artifact) if artifact else "not_persisted"
-                )
-                output_source = "artifact" if artifact is not None else "none"
-                message = None
-                if artifact is None:
-                    message = "历史执行只保留元数据，输出正文未保存。"
-                elif output_availability == "missing":
-                    message = "命令输出 Artifact 已登记，但正文文件已缺失。"
-                elif output_availability == "corrupt":
-                    message = "命令输出 Artifact 完整性校验失败。"
-                elif facts is None:
-                    message = "旧记录未保存命令 cwd、退出码与耗时的完整元数据。"
-                result.append(
-                    CommandOutputWire(
-                        tool_execution_id=execution.tool_execution_id,
-                        tool_name=execution.tool_name,
-                        command_class=facts.command_class if facts else None,
-                        cwd=facts.cwd if facts else None,
-                        ordinal=execution.ordinal,
-                        state=execution.state.value,
-                        disposition=execution.disposition.value,
-                        started_at=execution.created_at,
-                        ended_at=execution.closed_at,
-                        duration_ms=facts.duration_ms if facts else None,
-                        exit_code=facts.exit_code if facts else None,
-                        signal=facts.signal if facts else None,
-                        output_artifact_id=artifact.artifact_id if artifact else None,
-                        output_availability=output_availability,
-                        output_excerpt=artifact.excerpt if artifact else "",
-                        output_truncated=(facts.output_truncated if facts else False)
-                        or bool(artifact and artifact.byte_size > _CONTENT_READ_MAX_BYTES),
-                        output_source=output_source,
-                        message=message,
-                    )
-                )
+            )
         return sorted(
             result, key=lambda item: (item.started_at, item.ordinal, item.tool_execution_id)
         )

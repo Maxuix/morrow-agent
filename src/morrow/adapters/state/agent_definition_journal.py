@@ -1,5 +1,7 @@
 """Agent definition persistence sharing the Operational Store transaction backend."""
 
+import json
+
 from morrow.core.agent_definitions import (
     AgentDefinitionHead,
     AgentDefinitionRevocation,
@@ -42,6 +44,54 @@ class SqliteAgentDefinitionJournal:
             (workspace_id,),
         )
         return tuple(self.get_version(workspace_id, row[0]) for row in rows)
+
+    def definition_page(self, workspace_id, source_ids, *, after, limit):
+        rows = self.backend.read_all(
+            "WITH ids AS (SELECT definition_id AS id FROM agent_definition_versions "
+            "WHERE workspace_id=? UNION SELECT value FROM json_each(?)), "
+            "page AS (SELECT id FROM ids WHERE id>? ORDER BY id LIMIT ?) "
+            "SELECT page.id,h.version_id,h.source_revision,h.source_hash,h.enabled,h.row_version,"
+            "v.body_json,r.body_json FROM page "
+            "LEFT JOIN agent_definition_heads h ON h.workspace_id=? AND h.definition_id=page.id "
+            "LEFT JOIN agent_definition_versions v ON v.workspace_id=h.workspace_id AND v.version_id=h.version_id "
+            "LEFT JOIN agent_definition_revocations r ON r.version_id=v.version_id ORDER BY page.id",
+            (workspace_id, json.dumps(sorted(source_ids)), after or "", limit, workspace_id),
+        )
+        results = []
+        for (
+            identity,
+            version_id,
+            source_revision,
+            source_hash,
+            enabled,
+            row_version,
+            body,
+            revoke,
+        ) in rows:
+            head = (
+                AgentDefinitionHead(
+                    workspace_id=workspace_id,
+                    definition_id=identity,
+                    version_id=version_id,
+                    source_revision=source_revision,
+                    source_hash=source_hash,
+                    enabled=bool(enabled),
+                    row_version=row_version,
+                )
+                if version_id is not None
+                else None
+            )
+            results.append(
+                (
+                    identity,
+                    head,
+                    AgentDefinitionVersion.model_validate_json(body) if body is not None else None,
+                    AgentDefinitionRevocation.model_validate_json(revoke)
+                    if revoke is not None
+                    else None,
+                )
+            )
+        return tuple(results)
 
     def get_head(self, workspace_id, definition_id):
         row = self.backend.read_one(

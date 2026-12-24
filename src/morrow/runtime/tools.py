@@ -25,15 +25,21 @@ from morrow.core.capabilities import (
     ToolHandlerOutcome,
     ToolRunContext,
 )
+from morrow.core.context_sources import tool_result_digest
 from morrow.core.domain import ArtifactReference, canonical_json_bytes, sha256_digest
 from morrow.core.execution import (
+    ApprovalDecisionError,
     EffectClass,
+    ExecutionTransitionError,
     MissingCompletionPolicy,
+    PreparedIntent,
     ToolExecutionDisposition,
     ToolRecoveryDeclaration,
+    ToolResultContext,
     UnknownToolDeclarationError,
     tool_declaration,
 )
+from morrow.core.faults import InjectedFault
 from morrow.core.models import (
     FunctionToolCall,
     ToolApprovalDecision,
@@ -43,6 +49,7 @@ from morrow.core.models import (
     ToolFunction,
     ToolVisualRef,
 )
+from morrow.core.permissions import PermissionEvidenceError
 from morrow.core.ports import ApprovalPort
 from morrow.runtime.capabilities import CapabilityPolicy, CapabilityReason
 from morrow.runtime.policy import RunPolicy, ToolApproval, ToolExecutionPolicy
@@ -95,6 +102,9 @@ class ToolErrorCode(StrEnum):
     PERMISSION_DENIED = "permission_denied"
     UNSUPPORTED_CAPABILITY = "unsupported_capability"
     PREFLIGHT_FAILED = "preflight_failed"
+    WORKSPACE_BUSY = "workspace_busy"
+    CONTEXT_REFRESH_REQUIRED = "context_refresh_required"
+    CONTEXT_UNAVAILABLE = "context_unavailable"
     OUTPUT_BUDGET = "output_budget"
     INVALID_PATH = "invalid_path"
     OUTSIDE_WORKSPACE = "outside_workspace"
@@ -144,12 +154,22 @@ class ToolExecutionError(Exception):
         disposition: ToolExecutionDisposition | None = None,
         facts: tuple[ToolFact, ...] = (),
         details: tuple[dict[str, str], ...] = (),
+        reason: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.disposition = disposition
         self.facts = tuple(facts)
         self.details = tuple(details)
+        self.reason = reason
+
+
+class ToolPauseRequested(Exception):
+    """A durable pause prevented entry into a tool handler."""
+
+    def __init__(self, signal) -> None:
+        super().__init__("pause requested during tool admission")
+        self.signal = signal
 
 
 def _dump(payload: dict) -> str:
@@ -172,6 +192,8 @@ def tool_error_envelope(
 ) -> str:
     bounded = " ".join(str(message).split())[:ENVELOPE_MESSAGE_LIMIT]
     error: dict = {"code": code.value, "message": bounded}
+    if code in {ToolErrorCode.CONTEXT_REFRESH_REQUIRED, ToolErrorCode.CONTEXT_UNAVAILABLE}:
+        error["executed"] = False
     if details:
         error["details"] = details
     if (
@@ -197,6 +219,8 @@ _SYNTHETIC_ERROR_CODES = (
     ToolErrorCode.CANCELLED,
     ToolErrorCode.BUDGET_EXHAUSTED,
     ToolErrorCode.INTERNAL,
+    ToolErrorCode.CONTEXT_REFRESH_REQUIRED,
+    ToolErrorCode.CONTEXT_UNAVAILABLE,
 )
 MIN_ERROR_ENVELOPE_CHARS = max(
     len(tool_error_envelope(code, "")) for code in _SYNTHETIC_ERROR_CODES
@@ -249,7 +273,14 @@ _STATIC_TOOL_CONTRACTS: Mapping[str, ToolContractExpectation] = MappingProxyType
         "read": _static_contract(OperationKind.WORKSPACE_READ),
         "find": _static_contract(OperationKind.WORKSPACE_READ),
         "grep": _static_contract(OperationKind.WORKSPACE_READ),
+        "code_symbols": _static_contract(OperationKind.WORKSPACE_READ),
+        "code_references": _static_contract(OperationKind.WORKSPACE_READ),
+        "code_related_tests": _static_contract(OperationKind.WORKSPACE_READ),
         "read_artifact": _static_contract(OperationKind.INTERNAL_READ),
+        "workflow_inspect": _static_contract(OperationKind.INTERNAL_READ),
+        "workflow_draft": _static_contract(OperationKind.INTERNAL_READ),
+        "workflow_start": _static_contract(OperationKind.INTERNAL_READ),
+        "workflow_control": _static_contract(OperationKind.INTERNAL_READ),
         "computer_observe": _static_contract(OperationKind.COMPUTER_OBSERVE, requires_host=True),
         "computer_action": _static_contract(
             OperationKind.COMPUTER_ACTION,
@@ -611,6 +642,9 @@ class RegisteredTool:
     approval_preview_budget: ApprovalPreviewBudget = field(default_factory=ApprovalPreviewBudget)
     recovery_declaration: ToolRecoveryDeclaration | None = None
     runtime_contract: ToolContractExpectation | None = None
+    context_result_paths: Callable[[str], tuple] | None = None
+    context_result_sources: Callable[[str], tuple] | None = None
+    context_paths: Callable[[BaseModel, ToolCallContext], tuple] | None = None
 
     def __post_init__(self) -> None:
         validator = self.arguments_validator
@@ -710,6 +744,7 @@ class ToolExecutionOutcome:
     mcp_result_artifact_refs: tuple[ArtifactReference, ...] = ()
     visual_refs: tuple[ToolVisualRef, ...] = ()
     artifact_content: bytes | None = field(default=None, repr=False, compare=False)
+    context_result: ToolResultContext | None = None
     # Stable argument-validation evidence for loop diagnostics (reason/path
     # only; never raw argument values). Present on validation-class failures.
     validation_reason: str | None = field(default=None, repr=False, compare=False)
@@ -745,9 +780,34 @@ class ToolExecutor:
         self._active_ordinal = 1
         self._active_total = 1
 
+    def with_tool_set(
+        self, tool_set: ToolSet, *, isolation: ProcessIsolation | None = None
+    ) -> ToolExecutor:
+        """Re-audit wrapped tools under this executor's frozen run policy."""
+        return ToolExecutor(
+            tool_set,
+            self.run_policy,
+            approval_port=self.approval_port,
+            capability_policy=self.capability_policy,
+            expected_process_isolation=(
+                self.expected_process_isolation if isolation is None else isolation
+            ),
+        )
+
     @property
     def definitions(self) -> tuple[ToolDefinition, ...]:
         return self.tool_set.definitions
+
+    def needs_workspace_gate(self, tool_name):
+        tool = self.tool_set.tools.get(tool_name)
+        if tool is None:
+            return False
+        contract = tool.runtime_contract
+        # Unknown/MCP effects retain the conservative coordinator admission.
+        return contract is None or contract.intent_kind not in {
+            OperationKind.INTERNAL_READ,
+            OperationKind.CONFIGURATION_WRITE,
+        }
 
     def recovery_declaration(self, tool_name: str) -> ToolRecoveryDeclaration:
         registered = self.tool_set.tools.get(tool_name)
@@ -778,11 +838,25 @@ class ToolExecutor:
             return decision
         if self.capability_policy is None:
             raise ToolExecutionError(ToolErrorCode.PREFLIGHT_FAILED, "能力策略不可用")
-        return self.capability_policy.evaluate(
+        decision = self.capability_policy.evaluate(
             intent,
             allow_unconfined_host=allow_unconfined_host,
             allow_computer_use=allow_computer_use,
         )
+
+        # A workspace write may be generally allowed while the tool contract
+        # still requires positive consent to publish a sandbox change set.
+        if (
+            decision.verdict is PolicyVerdict.ALLOW
+            and intent.kind is OperationKind.WORKSPACE_WRITE
+            and registered.execution_policy.approval is ToolApproval.REQUIRED
+        ):
+            return PolicyDecision(
+                verdict=PolicyVerdict.REQUIRE_APPROVAL,
+                reason_codes=(CapabilityReason.MUTATION_APPROVAL_REQUIRED,),
+                preview_summary=intent.preview_summary,
+            )
+        return decision
 
     def error_outcome(
         self,
@@ -807,6 +881,8 @@ class ToolExecutor:
         skip_approval: bool = False,
         allow_unconfined_host: bool = False,
         allow_computer_use: bool = False,
+        prepared_intent: PreparedIntent | None = None,
+        admit_handler: Callable[[], None] | None = None,
     ) -> ToolExecutionOutcome:
         limit = result_limit or self.run_policy.effective_result_limit
         registered = self.tool_set.tools.get(call.name)
@@ -843,6 +919,9 @@ class ToolExecutor:
             truncation_max_bytes=self.truncation_max_bytes,
             truncation_max_lines=self.truncation_max_lines,
             grep_max_line_chars=self.grep_max_line_chars,
+            prepared_file_write=bool(prepared_intent.file_evidence)
+            if prepared_intent is not None
+            else None,
         )
         policy_decision = None
         if self.capability_policy is not None:
@@ -884,6 +963,25 @@ class ToolExecutor:
                     ToolErrorCode.PREFLIGHT_FAILED,
                     "工具能力预检失败",
                     limit=limit,
+                )
+            if (
+                prepared_intent is not None
+                and policy_decision.verdict is PolicyVerdict.REQUIRE_APPROVAL
+                and (
+                    not prepared_intent.requires_approval
+                    or prepared_intent.policy_reason_codes
+                    != tuple(map(str, policy_decision.reason_codes))
+                    or prepared_intent.context_paths != tuple(intent.relative_paths)
+                )
+            ):
+                return replace(
+                    self._error(
+                        call,
+                        ToolErrorCode.PERMISSION_DENIED,
+                        "工具授权条件已变化，请重新提交",
+                        limit=limit,
+                    ),
+                    disposition=ToolExecutionDisposition.DENIED,
                 )
             if policy_decision.verdict is PolicyVerdict.DENY:
                 return self._error(
@@ -973,6 +1071,13 @@ class ToolExecutor:
             ),
         )
         try:
+            if (
+                self._active_run_context is not None
+                and self._active_run_context.before_handler is not None
+            ):
+                self._active_run_context.before_handler(call_context)
+            if admit_handler is not None:
+                admit_handler()
             handler_result = (
                 await registered.context_handler(arguments, call_context)
                 if registered.context_handler is not None
@@ -989,6 +1094,20 @@ class ToolExecutor:
             }.get(outcome.completion)
             if self._active_run_context is not None:
                 self._active_run_context.record(outcome.facts)
+            if outcome.reported_failure:
+                return replace(
+                    self._error(
+                        call,
+                        ToolErrorCode.EXECUTION_FAILED,
+                        "工具已明确返回失败",
+                        limit=limit,
+                        disposition=ToolExecutionDisposition.FAILED,
+                        reason="remote_tool_error",
+                    ),
+                    artifact_refs=outcome.artifact_refs,
+                    mcp_result_artifact_refs=outcome.mcp_result_artifact_refs,
+                    facts=outcome.facts,
+                )
             semantic = isinstance(handler_result, ToolHandlerOutcome)
             envelope, truncated, original_chars = self._success_envelope(
                 outcome.payload, limit, semantic=semantic
@@ -1010,6 +1129,40 @@ class ToolExecutor:
                         disposition=completion_disposition,
                     )
                 return failed
+            context_result = None
+            if (
+                registered.context_result_paths is not None
+                or registered.context_result_sources is not None
+            ):
+                try:
+                    context_result = ToolResultContext(
+                        targets=registered.context_result_paths(envelope)
+                        if registered.context_result_paths
+                        else (),
+                        result_sha256=tool_result_digest(envelope),
+                    )
+                except Exception:
+                    # Preserve the actual tool outcome while failing closed on
+                    # metadata loss, including at the durable recovery boundary.
+                    context_result = ToolResultContext(unavailable=True)
+                if not context_result.unavailable and registered.context_result_sources is not None:
+                    kept, omitted = [], 0
+                    try:
+                        for source in registered.context_result_sources(envelope):
+                            try:
+                                ToolResultContext(sources=tuple([*kept, source]))
+                            except ValueError:
+                                omitted += 1
+                            else:
+                                kept.append(source)
+                    except Exception:
+                        omitted += 1
+                    context_result = ToolResultContext(
+                        targets=context_result.targets,
+                        result_sha256=context_result.result_sha256,
+                        sources=tuple(kept),
+                        omitted_count=omitted,
+                    )
             return ToolExecutionOutcome(
                 call_id=call.id,
                 name=call.name,
@@ -1023,13 +1176,21 @@ class ToolExecutor:
                 visual_refs=outcome.visual_refs,
                 disposition=completion_disposition,
                 artifact_content=outcome.artifact_content,
+                context_result=context_result,
             )
-        except asyncio.CancelledError:
+        except (
+            asyncio.CancelledError,
+            ApprovalDecisionError,
+            ExecutionTransitionError,
+            PermissionEvidenceError,
+            ToolPauseRequested,
+            InjectedFault,
+        ):
             raise
         except ToolExecutionError as exc:
             if self._active_run_context is not None and exc.facts:
                 self._active_run_context.record(exc.facts)
-            return self._error(
+            result = self._error(
                 call,
                 exc.code,
                 str(exc),
@@ -1037,7 +1198,20 @@ class ToolExecutor:
                 disposition=exc.disposition,
                 details=list(exc.details),
                 facts=exc.facts,
+                reason=exc.reason,
             )
+            if exc.code in {
+                ToolErrorCode.CONTEXT_REFRESH_REQUIRED,
+                ToolErrorCode.CONTEXT_UNAVAILABLE,
+            }:
+                result = replace(
+                    result,
+                    disposition=ToolExecutionDisposition.DENIED,
+                    validation_path="project_context"
+                    if exc.code is ToolErrorCode.CONTEXT_UNAVAILABLE
+                    else None,
+                )
+            return result
         except Exception:
             uncertain = (
                 registered.recovery_declaration.missing_handler_completed
@@ -1100,6 +1274,8 @@ class ToolExecutor:
         skip_approval: bool = False,
         allow_unconfined_host: bool = False,
         allow_computer_use: bool = False,
+        prepared_intent: PreparedIntent | None = None,
+        admit_handler: Callable[[], None] | None = None,
     ) -> ToolExecutionOutcome:
         previous = (self._active_run_context, self._active_ordinal, self._active_total)
         self._active_run_context = run_context
@@ -1111,6 +1287,10 @@ class ToolExecutor:
                 extra["allow_unconfined_host"] = True
             if allow_computer_use:
                 extra["allow_computer_use"] = True
+            if prepared_intent is not None:
+                extra["prepared_intent"] = prepared_intent
+            if admit_handler is not None:
+                extra["admit_handler"] = admit_handler
             return await self.execute(call, result_limit=result_limit, **extra)
         finally:
             registered = self.tool_set.tools.get(call.name)
@@ -1304,7 +1484,6 @@ def make_tool(
     arguments_model: type[BaseModel] | None = None,
     arguments_validator: ToolArgumentsValidator | None = None,
     provider_schema: Mapping[str, Any] | bool | None = None,
-    arguments_schema: Mapping[str, Any] | bool | None = None,
     expected_shape: str | None = None,
     handler: Callable[[BaseModel], Awaitable[object]] | ContextHandler,
     execution_policy: ToolExecutionPolicy | None = None,
@@ -1316,18 +1495,18 @@ def make_tool(
     context_cleanup: ContextCleanup | None = None,
     approval_preview_budget: ApprovalPreviewBudget | None = None,
     recovery_declaration: ToolRecoveryDeclaration | None = None,
+    context_result_paths: Callable[[str], tuple] | None = None,
+    context_result_sources: Callable[[str], tuple] | None = None,
+    context_paths: Callable[[BaseModel, ToolCallContext], tuple] | None = None,
 ) -> RegisteredTool:
-    if provider_schema is not None and arguments_schema is not None:
-        raise ValueError("make_tool accepts only one explicit Provider schema")
-    explicit_schema = provider_schema if provider_schema is not None else arguments_schema
     validator = arguments_validator
     if validator is None and arguments_model is not None:
         validator = PydanticArgumentsValidator(
             arguments_model,
-            provider_schema=explicit_schema,
+            provider_schema=provider_schema,
             expected_shape=expected_shape,
         )
-    elif explicit_schema is not None:
+    elif provider_schema is not None:
         raise ValueError("an explicit Provider schema requires an arguments model")
     if validator is None:
         raise ValueError("make_tool requires an arguments model or validator")
@@ -1356,4 +1535,7 @@ def make_tool(
         context_cleanup=context_cleanup,
         approval_preview_budget=approval_preview_budget or ApprovalPreviewBudget(),
         recovery_declaration=declaration,
+        context_result_paths=context_result_paths,
+        context_result_sources=context_result_sources,
+        context_paths=context_paths,
     )

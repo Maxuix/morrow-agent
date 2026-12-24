@@ -2,7 +2,7 @@
 
 from morrow.application.workflows.start import StartWorkflowCommand
 from morrow.core.application import ApplicationError, ApplicationErrorCode
-from morrow.core.domain import canonical_json_bytes, sha256_digest
+from morrow.core.domain import sha256_digest
 from morrow.core.workflows.contracts import TaskContract
 
 
@@ -36,31 +36,6 @@ class ChatWorkflowService:
                 ApplicationErrorCode.INVALID,
                 "Workflow 使用其节点模型与权限配置；请将附件用于普通对话，或移除后提交任务文本",
             )
-        if selection.promoted_plan is not None:
-            planning = selection.promoted_plan
-            draft = c.products.workflow_drafts.get(planning.draft_id)
-            metadata = draft.draft.planner if draft else None
-            policy = (
-                c.products.orchestration_policies.resolve(metadata.features.task_type)
-                if metadata
-                else None
-            )
-            if not (
-                draft
-                and metadata
-                and policy
-                and draft.draft.frozen_workflow_revision_id == selection.workflow_revision_id
-                and metadata.source_hash == draft.draft.source_hash
-                and metadata.request_digest
-                == sha256_digest(canonical_json_bytes(planning.model_dump(mode="json")))
-                and planning.task.objective == request.text
-                and (policy.scope, policy.policy_id, policy.revision)
-                == (metadata.policy_scope, metadata.policy_id, metadata.policy_revision)
-                and c.products.orchestration_policies.auto_run(policy)
-            ):
-                raise ApplicationError(
-                    ApplicationErrorCode.CONFLICT, "自动运行依据已变化；请审阅计划后手动发送"
-                )
         TaskContract(objective=request.text)
         if selection.root_task_run_id:
             task = c.api.get_task(selection.root_task_run_id)
@@ -114,22 +89,38 @@ class ChatWorkflowService:
                 )
             )
             run = started.run
-            if not direct:
-                c.journal.interactions.update(entry, status="consumed")
             # Reuse the server's existing fact publisher through a composition callback.
             self.on_started(run)
         # Drop the idle cached Session before the Workflow creates its Session-owned log.
-        c.chat.runtimes.pop(entry["session_id"], None)
-        c.supervisor.ensure_driver(
-            run.workflow_run_id,
-            lambda: c.runtime.scheduler.run(run.workflow_run_id, cancelled_is_user=False),
-        )
+        c.chat.discard_runtime(entry["session_id"])
+        c.workflow_drivers.reconcile(run.workflow_run_id)
+        if (
+            run.invoking_client_message_id is None
+            and entry["status"] == "queued"
+            and c.supervisor.is_driving(run.workflow_run_id)
+        ):
+            c.journal.interactions.update(entry, status="consumed")
         self.on_change(entry["session_id"])
         try:
             await c.supervisor.wait_driver(run.workflow_run_id)
         finally:
-            c.chat.runtimes.pop(entry["session_id"], None)
+            c.chat.discard_runtime(entry["session_id"])
         return c.journal.workflows.get_run(c.workspace_id, run.workflow_run_id)
+
+    def settle_recovered(self, session_id, run_id):
+        """Close an old submission when its run finishes without a chat driver."""
+        c = self.context
+        if session_id in c.chat.drivers:
+            return
+        for entry in c.journal.interactions.unsettled_workflows(c.workspace_id, session_id):
+            receipt = c.journal.get_application_command_receipt(
+                c.workspace_id, workflow_command(entry)
+            )
+            if receipt is not None and receipt.result_id == run_id:
+                c.journal.interactions.update(entry, status="settled")
+                self.on_change(session_id)
+                c.chat.interactions.wake(session_id)
+                return
 
     def page(self, session_id, *, before=None):
         c = self.context

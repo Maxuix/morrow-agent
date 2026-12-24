@@ -5,6 +5,7 @@ import base64
 
 from morrow.application.attachment_parsing import AttachmentParsePool
 from morrow.core.application import ApplicationError, ApplicationErrorCode
+from morrow.core.artifacts import ArtifactError
 from morrow.core.attachments import AttachmentPart, AttachmentRef, AttachmentRepresentation
 from morrow.core.domain import canonical_json_bytes
 from morrow.core.image_tokens import image_dimensions
@@ -58,14 +59,25 @@ def hydrate_attachment_message(artifacts, message):
 
 
 class AttachmentService:
-    def __init__(self, journal, artifacts, workspace_id, require_session, id_source, *, pool=None):
+    def __init__(
+        self,
+        journal,
+        artifacts,
+        workspace_id,
+        require_session,
+        id_source,
+        *,
+        pool=None,
+        recover_pending=True,
+    ):
         self.journal, self.artifacts = journal, artifacts
         self.records = journal.attachments
         self.workspace_id, self.require_session = workspace_id, require_session
         self.id_source = id_source
         self.pool = pool or AttachmentParsePool()
         self.jobs = {}
-        self.records.restart(workspace_id)
+        if recover_pending:
+            self.records.restart(workspace_id)
 
     def reserve(self, request):
         self.require_session(request.session_id)
@@ -298,14 +310,29 @@ class AttachmentService:
         return artifact
 
     def representation(self, reference):
-        metadata = self.artifacts.get(reference.representation_id)
-        if metadata is None or metadata.sha256 != reference.representation_digest:
+        try:
+            manifest = self.artifacts.read(reference.representation_id, max_bytes=65536)
+            if manifest.metadata.sha256 != reference.representation_digest:
+                raise ValueError("digest mismatch")
+            return AttachmentRepresentation.model_validate_json(manifest.content)
+        except (ArtifactError, ValueError) as exc:
             raise ApplicationError(
-                ApplicationErrorCode.INVALID, "Attachment representation changed or is missing"
-            )
-        return AttachmentRepresentation.model_validate_json(
-            self.artifacts.read(metadata.artifact_id, max_bytes=65536).content
-        )
+                ApplicationErrorCode.INVALID,
+                "附件清单损坏或缺失，请重新选择附件。历史附件请从备份恢复或新建对话。",
+            ) from exc
+
+    async def verify_parts(self, session_id, references):
+        # Check immutable parts off the command loop. Admission rechecks ownership.
+        for reference in references:
+            for part in self._validated_representation(session_id, reference).parts:
+                try:
+                    result = await self.artifacts.read_async(part.artifact_id, max_bytes=0)
+                    if result.metadata.sha256 != part.digest:
+                        raise ValueError("digest mismatch")
+                except (ArtifactError, ValueError) as exc:
+                    raise ApplicationError(
+                        ApplicationErrorCode.INVALID, "附件内容损坏或缺失，请移除后重新选择。"
+                    ) from exc
 
     def validate_history(self, session_id, *, image_supported):
         from morrow.application.chat_runtime import MAX_RUNTIME_HISTORY_BYTES
@@ -329,16 +356,19 @@ class AttachmentService:
                         "历史包含图像附件；请选择支持图像的模型或新建对话",
                     )
 
+    def _validated_representation(self, session_id, reference):
+        row = self.get(reference.attachment_id)
+        if row["session_id"] != session_id or row["state"] not in {"ready", "submitted"}:
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID, "Attachment is not ready in this Session"
+            )
+        if row["reference"] != reference.model_dump(mode="json"):
+            raise ApplicationError(ApplicationErrorCode.CONFLICT, "Attachment content changed")
+        return self.representation(reference)
+
     def validate(self, session_id, references, *, image_supported):
         for reference in references:
-            row = self.get(reference.attachment_id)
-            if row["session_id"] != session_id or row["state"] not in {"ready", "submitted"}:
-                raise ApplicationError(
-                    ApplicationErrorCode.INVALID, "Attachment is not ready in this Session"
-                )
-            if row["reference"] != reference.model_dump(mode="json"):
-                raise ApplicationError(ApplicationErrorCode.CONFLICT, "Attachment content changed")
-            representation = self.representation(reference)
+            representation = self._validated_representation(session_id, reference)
             if not image_supported and any(
                 p.media_type.startswith("image/") for p in representation.parts
             ):
@@ -397,7 +427,7 @@ class AttachmentService:
             raise ApplicationError(ApplicationErrorCode.STALE, "Attachment revision changed")
         if row["state"] == "submitted":
             raise ApplicationError(
-                ApplicationErrorCode.CONFLICT, "Submitted content is retained by chat history"
+                ApplicationErrorCode.CONFLICT, "已接纳的附件会保留，撤回消息不会删除附件。"
             )
         if row["state"] == "released":
             if purge:

@@ -49,8 +49,8 @@ class WorkspaceChange(ProtocolModel):
     mutation_key: str
     workspace_sequence: int = Field(default=0, ge=0)
     root_identity: tuple[int, int] | None = None
-    added_lines: int = Field(default=0, ge=0)
-    removed_lines: int = Field(default=0, ge=0)
+    added_lines: int | None = Field(default=0, ge=0)
+    removed_lines: int | None = Field(default=0, ge=0)
     path: str
     destination_path: str | None = None
     source_parent_identity: tuple[int, int] | None = None

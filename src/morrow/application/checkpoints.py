@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from morrow.application.workflows.session_ownership import SessionWorkflowOwnership
+from morrow.core.application import ApplicationError, ApplicationErrorCode
 from morrow.core.artifacts import ArtifactState
 from morrow.core.context import (
     CONTEXT_CHECKPOINT_MAX_ARTIFACT_REFS,
@@ -22,10 +24,12 @@ from morrow.core.context import (
 )
 from morrow.core.domain import (
     CHECKPOINT_ID_PREFIX,
+    DurableConversationRecord,
     DurableSession,
     SessionHealth,
     SessionLifecycle,
     canonical_json_bytes,
+    redact_workflow_text,
 )
 from morrow.core.faults import FaultInjector, FaultPoint, NoOpFaultInjector
 from morrow.core.journal import CheckpointJournalPort
@@ -372,6 +376,9 @@ class SessionForkService:
             raise ContextBoundaryError("fork parent Session is missing")
         if parent.lifecycle is SessionLifecycle.DELETED or parent.health is not SessionHealth.OK:
             raise ContextBoundaryError("fork parent Session is not healthy")
+        boundary = SessionWorkflowOwnership(self.journal, self.workspace_id)
+        if error := boundary.session_boundary_error(parent_session_id):
+            raise ContextBoundaryError(error)
         checkpoint = None
         if checkpoint_id is not None:
             checkpoint = self.journal.get_context_checkpoint(self.workspace_id, checkpoint_id)
@@ -402,6 +409,12 @@ class SessionForkService:
         cut = effective[cut_position - 1]
         if cut.conversation_position != cut_position or cut.kind != "terminal":
             raise ContextBoundaryError("fork cut must end at a closed Turn")
+        if (
+            checkpoint is not None
+            and checkpoint.source_end_record_id
+            and cut.record_id != checkpoint.source_end_record_id
+        ):
+            raise ContextBoundaryError("fork checkpoint record ID does not match parent history")
         prefix = tuple(
             conversation_record_from_durable(record) for record in effective[:cut_position]
         )
@@ -442,3 +455,255 @@ class SessionForkService:
             raise
         self.faults.check(FaultPoint.FORK_AFTER_COMMIT)
         return saved
+
+
+_FORK_SUMMARY_MAX_CHARS = 120
+
+
+def _extract_plain_text(payload: Mapping[str, Any]) -> str:
+    content = payload.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if not isinstance(part, Mapping):
+                continue
+            if part.get("type") != "text":
+                continue
+            text = part.get("text")
+            if isinstance(text, str) and text:
+                parts.append(text)
+        return " ".join(parts)
+    return ""
+
+
+def _extract_turn_summary(
+    records: tuple[DurableConversationRecord, ...] | list[DurableConversationRecord],
+) -> tuple[str | None, str | None]:
+    for record in reversed(records):
+        if record.kind != "message":
+            continue
+        role = record.payload.get("role")
+        if role not in ("assistant", "user"):
+            continue
+        raw_text = _extract_plain_text(record.payload)
+        if not raw_text:
+            continue
+        redacted, _ = redact_workflow_text(raw_text)
+        collapsed = " ".join(redacted.split())
+        if not collapsed:
+            continue
+        if len(collapsed) > _FORK_SUMMARY_MAX_CHARS:
+            collapsed = collapsed[: _FORK_SUMMARY_MAX_CHARS - 1] + "…"
+        return collapsed, str(role)
+    return None, None
+
+
+def preview_fork_boundaries(journal: Any, workspace_id: str, session_id: str) -> dict[str, Any]:
+    """Validate checkpoints and summarize fork boundaries in a single read snapshot."""
+    if hasattr(journal, "read_snapshot"):
+        return journal.read_snapshot(
+            lambda txn: _preview_fork_boundaries_in_txn(txn, workspace_id, session_id)
+        )
+    return _preview_fork_boundaries_in_txn(journal, workspace_id, session_id)
+
+
+def _preview_fork_boundaries_in_txn(txn: Any, workspace_id: str, session_id: str) -> dict[str, Any]:
+    session = txn.get_session(workspace_id, session_id)
+    if session is None or session.lifecycle is SessionLifecycle.DELETED:
+        raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Session is missing")
+
+    checkpoints = txn.list_context_checkpoints(workspace_id, session_id)
+    effective: tuple[DurableConversationRecord, ...] = ()
+    turns: tuple[Any, ...] = ()
+    closed_turns_map: dict[str, tuple[int, str | None, str | None, str | None]] = {}
+    history_valid = True
+    history_error: str | None = None
+
+    try:
+        effective = txn.load_effective_records(workspace_id, session_id)
+        snapshot = ConversationSnapshot(
+            records=tuple(conversation_record_from_durable(record) for record in effective)
+        )
+        turns = snapshot.public_turns(require_closed=False)
+    except Exception:
+        history_valid = False
+        history_error = "Parent conversation history is invalid"
+
+    if history_valid:
+        turn_ids = [
+            turn.terminal.turn_id
+            for turn in turns
+            if turn.is_closed and turn.terminal is not None and turn.terminal.turn_id
+        ]
+        completion_fn = getattr(txn, "turn_completion_times", None)
+        turn_times: dict[str, datetime] = (
+            completion_fn(workspace_id, turn_ids) if callable(completion_fn) and turn_ids else {}
+        )
+        for turn_number, turn in enumerate(turns, start=1):
+            if not turn.is_closed or turn.terminal is None:
+                continue
+            term_pos = turn.terminal.sequence
+            if not (1 <= term_pos <= len(effective)):
+                continue
+            term_rec = effective[term_pos - 1]
+            if term_rec.conversation_position != term_pos or term_rec.kind != "terminal":
+                continue
+            summary, summary_role = _extract_turn_summary(
+                effective[turn.user.sequence - 1 : term_pos - 1]
+            )
+            completed_at = turn_times.get(turn.terminal.turn_id) if turn.terminal.turn_id else None
+            boundary_at = completed_at.isoformat() if completed_at is not None else None
+            closed_turns_map[term_rec.record_id] = (
+                turn_number,
+                summary,
+                summary_role,
+                boundary_at,
+            )
+
+    items: list[dict[str, Any]] = []
+    for cp in checkpoints:
+        valid = False
+        invalid_reason: str | None = None
+        turn_number: int | None = None
+        summary: str | None = None
+        summary_role: str | None = None
+        boundary_at: str | None = None
+
+        if not history_valid:
+            invalid_reason = history_error
+        else:
+            cut_pos = cp.source_end_position - 1
+            if not (1 <= cut_pos <= len(effective)):
+                invalid_reason = "Checkpoint position is outside conversation history"
+            else:
+                rec = effective[cut_pos - 1]
+                if rec.conversation_position != cut_pos:
+                    invalid_reason = "Checkpoint position does not match conversation record"
+                elif rec.kind != "terminal":
+                    invalid_reason = "Checkpoint does not end at a terminal record"
+                elif cp.source_end_record_id and rec.record_id != cp.source_end_record_id:
+                    invalid_reason = "Checkpoint record ID does not match conversation record"
+                elif rec.record_id not in closed_turns_map:
+                    invalid_reason = "Checkpoint does not align with a closed turn"
+                else:
+                    valid = True
+                    turn_number, summary, summary_role, boundary_at = closed_turns_map[
+                        rec.record_id
+                    ]
+
+        items.append(
+            {
+                "checkpoint_id": cp.checkpoint_id,
+                "source_end_position": cp.source_end_position,
+                "source_end_record_id": cp.source_end_record_id,
+                "turn_number": turn_number,
+                "summary": summary,
+                "summary_role": summary_role,
+                "created_at": cp.created_at.isoformat(),
+                "boundary_at": boundary_at,
+                "valid": valid,
+                "invalid_reason": invalid_reason,
+            }
+        )
+
+    current_end: dict[str, Any] | None = None
+    if history_valid and effective and (not turns or turns[-1].is_closed):
+        last_rec = effective[-1]
+        if last_rec.kind == "terminal" and last_rec.record_id in closed_turns_map:
+            turn_number, summary, summary_role, boundary_at = closed_turns_map[last_rec.record_id]
+            current_end = {
+                "record_id": last_rec.record_id,
+                "conversation_position": last_rec.conversation_position,
+                "turn_number": turn_number,
+                "summary": summary,
+                "summary_role": summary_role,
+                "boundary_at": boundary_at,
+            }
+
+    boundary_error = SessionWorkflowOwnership(txn, workspace_id).session_boundary_error(session_id)
+    if session.health is not SessionHealth.OK:
+        forkable = False
+        blocked_reason: str | None = "Session requires recovery before forking"
+    elif boundary_error:
+        forkable = False
+        blocked_reason = boundary_error
+    elif not history_valid:
+        forkable = False
+        blocked_reason = history_error
+    elif turns and not turns[-1].is_closed:
+        forkable = False
+        blocked_reason = "An open turn must finish before forking"
+    elif not closed_turns_map:
+        forkable = False
+        blocked_reason = "no_closed_turn"
+    else:
+        forkable = True
+        blocked_reason = None
+
+    return {
+        "forkable": forkable,
+        "blocked_reason": blocked_reason,
+        "current_end": current_end,
+        "checkpoints": items,
+    }
+
+
+def project_session_lineage(
+    txn: Any, workspace_id: str, session: DurableSession
+) -> dict[str, Any] | None:
+    """Project parent provenance for a forked Session without failing on missing parents."""
+    if session.parent_session_id is None:
+        return None
+    parent = txn.get_session(workspace_id, session.parent_session_id)
+    parent_exists = parent is not None and parent.lifecycle is not SessionLifecycle.DELETED
+    parent_archived = bool(parent_exists and parent.lifecycle is SessionLifecycle.ARCHIVED)
+    parent_title: str | None = None
+    parent_available = False
+    turn_number: int | None = None
+    if parent_exists and parent is not None:
+        metadata_ok = False
+        metadata_store = getattr(txn, "session_metadata", None)
+        if metadata_store is not None:
+            try:
+                meta = metadata_store.get(workspace_id, parent.session_id)
+                title = meta.get("title") if isinstance(meta, Mapping) else None
+                parent_title = title if isinstance(title, str) else None
+                metadata_ok = True
+            except Exception:
+                parent_title = None
+        else:
+            metadata_ok = True
+        try:
+            parent_records = txn.load_effective_records(workspace_id, parent.session_id)
+            parent_available = metadata_ok
+            cut_pos = session.parent_cut_position
+            if cut_pos is not None and 1 <= cut_pos <= len(parent_records):
+                prefix = parent_records[:cut_pos]
+                cut_rec = prefix[-1]
+                if (
+                    cut_rec.conversation_position == cut_pos
+                    and cut_rec.kind == "terminal"
+                    and (
+                        not session.parent_cut_record_id
+                        or cut_rec.record_id == session.parent_cut_record_id
+                    )
+                ):
+                    turns = ConversationSnapshot(
+                        records=tuple(conversation_record_from_durable(rec) for rec in prefix)
+                    ).public_turns(require_closed=True)
+                    turn_number = len(turns)
+        except Exception:
+            parent_available = False
+            turn_number = None
+    return {
+        "parent_session_id": session.parent_session_id,
+        "parent_title": parent_title,
+        "parent_available": parent_available,
+        "parent_archived": parent_archived,
+        "cut_record_id": session.parent_cut_record_id,
+        "cut_position": session.parent_cut_position,
+        "checkpoint_id": session.parent_checkpoint_id,
+        "turn_number": turn_number,
+    }

@@ -197,6 +197,16 @@ class TaskOutcomeAssembler:
         if trigger is TaskOutcomeTrigger.ACCEPTANCE:
             carry_forward = select_workflow_snapshot_carry_forward(transitions, outcomes)
         carried_refs = carry_forward.artifact_refs if carry_forward is not None else ()
+        if carry_forward is not None:
+            evidence_refs = (
+                tuple(
+                    ref
+                    for ref in carry_forward.evidence_refs
+                    if ref.kind is TaskOutcomeEvidenceKind.WORKFLOW_RUN
+                    or ref.role == "workflow_ready_transition"
+                )
+                + evidence_refs
+            )
         # Explicit output and Workflow results outrank older execution artifacts.
         all_artifact_refs = (*artifact_refs, *carried_refs, *recent_execution_artifacts)
         goal_reference = (

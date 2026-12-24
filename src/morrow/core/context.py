@@ -9,6 +9,8 @@ from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
+from morrow.core.context_manifest import ContextManifest
+from morrow.core.context_sources import ToolContextRecord
 from morrow.core.domain import (
     AGENT_RUN_ID_PREFIX,
     CHECKPOINT_ID_PREFIX,
@@ -175,6 +177,11 @@ class RunContextProjection:
     skill_context: SkillContextProjection | None = None
     # Prompt bodies are process-local; only their reference metadata is on the snapshot.
     prompt_projection: PromptProjection | None = None
+    context_manifest: ContextManifest | None = None
+    project_unknown_access_count: int = 0
+    project_scope_error: bool = False
+    tool_context_records: tuple[ToolContextRecord, ...] = ()
+    omitted_tool_context_records: int = 0
 
 
 class CheckpointOmissionReason(StrEnum):

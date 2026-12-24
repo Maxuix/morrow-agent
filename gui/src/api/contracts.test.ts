@@ -5,7 +5,6 @@ import { describe, expect, it } from 'vitest'
 import { CONTRACT_VERSION } from './contracts'
 import type {
   ExecutionSegmentIdentity,
-  GuiControlRequest,
   GuiPauseRequest,
   PauseIntentFact,
   PlanningRequestOutcome,
@@ -33,7 +32,6 @@ const fixtures: WireFixtures = JSON.parse(
 
 const isStr = (value: unknown) => typeof value === 'string' && value.length > 0
 const isNull = (value: unknown) => value === null
-const isStrOrNull = (value: unknown) => isStr(value) || isNull(value)
 const isInt = (value: unknown) => typeof value === 'number' && Number.isInteger(value)
 const isIntOrNull = (value: unknown) => isInt(value) || isNull(value)
 
@@ -52,8 +50,12 @@ describe('frozen parallel contracts (C0 wire fixtures)', () => {
     expect(fixtures.contract_version).toBe(CONTRACT_VERSION)
   })
 
-  it('turn_interrupt_outcome keeps the frozen interrupted literals', () => {
-    const sample = fixtures.samples.turn_interrupt_outcome
+  it.each([
+    ['turn_interrupt_outcome', 'user_pause'],
+    ['turn_interrupt_outcome_model_output_limit', 'model_output_limit'],
+    ['turn_interrupt_outcome_provider_tool_replay', 'provider_tool_replay'],
+  ] satisfies [string, TurnInterruptOutcome['stop_code']][])('%s keeps the frozen interrupted literals', (name, code) => {
+    const sample = fixtures.samples[name]
     expectExactKeys(sample, [
       'turn_id',
       'agent_run_id',
@@ -66,7 +68,7 @@ describe('frozen parallel contracts (C0 wire fixtures)', () => {
       'segment_id',
     ])
     expect(sample.finish_reason).toBe('interrupted')
-    expect(sample.stop_code).toBe('user_pause')
+    expect(sample.stop_code).toBe(code)
     // Compile-time check: the wire sample is assignable to the frozen type.
     const typed: TurnInterruptOutcome = sample as unknown as TurnInterruptOutcome
     expect(typed.turn_id).toEqual(sample.turn_id)
@@ -127,7 +129,7 @@ describe('frozen parallel contracts (C0 wire fixtures)', () => {
     const cases = [
       { name: 'planning_request_outcome_model_request', layer: 'model_request', outcome: 'interrupted' },
       { name: 'planning_request_outcome_validation', layer: 'candidate_validation', outcome: 'invalid' },
-      { name: 'planning_request_outcome_operation', layer: 'planning_operation', outcome: 'paused' },
+      { name: 'planning_request_outcome_operation', layer: 'planning_operation', outcome: 'running' },
     ] as const
     for (const item of cases) {
       const sample = fixtures.samples[item.name]
@@ -224,18 +226,7 @@ describe('frozen parallel contracts (C0 wire fixtures)', () => {
     expect(typed.committed_offset).toBe(4096)
   })
 
-  it('GUI control and pause requests keep the frozen bodies', () => {
-    const control = fixtures.samples.gui_control_request
-    expectExactKeys(control, ['command_id', 'session_id', 'text', 'client_message_id'])
-    expectShape(control, {
-      command_id: isStr,
-      session_id: isStr,
-      text: isStr,
-      client_message_id: isStrOrNull,
-    })
-    const typedControl: GuiControlRequest = control as unknown as GuiControlRequest
-    expect(typedControl.text).toBe('继续')
-
+  it('keeps the frozen GUI pause body', () => {
     const pause = fixtures.samples.gui_pause_request
     expectExactKeys(pause, ['command_id', 'session_id', 'expected_run_row_version'])
     expectShape(pause, {

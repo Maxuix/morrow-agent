@@ -21,6 +21,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 logger = logging.getLogger("morrow.server")
+_PREPARATION_SHUTDOWN_SECONDS = 1.0
 
 
 class CommandBackpressureError(RuntimeError):
@@ -45,18 +46,59 @@ class RunSupervisor:
 
     def __init__(self) -> None:
         self._drivers: dict[str, asyncio.Task] = {}
+        self._background: dict[tuple[str, str], asyncio.Task] = {}
+        self._closing = False
         self.execution_lock = asyncio.Lock()
 
     def is_driving(self, workflow_run_id: str) -> bool:
         task = self._drivers.get(workflow_run_id)
         return task is not None and not task.done()
 
-    def ensure_driver(self, workflow_run_id: str, factory: Callable[[], Awaitable[Any]]) -> bool:
+    @property
+    def busy(self) -> bool:
+        return any(
+            not task.done() for task in (*self._drivers.values(), *self._background.values())
+        )
+
+    def schedule(self, action: str, run_id: str, factory: Callable[[], Awaitable[Any]]) -> bool:
+        """Own one task per run and action until handoff or cancellation settles."""
+        key = (action, run_id)
+        existing = self._background.get(key)
+        if self._closing:
+            return False
+        if existing is not None and not existing.done():
+            return True
+
+        async def run() -> None:
+            try:
+                await factory()
+            except Exception as exc:
+                logger.warning("workflow %s for %s exited: %s", action, run_id, type(exc).__name__)
+
+        task = asyncio.create_task(run())
+        self._background[key] = task
+
+        def discard(done: asyncio.Task) -> None:
+            if self._background.get(key) is done:
+                del self._background[key]
+
+        task.add_done_callback(discard)
+        return True
+
+    def ensure_driver(
+        self,
+        workflow_run_id: str,
+        factory: Callable[[], Awaitable[Any]],
+        *,
+        on_finished: Callable[[], None] | None = None,
+    ) -> bool:
         """Start the run's driver unless one is already live; Core-loop only."""
 
-        if self.is_driving(workflow_run_id):
+        if self._closing or self.is_driving(workflow_run_id):
             return False
-        task = asyncio.ensure_future(self._guarded(workflow_run_id, factory))
+        task = asyncio.ensure_future(
+            self._guarded(workflow_run_id, factory, on_finished=on_finished)
+        )
         self._drivers[workflow_run_id] = task
         task.add_done_callback(
             lambda done: (
@@ -76,20 +118,34 @@ class RunSupervisor:
         task = self._drivers.get(workflow_run_id)
         if task is None or task.done():
             return
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        if not task.cancelling():
+            task.cancel()
+        await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+
+    def stop_admission(self):
+        self._closing = True
 
     async def shutdown(self) -> None:
-        tasks = [task for task in self._drivers.values() if not task.done()]
+        self.stop_admission()
+        tasks = [
+            task
+            for task in (*self._drivers.values(), *self._background.values())
+            if not task.done()
+        ]
         for task in tasks:
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _guarded(self, workflow_run_id: str, factory: Callable[[], Awaitable[Any]]) -> None:
+    async def _guarded(
+        self, workflow_run_id: str, factory: Callable[[], Awaitable[Any]], *, on_finished=None
+    ) -> None:
+        finished = False
         try:
             async with self.execution_lock:
                 await factory()
+            finished = True
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -98,6 +154,13 @@ class RunSupervisor:
             logger.warning("workflow driver for %s exited: %s", workflow_run_id, type(exc).__name__)
         finally:
             self._drivers.pop(workflow_run_id, None)
+        if finished and on_finished is not None:
+            try:
+                on_finished()
+            except Exception as exc:
+                logger.warning(
+                    "workflow handoff for %s exited: %s", workflow_run_id, type(exc).__name__
+                )
 
 
 class ApprovalWaiters:
@@ -171,6 +234,8 @@ class CoreHost:
         self._queue: asyncio.Queue | None = None
         self._consumer: asyncio.Task | None = None
         self._context: Any = None
+        self._registry = None
+        self._preparations: set[asyncio.Task] = set()
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
         self._build_error: BaseException | None = None
@@ -182,9 +247,20 @@ class CoreHost:
 
     @property
     def context(self) -> Any:
-        if self._context is None:
+        default = self.default_context
+        scope = self.request_context.get()
+        return scope.context() if scope is not None else default
+
+    @property
+    def default_context(self) -> Any:
+        context = self._published_default()
+        if context is None:
             raise CoreHostUnavailableError("core host is not running")
-        return self.request_context.get() or self._context
+        return context
+
+    def _published_default(self) -> Any:
+        registry = self._registry
+        return registry.default if registry is not None else self._context
 
     @property
     def queued_commands(self) -> int:
@@ -193,6 +269,8 @@ class CoreHost:
         return self._queue.qsize() if self._queue is not None else 0
 
     def start(self, *, timeout: float = 30.0) -> None:
+        if self._closing and self._thread is not None and not self._thread.is_alive():
+            self._reset()
         if self._thread is not None:
             raise RuntimeError("core host is already started")
         self._closing = False
@@ -223,8 +301,12 @@ class CoreHost:
             self._reset()
             return
         self._closing = True
+        future = self._shutdown_future
+        if future is not None and future.cancelled():
+            # An aborted owner may still be draining cancellation. Never queue
+            # a second teardown on a loop that has already been told to stop.
+            raise CoreHostShutdownError("core host thread is still stopping")
         try:
-            future = self._shutdown_future
             if future is None or (future.done() and future.exception() is not None):
                 future = asyncio.run_coroutine_threadsafe(self._shutdown(), loop)
                 self._shutdown_future = future
@@ -248,15 +330,18 @@ class CoreHost:
             if not loop.is_closed():
                 loop.call_soon_threadsafe(loop.stop)
             thread.join(timeout=timeout)
-            self._reset()
+            if not thread.is_alive():
+                self._reset()
             raise
         if not loop.is_closed():
             loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=timeout)
+        if thread.is_alive():
+            raise CoreHostShutdownError("core host thread is still stopping")
         self._reset()
 
     def _desktop_shutdown_pending(self) -> bool:
-        context = self._context
+        context = self._published_default()
         contexts = [context] if context is not None else []
         registry = getattr(context, "workspaces", None)
         if registry is not None:
@@ -288,6 +373,8 @@ class CoreHost:
         if not loop.is_closed():
             loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=grace)
+        if thread.is_alive():
+            raise CoreHostShutdownError("core host thread is still stopping")
         self._reset()
         if incomplete:
             raise CoreHostShutdownError(
@@ -297,7 +384,7 @@ class CoreHost:
     def _wait_maintenance_bounded(self, grace: float) -> None:
         """Give an uncancellable maintenance worker a bounded chance to finish
         so its guard (lock release) runs before the loop is force-stopped."""
-        context = self._context
+        context = self._published_default()
         registry = getattr(context, "workspaces", None) if context is not None else None
         task = getattr(registry, "maintenance_task", None)
         if task is None:
@@ -327,6 +414,8 @@ class CoreHost:
         self._shutdown_future = None
         self._ready = threading.Event()
         self._context = None
+        self._registry = None
+        self._preparations = set()
         self._queue = None
         self._consumer = None
 
@@ -348,11 +437,15 @@ class CoreHost:
         """
 
         if blocking:
-            if self._loop is None or self._closing:
+            loop = self._loop
+            if loop is None or self._closing:
                 raise CoreHostUnavailableError("core host is not running")
-            scheduled = asyncio.run_coroutine_threadsafe(
-                self._execute_blocking_query(handler), self._loop
-            )
+            coroutine = self._execute_blocking_query(handler)
+            try:
+                scheduled = asyncio.run_coroutine_threadsafe(coroutine, loop)
+            except RuntimeError as exc:
+                coroutine.close()
+                raise CoreHostUnavailableError("core host is not running") from exc
             return await asyncio.wrap_future(scheduled)
 
         result: concurrent.futures.Future = concurrent.futures.Future()
@@ -372,14 +465,34 @@ class CoreHost:
         return await asyncio.get_running_loop().run_in_executor(None, handler)
 
     async def execute_preparation(self, handler: Callable[[], Awaitable[Any]]) -> Any:
-        """Await read-only preparation on Core without blocking Pause/approval commands.
+        """Invoke and await read-only preparation on Core outside the command bus.
 
         The caller must submit any resulting mutation separately through the bus.
         No SQLite transaction may span this awaitable preparation.
         """
-        if self._loop is None or self._closing:
+        loop = self._loop
+        if loop is None or self._closing:
             raise CoreHostUnavailableError("core host is not running")
-        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(handler(), self._loop))
+
+        async def prepare():
+            if self._closing:
+                raise CoreHostUnavailableError("core host is shutting down")
+            task = asyncio.current_task()
+            assert task is not None
+            preparations = self._preparations
+            preparations.add(task)
+            try:
+                return await handler()
+            finally:
+                preparations.discard(task)
+
+        coroutine = prepare()
+        try:
+            scheduled = asyncio.run_coroutine_threadsafe(coroutine, loop)
+        except RuntimeError as exc:
+            coroutine.close()
+            raise CoreHostUnavailableError("core host is not running") from exc
+        return await asyncio.wrap_future(scheduled)
 
     def _submit_to_bus(self, handler: Callable[[], Any]) -> concurrent.futures.Future:
         result: concurrent.futures.Future = concurrent.futures.Future()
@@ -428,19 +541,32 @@ class CoreHost:
             if not abandoned:
                 self._loop = loop
                 self._queue = asyncio.Queue(maxsize=self._queue_size)
-                self._context = context
+                registry = getattr(context, "workspaces", None)
+                if getattr(registry, "default", None) is context:
+                    self._registry = registry
+                else:
+                    self._context = context
                 self._consumer = loop.create_task(self._consume())
+                drivers = getattr(context, "workflow_drivers", None)
+                if drivers is not None:
+                    loop.call_soon(drivers.reconcile)
+                owner_registry, owner_context = self._registry, self._context
                 ready.set()
         if abandoned:
             # The build owns its resources until publication, including after
             # timeout. Close on the constructing thread; never touch a retry.
             try:
+                close_provider = getattr(context, "close_execution_provider", None)
+                if close_provider is not None:
+                    loop.run_until_complete(close_provider())
                 context.close()
             except Exception as exc:
                 logger.warning("abandoned core context cleanup failed: %s", type(exc).__name__)
             finally:
                 loop.close()
             return
+        # The registry owns the published default across replacements.
+        del context, drivers
         try:
             loop.run_forever()
         finally:
@@ -451,8 +577,12 @@ class CoreHost:
                 loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
             # A timeout can race publication: the ready wait may expire just
             # before this thread publishes, so abort also owns this close path.
-            if self._ready is not ready:
+            if self._ready is not ready or (self._closing and not self._shutdown_closed):
+                context = owner_registry.default if owner_registry is not None else owner_context
                 try:
+                    close_provider = getattr(context, "close_execution_provider", None)
+                    if close_provider is not None:
+                        loop.run_until_complete(close_provider())
                     context.close()
                 except Exception as exc:
                     logger.warning("abandoned core context cleanup failed: %s", type(exc).__name__)
@@ -470,7 +600,7 @@ class CoreHost:
             if not result.set_running_or_notify_cancel():
                 continue
             try:
-                registry = getattr(self._context, "workspaces", None)
+                registry = getattr(self._published_default(), "workspaces", None)
                 if registry is not None:
                     registry.check_admission()
                 value = call_context.run(handler)
@@ -481,15 +611,29 @@ class CoreHost:
             else:
                 result.set_result(value)
 
+    async def _cancel_preparations(self) -> None:
+        tasks = tuple(self._preparations)
+        if not tasks:
+            return
+        for task in tasks:
+            if not task.cancelling():
+                task.cancel()
+        _, pending = await asyncio.wait(tasks, timeout=_PREPARATION_SHUTDOWN_SECONDS)
+        if pending:
+            logger.warning("Core shutdown timed out waiting for %d preparation tasks", len(pending))
+
     async def _shutdown(self) -> None:
         self._closing = True
-        context = self._context
         assert self._queue is not None
         try:
-            # Drain accepted bus commands before cancelling their newly-created drivers.
-            await self._queue.put(None)
-            if self._consumer is not None:
-                await self._consumer
+            try:
+                # Accepted commands may themselves publish the default workspace.
+                await self._queue.put(None)
+                if self._consumer is not None:
+                    await self._consumer
+            finally:
+                await self._cancel_preparations()
+            context = self._published_default()
             if context is not None:
                 desktop = context.computer_use
                 if desktop is not None:
@@ -506,6 +650,17 @@ class CoreHost:
             # Even a wedged or cancelled teardown must release the context
             # resources (workspace locks, SQLite): close() is synchronous, so
             # it still runs when the awaits above never finished.
+            context = self._published_default()
             if context is not None and not self._desktop_shutdown_pending():
-                context.close()
-                self._shutdown_closed = True
+                try:
+                    registry = getattr(context, "workspaces", None)
+                    close_providers = (
+                        registry.close_execution_providers
+                        if registry is not None
+                        else getattr(context, "close_execution_provider", None)
+                    )
+                    if close_providers is not None:
+                        await close_providers()
+                finally:
+                    context.close()
+                    self._shutdown_closed = True

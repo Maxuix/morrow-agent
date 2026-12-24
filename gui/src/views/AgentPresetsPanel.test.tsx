@@ -40,6 +40,7 @@ describe('AgentPresetsPanel contract', () => {
     expect(effortChoice('model_default')).toEqual({ mode: 'model_default' })
     expect(effortChoice('high')).toEqual({ mode: 'explicit', value: 'high' })
     expect(parseModelRef('configured/model')).toEqual({ provider_id: 'configured', model_id: 'model' })
+    expect(parseModelRef('demo/team/model')).toEqual({provider_id:'demo',model_id:'team/model'})
     expect(() => parseModelRef('broken')).toThrow('provider/model')
   })
 

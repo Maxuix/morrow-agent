@@ -64,11 +64,16 @@ def write_bytes(path: Path, data: bytes, failure_injector: Callable[[str], None]
         if failure_injector:
             failure_injector("replace")
         os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    # The new reference is visible. A durability failure cannot undo publication.
+    try:
         if failure_injector:
             failure_injector("directory_fsync")
         fsync_directory(path.parent)
-    finally:
-        temporary.unlink(missing_ok=True)
+    except (OSError, RuntimeError, ValueError):
+        raise PreferenceYamlIoError("published_durability_unconfirmed") from None
 
 
 def yaml_bytes(value: GlobalConfig | WorkspacePreferenceDocument) -> bytes:

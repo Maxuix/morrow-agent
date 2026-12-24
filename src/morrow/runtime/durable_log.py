@@ -8,11 +8,19 @@ from pydantic import TypeAdapter
 
 from morrow.core.domain import (
     CONVERSATION_RECORD_ID_PREFIX,
+    CONVERSATION_RECORD_MAX_BYTES,
     DurableConversationRecord,
+    canonical_json_bytes,
     sha256_digest,
 )
 from morrow.core.journal import ConversationJournalPort
-from morrow.core.models import FinishReason, Message
+from morrow.core.models import (
+    AgentStopCode,
+    AssistantMessage,
+    FinishReason,
+    Message,
+    OutputLimitCause,
+)
 from morrow.core.ports import IdSource
 from morrow.runtime.conversation import (
     ConversationAppend,
@@ -45,21 +53,33 @@ def durable_call_id(call_id: str) -> str:
 def conversation_record_from_durable(record: DurableConversationRecord):
     if record.kind == "terminal":
         interrupted = record.payload.get("interrupted_call_ids") or ()
+        code = record.payload.get("stop_code")
+        cause = record.payload.get("output_limit_cause")
         return TurnTerminalRecord(
             sequence=record.conversation_position,
             finish_reason=FinishReason(str(record.payload.get("finish_reason", "error"))),
             interrupted_call_ids=tuple(str(item) for item in interrupted),
-            stop_code=record.payload.get("stop_code"),
+            stop_code=code,
             turn_id=record.payload.get("turn_id"),
+            output_limit_cause=(
+                OutputLimitCause(cause)
+                if code == AgentStopCode.MODEL_OUTPUT_LIMIT
+                and isinstance(cause, str)
+                and cause in OutputLimitCause
+                else None
+            ),
         )
-    return MessageRecord(
-        sequence=record.conversation_position,
-        message=_MESSAGE_ADAPTER.validate_python(record.payload),
-    )
+    message = _MESSAGE_ADAPTER.validate_python(record.payload)
+    if isinstance(message, AssistantMessage) and message.tool_calls:
+        # Durable conversation rows carry redacted tool arguments and replies.
+        # Keep that fact in the projection, without extending the stored format.
+        message = message.model_copy(
+            update={"tool_calls": tuple(call.with_redacted_replay() for call in message.tool_calls)}
+        )
+    return MessageRecord(sequence=record.conversation_position, message=message)
 
 
-def _redacted_message_payload(record: MessageRecord) -> dict:
-    message = record.message
+def _redacted_message_payload(message: Message) -> dict:
     if message.role == "assistant" and message.tool_calls:
         calls = []
         for call in message.tool_calls:
@@ -79,6 +99,13 @@ def _redacted_message_payload(record: MessageRecord) -> dict:
     return message.model_dump(mode="json")
 
 
+def assistant_fits_storage(message: AssistantMessage) -> bool:
+    return (
+        len(canonical_json_bytes(_redacted_message_payload(message)))
+        <= CONVERSATION_RECORD_MAX_BYTES
+    )
+
+
 def durable_from_conversation_record(
     record,
     *,
@@ -96,9 +123,11 @@ def durable_from_conversation_record(
             payload["stop_code"] = record.stop_code.value
         if record.turn_id is not None:
             payload["turn_id"] = record.turn_id
+        if record.output_limit_cause is not None:
+            payload["output_limit_cause"] = record.output_limit_cause.value
         kind = "terminal"
     else:
-        payload = _redacted_message_payload(record)
+        payload = _redacted_message_payload(record.message)
         kind = "message"
     return DurableConversationRecord(
         record_id=record_id,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { BROKEN_REFERENCE_SOURCE, BRANCH_MERGE_SOURCE, MULTI_OUTPUT_SOURCE, THREE_STEP_SOURCE, WORKFLOW_EDITOR_FIXTURE } from './fixtures'
+import { BROKEN_REFERENCE_SOURCE, BRANCH_MERGE_SOURCE, MULTI_OUTPUT_SOURCE, THREE_STEP_SOURCE, WORKFLOW_EDITOR_FIXTURE } from '../../test/fixtures/workflowEditor'
 
 describe('workflow editor deterministic fixtures', () => {
   it('includes the ordinary three-step topology and preserves semantic objectives', () => {

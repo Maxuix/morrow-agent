@@ -6,22 +6,22 @@
  * inject HTML.
  */
 
-import { css, cssLanguage } from '@codemirror/lang-css'
-import { html, htmlLanguage } from '@codemirror/lang-html'
+import { cssLanguage } from '@codemirror/lang-css'
+import { htmlLanguage } from '@codemirror/lang-html'
 import {
-  javascript,
   javascriptLanguage,
   jsxLanguage,
   tsxLanguage,
   typescriptLanguage,
 } from '@codemirror/lang-javascript'
-import { json, jsonLanguage } from '@codemirror/lang-json'
-import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
-import { python, pythonLanguage } from '@codemirror/lang-python'
-import { yaml, yamlLanguage } from '@codemirror/lang-yaml'
-import type { LanguageSupport } from '@codemirror/language'
+import { jsonLanguage } from '@codemirror/lang-json'
+import { commonmarkLanguage, markdownLanguage } from '@codemirror/lang-markdown'
+import { pythonLanguage } from '@codemirror/lang-python'
+import { yamlLanguage } from '@codemirror/lang-yaml'
+import { Language } from '@codemirror/language'
 import { highlightTree, tagHighlighter, tags as t } from '@lezer/highlight'
 import type { Parser } from '@lezer/common'
+import { MarkdownParser, parseCode } from '@lezer/markdown'
 
 export interface CodeSegment {
   text: string
@@ -88,40 +88,56 @@ export function highlightSegments(code: string, info: string): CodeSegment[] | n
   return segments.length === 0 ? null : segments
 }
 
-/** File-suffix selection for the read-only and editing CodeMirror views. */
-export function languageForPath(path: string): LanguageSupport | null {
+let readonlyMarkdownLanguage: Language | null = null
+
+function createReadonlyMarkdownLanguage(): Language {
+  const baseParser = commonmarkLanguage.parser
+  if (!(baseParser instanceof MarkdownParser)) {
+    throw new RangeError('Expected commonmarkLanguage.parser to be a MarkdownParser')
+  }
+  const htmlParser = htmlLanguage.configure({ dialect: 'noMatch' }).parser
+  return new Language(
+    commonmarkLanguage.data,
+    baseParser.configure(parseCode({ htmlParser })),
+    [],
+    'markdown',
+  )
+}
+
+/** File-suffix Language selection for the read-only CodeMirror view. */
+export function languageForPath(path: string): Language | null {
   const leaf = path.split('/').pop() ?? path
   const suffix = leaf.includes('.') ? leaf.split('.').pop()!.toLowerCase() : ''
   switch (suffix) {
     case 'js':
     case 'mjs':
     case 'cjs':
-      return javascript({ jsx: false })
+      return javascriptLanguage
     case 'jsx':
-      return javascript({ jsx: true })
+      return jsxLanguage
     case 'ts':
     case 'mts':
     case 'cts':
-      return javascript({ typescript: true })
+      return typescriptLanguage
     case 'tsx':
-      return javascript({ typescript: true, jsx: true })
+      return tsxLanguage
     case 'py':
-      return python()
+      return pythonLanguage
     case 'json':
-      return json()
+      return jsonLanguage
     case 'yaml':
     case 'yml':
-      return yaml()
+      return yamlLanguage
     case 'html':
     case 'htm':
     case 'xhtml':
     case 'svg':
-      return html()
+      return htmlLanguage
     case 'css':
-      return css()
+      return cssLanguage
     case 'md':
     case 'markdown':
-      return markdown()
+      return (readonlyMarkdownLanguage ??= createReadonlyMarkdownLanguage())
     default:
       return null
   }

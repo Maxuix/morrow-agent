@@ -7,7 +7,14 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
 
+from morrow.core.computer_actions import (
+    ActionOutcome,
+    ComputerUseAction,
+    ExecuteRequest,
+    outcome_for_rejection,
+)
 from morrow.core.computer_admission import (
+    ComputerUseSessionPort,
     admit_discover,
     admit_execute,
     admit_observe,
@@ -15,20 +22,15 @@ from morrow.core.computer_admission import (
 from morrow.core.computer_use import (
     MAX_DISCOVERED_TARGETS,
     TRUSTED_COMPUTER_USE_AUTHORITY,
-    ActionOutcome,
-    ComputerUseAction,
     ComputerUseContractError,
-    ComputerUseSessionPort,
     DiscoverRequest,
     DiscoverResult,
-    ExecuteRequest,
     Observation,
     ObservedWindow,
     ObserveWindowRequest,
     RunSession,
     SelectedWindowScope,
     TargetRef,
-    outcome_for_rejection,
     scope_grants_window,
 )
 from morrow.core.ports import Clock

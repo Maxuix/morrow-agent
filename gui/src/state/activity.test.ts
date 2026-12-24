@@ -187,6 +187,9 @@ describe('run attribution', () => {
       source: {turn_id: 't1', origin_session_id: 's'},
       content: {finish_reason: 'cancelled'}, content_ref: null,
     }
+    const interrupted = chatRunOwnerStatus(run, [{...ending, content: {finish_reason: 'interrupted'}}])
+    expect(interrupted).toBe('interrupted')
+    expect(runOverview(settleRunFacts(run.items, interrupted), {now: BASE}).text).toContain('已中断')
     expect(runFacts(run.items).cancelled).toBe(false)
     expect(settleRunFacts(run.items, chatRunOwnerStatus(run, [ending])).cancelled).toBe(true)
     expect(chatRunOwnerStatus(run, [{...ending, source: {...ending.source, turn_id: 'other'}}])).toBeNull()
@@ -401,6 +404,14 @@ describe('node grouping', () => {
 })
 
 describe('owner-terminal precedence', () => {
+  it('uses the final owner status after failed or unknown tool results', () => {
+    const interrupted = settleRunFacts([item({state:'failed', ended_at:at(2)})], 'interrupted')
+    expect(runOverview(interrupted, {now:BASE}).text).toContain('已中断')
+    const done = settleRunFacts([tool('computer_action','操作',{state:'unknown',updated_at:at(2)})], 'completed')
+    expect(done.interrupted).toBe(false)
+    expect(done.active).toBe(false)
+  })
+
   it('never keeps a stale running item when the owning run already ended', () => {
     const running = item({
       activity_id: 'act_model_1', kind: 'model', state: 'running',
@@ -558,11 +569,57 @@ describe('ActivityStore reconnection', () => {
     expect(FakeSocket.instances).toHaveLength(2)
     const second = FakeSocket.instances[1]
     second.onopen?.()
-    // Opening a fresh socket resets the backoff: the next gap schedules the
-    // base delay again instead of compounding stale attempts.
+    expect(store.getState().status).not.toBe('live')
+    second.onmessage?.({data: JSON.stringify({type: 'heartbeat', stream_epoch: 'e1', sequence: 0})})
+    expect(store.getState().status).toBe('live')
+    // A subscription confirmation resets the next backoff to the base delay.
     second.onmessage?.({data: JSON.stringify({type: 'heartbeat', stream_epoch: 'other', sequence: 1})})
     await vi.advanceTimersByTimeAsync(300)
     expect(FakeSocket.instances).toHaveLength(3)
+    store.stop()
+  })
+
+  it('goes offline after five unconfirmed sockets close after open (4400)', async () => {
+    vi.useFakeTimers()
+    const snapshot = vi.fn(async () => SNAPSHOT)
+    const store = makeStore(snapshot)
+    await store.start()
+    for (let i = 0; i < 5; i++) {
+      const socket = FakeSocket.instances[i]
+      socket.onopen?.()
+      expect(socket.sent).toHaveLength(1)
+      expect(store.getState().status).not.toBe('live')
+      socket.onclose?.()
+      await vi.runOnlyPendingTimersAsync()
+    }
+    expect(store.getState().status).toBe('offline')
+    expect(snapshot).toHaveBeenCalledTimes(5)
+    expect(vi.getTimerCount()).toBe(0)
+    store.stop()
+  })
+
+  it('filters malformed cursors and wrong scopes, and skips a contiguous unknown frame', async () => {
+    const store = makeStore(async () => SNAPSHOT)
+    await store.start()
+    const socket = FakeSocket.instances[0]
+    const send = (frame: unknown) => socket.onmessage?.({data: JSON.stringify(frame)})
+    const upsert = {type: 'activity_upsert', workspace_id: 'ws', session_id: 'ses',
+      stream_epoch: 'e1', sequence: 1, payload: {item: item()}}
+    for (const sequence of [-1, 0.5, '1', Number.MAX_SAFE_INTEGER + 1]) {
+      send({...upsert, sequence})
+      send({type: 'resync_required', stream_epoch: 'e2', sequence})
+    }
+    send({...upsert, workspace_id: 'wrong', stream_epoch: 'wrong', sequence: 50})
+    send({...upsert, session_id: 'wrong'})
+    send({type: 'heartbeat', stream_epoch: 'e1'})
+    expect(store.getState()).toMatchObject({status: 'connecting', activity_sequence: 0, items: []})
+    send({type: 'future_frame', stream_epoch: 'e1', sequence: 1, payload: upsert.payload})
+    expect(store.getState()).toMatchObject({status: 'live', activity_sequence: 1, items: []})
+    send({...upsert, sequence: 2})
+    expect(store.getState()).toMatchObject({status: 'live', activity_sequence: 2, items: [upsert.payload.item]})
+    send({type: 'resync_required', stream_epoch: 'e2', sequence: 0})
+    expect(store.getState().status).toBe('reconnecting')
+    expect(socket.closed).toBe(true)
     store.stop()
   })
 
@@ -575,9 +632,9 @@ describe('ActivityStore reconnection', () => {
     })
     await store.start()
     const socket = FakeSocket.instances[0]
-    socket.onmessage?.({data: JSON.stringify({type: 'activity_upsert', stream_epoch: 'e1', sequence: 1,
+    socket.onmessage?.({data: JSON.stringify({type: 'activity_upsert', workspace_id: 'ws', session_id: 'ses', stream_epoch: 'e1', sequence: 1,
       payload: {item: item({activity_id: 'act_1', state: 'running'})}})})
-    socket.onmessage?.({data: JSON.stringify({type: 'activity_delta', stream_epoch: 'e1', sequence: 2,
+    socket.onmessage?.({data: JSON.stringify({type: 'activity_delta', workspace_id: 'ws', session_id: 'ses', stream_epoch: 'e1', sequence: 2,
       payload: {activity_id: 'act_1', delta: 'incomplete transient'}})})
     expect(store.getState().content.act_1.text).toBe('incomplete transient')
     socket.onclose?.()

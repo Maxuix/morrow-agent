@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime
 
@@ -12,6 +13,7 @@ from morrow.core.capabilities import PolicyVerdict, ToolRunContext
 from morrow.core.execution import (
     ApprovalDecisionError,
     ApprovalResolution,
+    DurableApproval,
     DurableToolExecution,
     ExecutionTransitionError,
     MissingCompletionPolicy,
@@ -26,8 +28,10 @@ from morrow.runtime.session import DurableRunCoordinator, Session
 from morrow.runtime.tool_output import tool_output_scope
 from morrow.runtime.tools import (
     ToolErrorCode,
+    ToolExecutionError,
     ToolExecutionOutcome,
     ToolExecutor,
+    ToolPauseRequested,
     policy_denial_message,
 )
 
@@ -39,25 +43,14 @@ _NOT_RUN_ERROR_CODES = frozenset(
         ToolErrorCode.NEEDS_APPROVAL,
         ToolErrorCode.APPROVAL_PREVIEW_FAILED,
         ToolErrorCode.CANCELLED,
+        ToolErrorCode.CONTEXT_REFRESH_REQUIRED,
+        ToolErrorCode.CONTEXT_UNAVAILABLE,
     }
 )
 
 
 class ToolCancellationRequested(Exception):
     """The durable cancellation flag was observed before the handler completed."""
-
-
-class ToolPauseRequested(Exception):
-    """The pause authority woke an approval wait; the call was not dispatched.
-
-    Carries the read signal so the loop can end the turn interrupted without
-    auto-resolving the pending approval (A05): the approval row keeps its
-    pending resolution and the execution closes as not-executed upstream.
-    """
-
-    def __init__(self, signal) -> None:
-        super().__init__("pause requested during tool admission")
-        self.signal = signal
 
 
 @dataclass(frozen=True)
@@ -141,13 +134,31 @@ class ToolCycleExecutor:
         total: int,
         result_limit: int,
         preflight_error: tuple[ToolErrorCode, str] | None = None,
+        workspace_gate=None,
+        handler_preflight=None,
     ) -> ToolCallExecution:
         durable = durable_execution
+        guard = run_context.tool_guard
+        blocked = guard.block(call) if guard is not None else None
+        if blocked is not None:
+            preflight_error = (ToolErrorCode.PERMISSION_DENIED, blocked)
         if preflight_error is not None:
             code, message = preflight_error
             result = self.tool_executor.error_outcome(
                 call, code, message, result_limit=result_limit
             )
+            if code in {
+                ToolErrorCode.CONTEXT_REFRESH_REQUIRED,
+                ToolErrorCode.CONTEXT_UNAVAILABLE,
+                ToolErrorCode.WORKSPACE_BUSY,
+            }:
+                result = replace(
+                    result,
+                    disposition=ToolExecutionDisposition.DENIED,
+                    validation_path="project_context"
+                    if code is ToolErrorCode.CONTEXT_UNAVAILABLE
+                    else None,
+                )
             if durable is not None:
                 durable = self._coordinator(session).deny_execution_before_handler(
                     durable, now=self.wall_now(session)
@@ -159,6 +170,18 @@ class ToolCycleExecutor:
                 total=total,
                 result_limit=result_limit,
             )
+            self._observe(
+                session,
+                call,
+                ordinal=ordinal,
+                total=total,
+                phase="terminal",
+                disposition="denied",
+                outcome=result,
+                tool_execution_id=durable.tool_execution_id if durable is not None else None,
+            )
+            if guard is not None and blocked is None:
+                guard.observe(call, ok=False, envelope=result.envelope)
             return ToolCallExecution(result, durable)
         skip_approval = durable is not None
         # The durable execution id binds the live prepared item to the stable
@@ -176,8 +199,8 @@ class ToolCycleExecutor:
             tool_execution_id=execution_id,
         )
 
+        approval = None
         if durable is not None:
-            coordinator = self._coordinator(session)
             if durable.intent.policy_verdict is PolicyVerdict.DENY:
                 denied_result = self.tool_executor.error_outcome(
                     call,
@@ -185,28 +208,18 @@ class ToolCycleExecutor:
                     policy_denial_message(call.name, durable.intent.policy_reason_codes),
                     result_limit=result_limit,
                 )
-                durable = coordinator.deny_execution_before_handler(
-                    durable, now=self.wall_now(session)
-                )
-                self._observe(
-                    session,
-                    call,
-                    ordinal=ordinal,
-                    total=total,
-                    phase="terminal",
-                    disposition="denied",
-                    tool_execution_id=execution_id,
-                )
-            else:
+            elif durable.intent.requires_approval:
                 try:
-                    durable, denied_result = await self._gate_durable(
+                    approval, denied_result = await self._wait_for_durable_approval(
                         session,
                         durable,
                         call,
-                        now=self.wall_now(session),
                         result_limit=result_limit,
+                        release_workspace=workspace_gate.release_current
+                        if workspace_gate
+                        else None,
                     )
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, ToolPauseRequested):
                     self.tool_executor.cleanup_call(
                         call,
                         run_context=run_context,
@@ -215,74 +228,125 @@ class ToolCycleExecutor:
                         result_limit=result_limit,
                     )
                     raise
-                except (
-                    ApprovalDecisionError,
-                    ExecutionTransitionError,
-                    PermissionEvidenceError,
-                ):
+                except (ApprovalDecisionError, ExecutionTransitionError, PermissionEvidenceError):
                     denied_result = self._permission_denied(call, result_limit)
-                    durable = self.reload_durable(session, durable)
-                    durable = coordinator.deny_execution_before_handler(
-                        durable, now=self.wall_now(session)
-                    )
+            durable = self.reload_durable(session, durable)
+
+        def check_pause():
+            if self.pause_control is not None:
+                signal = self.pause_control.pending_signal(session.session_id)
+                if signal is not None:
+                    raise ToolPauseRequested(signal)
+
+        def admit_handler():
+            nonlocal durable, handler_admitted
+            check_pause()
+            if durable is None:
+                return
+            coordinator = self._coordinator(session)
+            durable = self.reload_durable(session, durable)
+            if approval is not None:
+                current = coordinator.get_approval(approval.approval_id)
+                if current is None:
+                    raise ApprovalDecisionError("approval disappeared before handler admission")
+                durable, _, admitted = coordinator.consume_and_mark_executing(
+                    durable, current, approved=True, now=self.wall_now(session)
+                )
+                if not admitted:
+                    raise ApprovalDecisionError("approval was not consumed")
+            else:
+                durable = coordinator.mark_executing(durable, now=self.wall_now(session))
+            coordinator.check_fault(FaultPoint.HANDLER_BEFORE_ENTER)
+            durable = coordinator.assert_handler_may_enter(durable, now=self.wall_now(session))
+            handler_admitted = True
+            self._observe(
+                session,
+                call,
+                ordinal=ordinal,
+                total=total,
+                phase="executing",
+                tool_execution_id=execution_id,
+            )
 
         try:
             if denied_result is not None:
                 result = denied_result
             else:
-                if durable is not None:
-                    coordinator = self._coordinator(session)
-                    coordinator.check_fault(FaultPoint.HANDLER_BEFORE_ENTER)
-                    durable = coordinator.assert_handler_may_enter(
-                        durable, now=self.wall_now(session)
+                async with AsyncExitStack() as stack:
+                    check_pause()
+                    if workspace_gate is not None and self.tool_executor.needs_workspace_gate(
+                        call.name
+                    ):
+                        wait = approval is not None
+                        admitted = await stack.enter_async_context(
+                            workspace_gate.try_admit(
+                                wait=wait,
+                                check_interrupt=check_pause,
+                                wait_for_interrupt=(lambda: self._wait_for_pause(session))
+                                if wait and self.pause_control is not None
+                                else None,
+                            )
+                        )
+                        if not admitted:
+                            raise ToolExecutionError(
+                                ToolErrorCode.WORKSPACE_BUSY, "工作区正在被 Workflow 使用；稍后重试"
+                            )
+                    if handler_preflight is not None and (error := handler_preflight()) is not None:
+                        raise ToolExecutionError(*error)
+                    allow_unconfined_host = (
+                        call.name in {"run_command", "bash"}
+                        and durable is not None
+                        and self._has_active_unconfined_grant(session, durable)
                     )
-                # Handler admission evidence: execution time starts here (P4.1).
-                # The durable gate proves admission; a pre-resolved approval
-                # (skip_approval) proves it for the non-durable path.
-                if durable is not None or skip_approval:
-                    handler_admitted = True
-                    self._observe(
-                        session,
+                    allow_computer_use = (
+                        durable is not None
+                        and durable.isolation is IsolationLabel.COMPUTER_USE_HOST
+                        and self._coordinator(session).has_active_computer_grant(
+                            durable, now=self.wall_now(session)
+                        )
+                    )
+                    execution = self.tool_executor.execute_with_context(
                         call,
+                        result_limit=result_limit,
+                        run_context=run_context,
                         ordinal=ordinal,
                         total=total,
-                        phase="executing",
-                        tool_execution_id=execution_id,
+                        skip_approval=skip_approval,
+                        **({"prepared_intent": durable.intent} if durable is not None else {}),
+                        **(
+                            {"admit_handler": admit_handler}
+                            if durable is not None or self.pause_control is not None
+                            else {}
+                        ),
+                        allow_unconfined_host=allow_unconfined_host,
+                        **({"allow_computer_use": True} if allow_computer_use else {}),
                     )
-                allow_unconfined_host = (
-                    call.name in {"run_command", "bash"}
-                    and durable is not None
-                    and self._has_active_unconfined_grant(session, durable)
-                )
-                allow_computer_use = (
-                    durable is not None
-                    and durable.isolation is IsolationLabel.COMPUTER_USE_HOST
-                    and self._coordinator(session).has_active_computer_grant(
-                        durable, now=self.wall_now(session)
+                    output_listener = (
+                        self.output_listener_factory(call)
+                        if self.output_listener_factory is not None
+                        else None
                     )
-                )
-                execution = self.tool_executor.execute_with_context(
-                    call,
-                    result_limit=result_limit,
-                    run_context=run_context,
-                    ordinal=ordinal,
-                    total=total,
-                    skip_approval=skip_approval,
-                    allow_unconfined_host=allow_unconfined_host,
-                    **({"allow_computer_use": True} if allow_computer_use else {}),
-                )
-                output_listener = (
-                    self.output_listener_factory(call)
-                    if self.output_listener_factory is not None
-                    else None
-                )
-                with tool_output_scope(output_listener):
-                    result = await asyncio.wait_for(
-                        self.await_with_cancellation(execution, session, durable),
-                        timeout=self.run_policy.tool_timeout_seconds,
-                    )
-                if durable is not None:
-                    self._coordinator(session).check_fault(FaultPoint.HANDLER_AFTER_RETURN)
+                    with tool_output_scope(output_listener):
+                        result = await asyncio.wait_for(
+                            self.await_with_cancellation(execution, session, durable),
+                            timeout=self.run_policy.tool_timeout_seconds,
+                        )
+                    if handler_admitted:
+                        self._coordinator(session).check_fault(FaultPoint.HANDLER_AFTER_RETURN)
+        except (asyncio.CancelledError, ToolPauseRequested):
+            self.tool_executor.cleanup_call(
+                call,
+                run_context=run_context,
+                ordinal=ordinal,
+                total=total,
+                result_limit=result_limit,
+            )
+            raise
+        except ToolExecutionError as exc:
+            result = self.tool_executor.error_outcome(
+                call, exc.code, str(exc), result_limit=result_limit
+            )
+            result = replace(result, disposition=ToolExecutionDisposition.DENIED)
         except TimeoutError:
             result = self.tool_executor.error_outcome(
                 call,
@@ -290,7 +354,7 @@ class ToolCycleExecutor:
                 "工具执行超时",
                 result_limit=result_limit,
             )
-            if durable is not None and self._unknown_after_handler_entry(call):
+            if handler_admitted and self._unknown_after_handler_entry(call):
                 handler_disposition = ToolExecutionDisposition.UNKNOWN
         except ToolCancellationRequested:
             result = self.tool_executor.error_outcome(
@@ -316,21 +380,29 @@ class ToolCycleExecutor:
             PermissionEvidenceError,
         ):
             result = self._permission_denied(call, result_limit)
-            durable = self.reload_durable(session, durable)
-            if durable is not None:
-                durable = self._coordinator(session).deny_execution_before_handler(
-                    durable, now=self.wall_now(session)
-                )
 
         if result.disposition is not None:
             handler_disposition = result.disposition
-        if durable is not None and durable.state is ToolExecutionState.EXECUTING:
-            durable = self._coordinator(session).record_handler_completed(
-                durable,
-                result,
-                now=self.wall_now(session),
-                disposition=handler_disposition,
-            )
+        if durable is not None:
+            coordinator = self._coordinator(session)
+            if not handler_admitted:
+                if (
+                    denied_result is not None
+                    or result.disposition is ToolExecutionDisposition.DENIED
+                    or result.error_code in _NOT_RUN_ERROR_CODES
+                ):
+                    durable = coordinator.deny_execution_before_handler(
+                        durable, now=self.wall_now(session)
+                    )
+                else:
+                    durable = coordinator.fail_execution_before_handler(
+                        durable, result, now=self.wall_now(session)
+                    )
+                handler_disposition = durable.disposition
+            elif durable.state is ToolExecutionState.EXECUTING:
+                durable = coordinator.record_handler_completed(
+                    durable, result, now=self.wall_now(session), disposition=handler_disposition
+                )
         if not handler_admitted and (result.ok or result.error_code is not None):
             # The executor-side gate resolved admission (P4.1): a successful
             # handler emits its admission pair; a denial goes straight to
@@ -381,6 +453,8 @@ class ToolCycleExecutor:
             total=total,
             result_limit=result_limit,
         )
+        if guard is not None:
+            guard.observe(call, ok=result.ok, envelope=result.envelope)
         return ToolCallExecution(result, durable)
 
     @staticmethod
@@ -482,36 +556,24 @@ class ToolCycleExecutor:
         """
         if self.pause_control is None:
             return await self.tool_executor.request_approval(request)
-        while True:
-            approval_task = asyncio.ensure_future(self.tool_executor.request_approval(request))
-            pause_task = asyncio.ensure_future(self.pause_control.wait_signal(session.session_id))
-            try:
-                done, _pending = await asyncio.wait(
-                    {approval_task, pause_task}, return_when=asyncio.FIRST_COMPLETED
-                )
-            except BaseException:
-                approval_task.cancel()
-                pause_task.cancel()
-                await asyncio.gather(approval_task, pause_task, return_exceptions=True)
-                raise
+        approval_task = asyncio.create_task(self.tool_executor.request_approval(request))
+        pause_task = asyncio.create_task(self._wait_for_pause(session))
+        try:
+            done, _pending = await asyncio.wait(
+                {approval_task, pause_task}, return_when=asyncio.FIRST_COMPLETED
+            )
             if approval_task in done:
-                if not pause_task.done():
-                    pause_task.cancel()
-                    await asyncio.gather(pause_task, return_exceptions=True)
                 return approval_task.result()
-            signal = None
-            try:
-                signal = self.pause_control.pending_signal(session.session_id)
-            except Exception:
-                signal = None
+            raise ToolPauseRequested(pause_task.result())
+        finally:
             approval_task.cancel()
-            await asyncio.gather(approval_task, return_exceptions=True)
-            if not pause_task.done():
-                pause_task.cancel()
-                await asyncio.gather(pause_task, return_exceptions=True)
-            if signal is not None:
-                raise ToolPauseRequested(signal)
-            # Spurious wake: re-request and keep waiting.
+            pause_task.cancel()
+            await asyncio.gather(approval_task, pause_task, return_exceptions=True)
+
+    async def _wait_for_pause(self, session: Session):
+        while (signal := self.pause_control.pending_signal(session.session_id)) is None:
+            await self.pause_control.wait_signal(session.session_id)
+        return signal
 
     async def await_with_cancellation(
         self,
@@ -521,6 +583,11 @@ class ToolCycleExecutor:
     ) -> ToolExecutionOutcome:
         task = asyncio.ensure_future(execution)
         try:
+            if durable_execution is None:
+                # Wait without a timer. Keep parent cancellation independent of whether
+                # the handler suppresses cancellation while cleaning up.
+                await asyncio.wait((task,))
+                return await task
             while True:
                 done, _pending = await asyncio.wait((task,), timeout=0.05)
                 if done:
@@ -544,107 +611,49 @@ class ToolCycleExecutor:
             return execution
         return session.durable_runtime.get_execution(execution.tool_execution_id) or execution
 
-    async def _gate_durable(
+    async def _wait_for_durable_approval(
         self,
-        session: Session,
-        execution: DurableToolExecution,
-        call: FunctionToolCall,
+        session,
+        execution,
+        call,
         *,
-        now: datetime,
-        result_limit: int,
-    ) -> tuple[DurableToolExecution, ToolExecutionOutcome | None]:
+        result_limit,
+        release_workspace,
+    ) -> tuple[DurableApproval | None, ToolExecutionOutcome | None]:
         coordinator = self._coordinator(session)
-        if execution.intent.requires_approval:
-            approval = coordinator.create_pending_approval(execution, now=now)
-            if approval.resolution is ApprovalResolution.APPROVED:
-                # A session-scoped precedent resolved the approval durably at
-                # creation; skip the interactive request and consume it.
-                execution, _approval, run_handler = coordinator.consume_and_mark_executing(
-                    execution,
-                    approval,
-                    approved=True,
-                    now=self.wall_now(session),
-                )
-                if not run_handler:
-                    raise ApprovalDecisionError("session-scoped approval was not consumed")
-                return execution, None
-            self._observe(
-                session,
-                call,
-                ordinal=0,
-                total=0,
-                phase="awaiting_approval",
-                tool_execution_id=execution.tool_execution_id,
-            )
-            registered = self.tool_executor.tool_set.tools.get(call.name)
-            request = ToolApprovalRequest(
-                call_id=call.id,
-                effect=(
-                    registered.execution_policy.effect
-                    if registered is not None
-                    else ToolEffect.NONE
-                ),
-                preview=execution.intent.preview,
-                reason_codes=execution.intent.policy_reason_codes,
-                approval_id=approval.approval_id,
-            )
-            decision = await self._wait_approval(session, request)
-            approved = bool(decision is not None and decision.approved)
-            current_approval = coordinator.get_approval(approval.approval_id)
-            if (
-                current_approval is not None
-                and current_approval.resolution is not ApprovalResolution.PENDING
-            ):
-                current_execution = coordinator.get_execution(execution.tool_execution_id)
-                if current_execution is None:
-                    raise ApprovalDecisionError("approval execution is missing")
-                if approved:
-                    if (
-                        current_approval.resolution is not ApprovalResolution.APPROVED
-                        or current_approval.consumed_at is None
-                        or current_execution.state is not ToolExecutionState.EXECUTING
-                    ):
-                        raise ApprovalDecisionError(
-                            "live approval decision conflicts with durable state"
-                        )
-                    return current_execution, None
-                if (
-                    current_approval.resolution is not ApprovalResolution.DENIED
-                    or current_execution.state is not ToolExecutionState.CLOSED
-                    or current_execution.disposition is not ToolExecutionDisposition.DENIED
-                ):
-                    raise ApprovalDecisionError(
-                        "live approval decision conflicts with durable state"
-                    )
-                denied = self.tool_executor.error_outcome(
-                    call,
-                    ToolErrorCode.APPROVAL_REJECTED,
-                    "工具操作未获批准",
-                    result_limit=result_limit,
-                )
-                return current_execution, denied
-            execution, _approval, run_handler = coordinator.consume_and_mark_executing(
-                execution,
-                approval,
-                approved=approved,
-                now=self.wall_now(session),
-            )
-            if run_handler:
-                return execution, None
-            denied = self.tool_executor.error_outcome(
-                call,
-                ToolErrorCode.NEEDS_APPROVAL
-                if decision is None
-                else ToolErrorCode.APPROVAL_REJECTED,
-                (
-                    "工具需要审批，但当前没有可用的审批通道；请在交互式会话中重新发起并确认"
-                    if decision is None
-                    else "工具操作未获批准"
-                ),
-                result_limit=result_limit,
-            )
-            return execution, denied
-        return coordinator.mark_executing(execution, now=now), None
+        approval = coordinator.create_pending_approval(execution, now=self.wall_now(session))
+        if approval.resolution is ApprovalResolution.APPROVED:
+            return approval, None
+        self._observe(
+            session,
+            call,
+            ordinal=0,
+            total=0,
+            phase="awaiting_approval",
+            tool_execution_id=execution.tool_execution_id,
+        )
+        registered = self.tool_executor.tool_set.tools.get(call.name)
+        request = ToolApprovalRequest(
+            call_id=call.id,
+            effect=registered.execution_policy.effect if registered else ToolEffect.NONE,
+            preview=execution.intent.preview,
+            reason_codes=execution.intent.policy_reason_codes,
+            approval_id=approval.approval_id,
+        )
+        if release_workspace is not None:
+            await release_workspace()
+        decision = await self._wait_approval(session, request)
+        if decision is not None and decision.approved:
+            return approval, None
+        denied = self.tool_executor.error_outcome(
+            call,
+            ToolErrorCode.NEEDS_APPROVAL if decision is None else ToolErrorCode.APPROVAL_REJECTED,
+            "工具需要审批，请在交互式会话中重新发起并确认"
+            if decision is None
+            else "工具操作未获批准",
+            result_limit=result_limit,
+        )
+        return None, denied
 
     def _has_active_unconfined_grant(
         self, session: Session, execution: DurableToolExecution

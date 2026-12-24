@@ -12,6 +12,7 @@ from datetime import datetime
 
 from morrow.adapters.state.transaction import SqliteJournalBackend
 from morrow.core.runtime_control import (
+    RUNTIME_CONTROL_MAX_PENDING,
     RUNTIME_CONTROL_TEXT_MAX_CHARS,
     RuntimeControlError,
     RuntimeControlErrorCode,
@@ -84,12 +85,17 @@ class SqliteNodeSteerJournal:
                 if (
                     existing["workflow_run_id"] == workflow_run_id
                     and existing["node_run_id"] == node_run_id
+                    and existing["graph_revision_id"] == graph_revision_id
                     and existing["text"] == text
                 ):
                     return existing
                 raise RuntimeControlError(
                     RuntimeControlErrorCode.CONFLICT,
                     "node steer command id conflicts with an existing entry",
+                )
+            if len(self.pending_batch(workspace_id, session_id)) >= RUNTIME_CONTROL_MAX_PENDING:
+                raise RuntimeControlError(
+                    RuntimeControlErrorCode.QUEUE_FULL, "node steering queue is full"
                 )
             self._backend.executor().execute(
                 f"INSERT INTO workflow_node_steers({_COLUMNS}) "
@@ -124,14 +130,40 @@ class SqliteNodeSteerJournal:
         )
         return _entry_from_row(row) if row is not None else None
 
-    def peek_pending(self, workspace_id: str, session_id: str) -> dict | None:
-        row = self._backend.read_one(
+    def pending_batch(
+        self,
+        workspace_id: str,
+        session_id: str,
+        *,
+        workflow_run_id: str | None = None,
+        node_run_id: str | None = None,
+        graph_revision_id: str | None = None,
+        limit: int = RUNTIME_CONTROL_MAX_PENDING,
+    ) -> tuple[dict, ...]:
+        clauses = ["workspace_id = ?", "session_id = ?", "status = 'pending'"]
+        params: list[object] = [workspace_id, session_id]
+        if workflow_run_id is not None:
+            clauses.append("workflow_run_id = ?")
+            params.append(workflow_run_id)
+        if node_run_id is not None:
+            clauses.append("node_run_id = ?")
+            params.append(node_run_id)
+        if graph_revision_id is not None:
+            clauses.append("graph_revision_id = ?")
+            params.append(graph_revision_id)
+        # The journal is append-only for a given node. SQLite insertion order
+        # breaks ties independently of client-selected opaque command IDs.
+        rows = self._backend.read_all(
             f"SELECT {_COLUMNS} FROM workflow_node_steers "
-            "WHERE workspace_id = ? AND session_id = ? AND status = 'pending' "
-            "ORDER BY created_at_unix ASC, client_message_id ASC LIMIT 1",
-            (workspace_id, session_id),
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY rowid LIMIT ?",
+            (*params, limit),
         )
-        return _entry_from_row(row) if row is not None else None
+        return tuple(_entry_from_row(row) for row in rows)
+
+    def peek_pending(self, workspace_id, session_id, **scope):
+        batch = self.pending_batch(workspace_id, session_id, limit=1, **scope)
+        return batch[0] if batch else None
 
     def consume(
         self,
@@ -140,32 +172,77 @@ class SqliteNodeSteerJournal:
         client_message_id: str,
         *,
         consumed_at: datetime,
+        workflow_run_id: str | None = None,
+        node_run_id: str | None = None,
+        graph_revision_id: str | None = None,
     ) -> dict | None:
-        """At-most-once flip: only a pending row moves to consumed."""
+        """At-most-once flip: only a matching pending row moves to consumed."""
 
         def work() -> dict | None:
             current = self.get(workspace_id, session_id, client_message_id)
             if current is None or current["status"] != "pending":
                 return None
-            self._backend.executor().execute(
+            if workflow_run_id is not None and current["workflow_run_id"] != workflow_run_id:
+                return None
+            if node_run_id is not None and current["node_run_id"] != node_run_id:
+                return None
+            if graph_revision_id is not None and current["graph_revision_id"] != graph_revision_id:
+                return None
+            clauses = [
+                "workspace_id = ?",
+                "session_id = ?",
+                "client_message_id = ?",
+                "status = 'pending'",
+            ]
+            params: list[object] = [_unix(consumed_at), workspace_id, session_id, client_message_id]
+            if workflow_run_id is not None:
+                clauses.append("workflow_run_id = ?")
+                params.append(workflow_run_id)
+            if node_run_id is not None:
+                clauses.append("node_run_id = ?")
+                params.append(node_run_id)
+            if graph_revision_id is not None:
+                clauses.append("graph_revision_id = ?")
+                params.append(graph_revision_id)
+            rows = self._backend.executor().execute(
                 "UPDATE workflow_node_steers SET status = 'consumed', consumed_at_unix = ? "
-                "WHERE workspace_id = ? AND session_id = ? AND client_message_id = ? "
-                "AND status = 'pending'",
-                (_unix(consumed_at), workspace_id, session_id, client_message_id),
+                f"WHERE {' AND '.join(clauses)} RETURNING client_message_id",
+                tuple(params),
             )
+            if not rows:
+                return None
             return self.get(workspace_id, session_id, client_message_id)
 
         return self._backend.transact(work)
 
-    def expire_pending(self, workspace_id: str, session_id: str) -> int:
-        """Expire leftovers when the target node completes (P6.4)."""
+    def expire_pending(
+        self,
+        workspace_id: str,
+        session_id: str,
+        *,
+        workflow_run_id: str | None = None,
+        node_run_id: str | None = None,
+        graph_revision_id: str | None = None,
+    ) -> int:
+        """Expire leftovers when the target node reaches a terminal state (P6.4)."""
 
         def work() -> int:
-            cursor = self._backend.executor().execute(
+            clauses = ["workspace_id = ?", "session_id = ?", "status = 'pending'"]
+            params: list[object] = [workspace_id, session_id]
+            if workflow_run_id is not None:
+                clauses.append("workflow_run_id = ?")
+                params.append(workflow_run_id)
+            if node_run_id is not None:
+                clauses.append("node_run_id = ?")
+                params.append(node_run_id)
+            if graph_revision_id is not None:
+                clauses.append("graph_revision_id = ?")
+                params.append(graph_revision_id)
+            rows = self._backend.executor().execute(
                 "UPDATE workflow_node_steers SET status = 'expired' "
-                "WHERE workspace_id = ? AND session_id = ? AND status = 'pending'",
-                (workspace_id, session_id),
+                f"WHERE {' AND '.join(clauses)} RETURNING client_message_id",
+                tuple(params),
             )
-            return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+            return len(rows)
 
         return self._backend.transact(work)

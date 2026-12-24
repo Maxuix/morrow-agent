@@ -30,6 +30,14 @@ export function InspectorTabBar({ tabs, activeTab, onActivate, onClose, onAdd }:
     else tabRefs.current.get(target)?.focus()
   }, [tabs])
 
+  useEffect(() => {
+    if (activeTab === null) return
+    const tab = tabRefs.current.get(activeTab)
+    if (tab && typeof tab.scrollIntoView === 'function') {
+      tab.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
+  }, [activeTab, tabs])
+
   const close = (kind: InspectorKind) => {
     const index = tabs.indexOf(kind)
     if (index < 0) return
@@ -71,6 +79,7 @@ export function InspectorTabBar({ tabs, activeTab, onActivate, onClose, onAdd }:
           return (
             <div key={kind} role="tab" id={inspectorTabId(kind)} aria-label={meta.label}
               aria-selected={selected} aria-controls={inspectorPanelId(kind)}
+              data-active={selected ? 'true' : undefined}
               tabIndex={selected ? 0 : -1} className="inspector-tab"
               ref={element => {
                 if (element) tabRefs.current.set(kind, element)
@@ -79,6 +88,7 @@ export function InspectorTabBar({ tabs, activeTab, onActivate, onClose, onAdd }:
               onClick={() => onActivate(kind)}>
               <span className="inspector-tab-label">{meta.label}</span>
               <button type="button" className="inspector-tab-close" aria-label={`关闭${meta.label}`}
+                title={`关闭${meta.label}（Delete）`}
                 onClick={event => { event.stopPropagation(); close(kind) }}>
                 <IconClose />
               </button>
@@ -87,7 +97,7 @@ export function InspectorTabBar({ tabs, activeTab, onActivate, onClose, onAdd }:
         })}
       </div>
       <div ref={addRef} className="inspector-add-anchor">
-        <InspectorAddMenu openKinds={tabs} onSelect={onAdd} />
+        <InspectorAddMenu openKinds={tabs} activeKind={activeTab} onSelect={onAdd} onClose={onClose} />
       </div>
     </div>
   )

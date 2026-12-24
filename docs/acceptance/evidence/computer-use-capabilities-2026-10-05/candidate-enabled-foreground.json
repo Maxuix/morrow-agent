@@ -1,5 +1,0 @@
-{
-  "status": "failed",
-  "reason": "controller_campaign_failed",
-  "exception_type": "TimeoutError"
-}

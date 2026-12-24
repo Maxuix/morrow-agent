@@ -54,4 +54,33 @@ describe('installInspectorShortcut', () => {
     expect(store.getState().visible).toBe(false)
     input.remove()
   })
+
+  it('does not toggle or intercept keys when inactive or exclusive modal is open (M08-03)', () => {
+    const store = new InspectorStore()
+    let active = false
+    const detach = installInspectorShortcut(store, 'other', () => active)
+
+    const bgEvent = new KeyboardEvent('keydown', { code: 'KeyB', ctrlKey: true, altKey: true, bubbles: true, cancelable: true })
+    window.dispatchEvent(bgEvent)
+    expect(store.getState().visible).toBe(false)
+    expect(bgEvent.defaultPrevented).toBe(false)
+
+    // Process / 229 IME fallback ignored
+    active = true
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyB', ctrlKey: true, altKey: true, key: 'Process', bubbles: true }))
+    expect(store.getState().visible).toBe(false)
+    detach()
+
+    // Exclusive modal blocks default handler
+    const dialog = document.createElement('dialog')
+    dialog.setAttribute('open', '')
+    document.body.appendChild(dialog)
+    const detachDefault = installInspectorShortcut(store, 'other')
+    const modalEvent = new KeyboardEvent('keydown', { code: 'KeyB', ctrlKey: true, altKey: true, bubbles: true, cancelable: true })
+    window.dispatchEvent(modalEvent)
+    expect(store.getState().visible).toBe(false)
+    expect(modalEvent.defaultPrevented).toBe(false)
+    detachDefault()
+    dialog.remove()
+  })
 })

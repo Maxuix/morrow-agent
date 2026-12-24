@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import type { GraphLayout } from './lib/graph'
-import { WorkflowGraphCanvas } from './WorkflowGraphCanvas'
+import { WorkflowCanvas } from './workflow/WorkflowCanvas'
 
 /**
  * Run-state rendering of a multi-node run on the shared canvas. The layout
@@ -9,18 +9,21 @@ import { WorkflowGraphCanvas } from './WorkflowGraphCanvas'
  */
 export function RunGraph({
   layout,
+  selectedNodeId,
   onSelectNode,
 }: {
   layout: GraphLayout
+  selectedNodeId?: string | null
   onSelectNode: (nodeId: string) => void
 }) {
   const nodes = useMemo(() => layout.nodes, [layout])
   const edges = useMemo(() => layout.edges, [layout])
 
   return (
-    <WorkflowGraphCanvas
+    <WorkflowCanvas mode="run"
       nodes={nodes}
       edges={edges}
+      selectedNodeId={selectedNodeId}
       onSelectNode={onSelectNode}
       ariaLabel="运行流程图"
     />

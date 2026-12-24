@@ -15,11 +15,13 @@ broadcast is repaired by replaying the events through the shared
 """
 
 from collections import OrderedDict
+from collections.abc import Callable
 
 from morrow.application.workflows.observation import stage_payload
 from morrow.core.models import utc_now
 
 ROOT_CACHE = 32
+TERMINAL_PLANNING_OPS = 256
 
 _PLANNING_TERMINAL_STATES = {
     "succeeded": "succeeded",
@@ -81,8 +83,8 @@ class PlanningActivityReducer:
     The live bridge and the cold-start recovery replay share this reducer so a
     restart rebuilds exactly the same items from the durable planning events —
     no second state machine (D10/D14). Attempts opened without an independent
-    terminal fact close as ``unknown`` so a paused or crashed planning request
-    never runs as a ghost timer (A11).
+    terminal fact close as ``unknown`` so a crashed planning request never runs
+    as a ghost timer (A11).
 
     Stage contract (additive, lane B coordination):
 
@@ -95,13 +97,7 @@ class PlanningActivityReducer:
       independent end-evidence for the attempt; other layers (candidate
       validation, planning operation) own no wait item and are ignored — the
       operation layer closes through ``operation_terminal``;
-    - ``planning_pause`` parks the attempt as non-terminal ``unknown``
-      ("已暂停", ended_at stays None → no ghost timer) without burning the
-      terminal state, so the resume path can reopen the same activity id;
-    - ``planning_resume`` reopens a parked attempt as ``running`` (later
-      ``awaiting_model`` notifications with the same id are stale-revision
-      drops by design — the resume carries the fresh wait start);
-    - ``operation_terminal`` closes open **and** parked attempts.
+    - ``operation_terminal`` closes open attempts.
     """
 
     _MODEL_OUTCOME_STATES = {
@@ -111,12 +107,13 @@ class PlanningActivityReducer:
         "cancelled": "cancelled",
     }
 
-    def __init__(self, workspace_id: str) -> None:
+    def __init__(self, workspace_id: str, *, terminal_limit: int = TERMINAL_PLANNING_OPS) -> None:
         self.workspace_id = workspace_id
+        self._terminal_limit = terminal_limit
         self.open_attempts: dict[str, dict[int, str]] = {}
-        self.paused_attempts: dict[str, dict[int, str]] = {}
         self.op_sessions: dict[str, str | None] = {}
         self._revisions: dict[str, dict[int, int]] = {}
+        self._terminal_ops: OrderedDict[str, None] = OrderedDict()
 
     # --- revision bookkeeping: one monotonic counter per attempt item ---
 
@@ -125,29 +122,53 @@ class PlanningActivityReducer:
         revisions[attempt] = revisions.get(attempt, 0) + 1
         return revisions[attempt]
 
-    def apply(self, payload: dict) -> list[dict]:
+    def _remember_session(self, operation_id: str, session_id: object) -> str | None:
+        if isinstance(session_id, str) and session_id:
+            self.op_sessions[operation_id] = session_id
+            return session_id
+        return self.op_sessions.get(operation_id)
+
+    def _record_terminal(self, operation_id: str) -> None:
+        self._terminal_ops[operation_id] = None
+        self._terminal_ops.move_to_end(operation_id)
+        while len(self._terminal_ops) > self._terminal_limit:
+            self._terminal_ops.popitem(last=False)
+
+    def apply(
+        self,
+        payload: dict,
+        *,
+        has_prior_terminal: Callable[[str], bool] | None = None,
+    ) -> list[dict]:
         operation_id = payload.get("operation_id")
         stage = payload.get("stage")
         if not isinstance(operation_id, str) or not operation_id:
+            return []
+        if operation_id in self._terminal_ops:
+            self._terminal_ops.move_to_end(operation_id)
+            return []
+        if (
+            stage == "awaiting_model"
+            and operation_id not in self._revisions
+            and has_prior_terminal is not None
+            and has_prior_terminal(operation_id)
+        ):
+            self._record_terminal(operation_id)
             return []
         attempt = payload.get("attempt")
         if not isinstance(attempt, int) or attempt < 1:
             attempt = 1
         session_id = payload.get("session_id")
-        if isinstance(session_id, str) and session_id:
-            self.op_sessions[operation_id] = session_id
         if stage == "awaiting_model":
+            resolved_session = self._remember_session(operation_id, session_id)
             started = payload.get("started_at")
             if not isinstance(started, str) or not started:
                 started = utc_now().isoformat()
-            # A re-notification (e.g. after a resume) refreshes the wait start
-            # and bumps the revision instead of regressing the item.
-            self.paused_attempts.get(operation_id, {}).pop(attempt, None)
             self.open_attempts.setdefault(operation_id, {})[attempt] = started
             return [
                 planning_item(
                     self.workspace_id,
-                    session_id,
+                    resolved_session,
                     operation_id,
                     attempt,
                     started=started,
@@ -164,6 +185,7 @@ class PlanningActivityReducer:
                 state=self._MODEL_OUTCOME_STATES.get(payload.get("status"), "failed"),
                 ended_at=payload.get("ended_at"),
                 title="任务规划已结束",
+                session_id=session_id,
             )
         if stage == "request_outcome":
             # Only the model-request layer owns the wait item; validation and
@@ -176,61 +198,12 @@ class PlanningActivityReducer:
                 state=self._MODEL_OUTCOME_STATES.get(payload.get("outcome"), "failed"),
                 ended_at=payload.get("ended_at"),
                 title="任务规划已结束",
+                session_id=session_id,
             )
-        if stage == "planning_pause":
-            open_attempts = self.open_attempts.get(operation_id) or {}
-            started = open_attempts.pop(attempt, None)
-            if started is None:
-                return []
-            if not open_attempts:
-                self.open_attempts.pop(operation_id, None)
-            self.paused_attempts.setdefault(operation_id, {})[attempt] = started
-            # Non-terminal unknown: the operation may resume, and the item
-            # must not run as a ghost timer while parked.
-            return [
-                planning_item(
-                    self.workspace_id,
-                    self.op_sessions.get(operation_id),
-                    operation_id,
-                    attempt,
-                    started=started,
-                    state="unknown",
-                    revision=self._next_revision(operation_id, attempt),
-                    ended_at=None,
-                    title="任务规划已暂停",
-                )
-            ]
-        if stage == "planning_resume":
-            paused = self.paused_attempts.get(operation_id) or {}
-            started = paused.pop(attempt, None)
-            if not paused:
-                self.paused_attempts.pop(operation_id, None)
-            resume_started = payload.get("started_at")
-            if not isinstance(resume_started, str) or not resume_started:
-                resume_started = started or utc_now().isoformat()
-            self.open_attempts.setdefault(operation_id, {})[attempt] = resume_started
-            return [
-                planning_item(
-                    self.workspace_id,
-                    self.op_sessions.get(operation_id),
-                    operation_id,
-                    attempt,
-                    started=resume_started,
-                    state="running",
-                    revision=self._next_revision(operation_id, attempt),
-                    ended_at=None,
-                    title="等待模型响应 · 任务规划",
-                )
-            ]
         if stage == "operation_terminal":
             state = _PLANNING_TERMINAL_STATES.get(payload.get("status"), "failed")
             items: list[dict] = []
-            for attempt_ordinal in sorted(
-                {
-                    **self.open_attempts.get(operation_id, {}),
-                    **self.paused_attempts.get(operation_id, {}),
-                }
-            ):
+            for attempt_ordinal in sorted(self.open_attempts.get(operation_id, {})):
                 items.extend(
                     self._close(
                         operation_id,
@@ -238,19 +211,18 @@ class PlanningActivityReducer:
                         state=state,
                         ended_at=payload.get("ended_at"),
                         title="任务规划已结束",
+                        session_id=session_id,
                     )
                 )
             self.open_attempts.pop(operation_id, None)
-            self.paused_attempts.pop(operation_id, None)
+            self.op_sessions.pop(operation_id, None)
+            self._revisions.pop(operation_id, None)
+            self._record_terminal(operation_id)
             return items
         return []
 
     def close_open_without_evidence(self) -> list[dict]:
-        """Close every still-open attempt as ``unknown`` (no terminal fact).
-
-        Parked attempts are already non-terminal ``unknown``; only genuinely
-        open (running) attempts need the evidence-free close.
-        """
+        """Close every still-open attempt as ``unknown`` (no terminal fact)."""
 
         items: list[dict] = []
         for operation_id, attempts in list(self.open_attempts.items()):
@@ -275,16 +247,15 @@ class PlanningActivityReducer:
         state,
         ended_at,
         title,
+        session_id=None,
     ) -> list[dict]:
         open_attempts = self.open_attempts.get(operation_id) or {}
-        paused = self.paused_attempts.get(operation_id) or {}
-        started = open_attempts.pop(attempt, None) or paused.pop(attempt, None)
+        started = open_attempts.pop(attempt, None)
         if started is None:
             return []
         if not open_attempts:
             self.open_attempts.pop(operation_id, None)
-        if not paused:
-            self.paused_attempts.pop(operation_id, None)
+        resolved_session = self._remember_session(operation_id, session_id)
         if state == "unknown":
             ended_at = None
         elif not isinstance(ended_at, str) or not ended_at:
@@ -292,7 +263,7 @@ class PlanningActivityReducer:
         return [
             planning_item(
                 self.workspace_id,
-                self.op_sessions.get(operation_id),
+                resolved_session,
                 operation_id,
                 attempt,
                 started=started,
@@ -317,19 +288,15 @@ def replay_planning_items(
     """
 
     try:
-        reducer = PlanningActivityReducer(workspace_id)
-        planning = journal.workflows.planning
+        # Keep the complete histories of recent operations so a page boundary
+        # cannot drop a terminal fact or reset an activity's revision.
+        limit = limit_pages * 100
+        reducer = PlanningActivityReducer(workspace_id, terminal_limit=limit)
         items: list[dict] = []
-        after = 0
-        for _page in range(limit_pages):
-            events = planning.events(workspace_id, session_id, after=after, limit=100)
-            if not events:
-                break
-            for event in events:
-                after = event.pop("sequence", after)
-                items.extend(reducer.apply(event))
-            if len(events) < 100:
-                break
+        for event in journal.workflows.planning.replay_events(
+            workspace_id, session_id, limit=limit
+        ):
+            items.extend(reducer.apply(event))
         items.extend(reducer.close_open_without_evidence())
         return items
     except Exception:
@@ -421,7 +388,7 @@ class WorkflowStreamBridge:
                 "workflow_run_id": workflow_run_id,
                 "node_run_id": node_run_id,
                 "node_id": node_id,
-                "agent_run_id": agent_run_id,
+                "agent_run_id": resolved_agent_run,
                 "session_id": session_id,
                 **stage,
                 "ts": event.timestamp.isoformat() if event.timestamp is not None else None,
@@ -473,9 +440,12 @@ class WorkflowStreamBridge:
             from morrow.core.models import utc_now
 
             now = utc_now().isoformat()
+            raw_node = str(identity.get("node_run_id") or "node")
+            safe_node = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in raw_node)
+            activity_id = f"act_control_{safe_node}_steer_expired"[:128]
             item = {
                 "schema_version": 1,
-                "activity_id": f"act_control_{identity.get('node_run_id')}_{now}",
+                "activity_id": activity_id,
                 "revision": 1,
                 "kind": "control",
                 "state": "succeeded",
@@ -526,27 +496,37 @@ class WorkflowStreamBridge:
         except Exception:
             return
 
-    def planning_event(self, workspace_id: str, session_id: str, payload: dict) -> None:
+    def planning_event(
+        self, workspace_id: str, session_id: str, payload: dict, sequence: int
+    ) -> None:
         """Project one durable planning event after its transaction commits.
 
-        ``planning_journal.event`` writes the durable event row inside the
-        caller's transaction and then calls this listener synchronously. The
-        projection itself is deferred via ``after_commit``: a rolled-back
-        planning fact never reaches the streams (P07.3), and a crash between
-        commit and projection is repaired by replaying the durable events.
+        ``planning_journal.event`` queues delivery after the outer commit
+        (P07.3), so ``after_commit`` below runs immediately on that path.
+        It also defers direct calls made in a transaction. A lost notification
+        can be recovered by replaying durable events.
         """
 
         try:
             self.journal.after_commit(
-                lambda: self._apply_planning_payload(workspace_id, session_id, payload)
+                lambda: self._apply_planning_payload(workspace_id, session_id, payload, sequence)
             )
         except Exception:
             # Projection is best-effort: never aborts planning.
             return
 
-    def _apply_planning_payload(self, workspace_id: str, session_id: str, payload: dict) -> None:
+    def _apply_planning_payload(
+        self, workspace_id: str, session_id: str, payload: dict, sequence: int
+    ) -> None:
         try:
-            for item in self._planning_reducer.apply(payload):
+            planning = self.journal.workflows.planning
+            items = self._planning_reducer.apply(
+                payload,
+                has_prior_terminal=lambda operation_id: planning.has_terminal_event_before(
+                    workspace_id, session_id, operation_id, sequence
+                ),
+            )
+            for item in items:
                 self.chat.streams.activity_upsert(session_id, item)
         except Exception:
             return
@@ -562,7 +542,7 @@ class WorkflowStreamBridge:
             if run is not None
             else None
         )
-        root = root_task.session_id if root_task is not None else None
+        root = (run.origin_session_id or root_task.session_id) if root_task is not None else None
         if root is not None:
             self._roots[workflow_run_id] = root
             while len(self._roots) > ROOT_CACHE:

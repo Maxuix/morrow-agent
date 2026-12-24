@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -138,6 +139,11 @@ def capture_referenced_skills(
         except (OSError, ValueError, PackageTreeError) as exc:
             raise SkillBackupError("referenced Skill package is missing or drifted") from exc
         if (
+            version.effective_trust.value not in {"generated", "imported"}
+            or version.effective_trust.value != version.source_kind.value
+        ):
+            raise SkillBackupError("referenced Skill has invalid effective_trust")
+        if (
             envelope.get("version_id") != version.version_id
             or envelope.get("skill_id") != version.skill_id
             or envelope.get("source_kind") != version.source_kind.value
@@ -211,10 +217,7 @@ def verify_skill_capture(
                 or envelope.get("skill_id") != item.skill_id
                 or envelope.get("source_kind") != item.source_kind
                 or envelope.get("scope_id") != item.scope_id
-                or (
-                    item.effective_trust != "unknown"
-                    and envelope.get("effective_trust") != item.effective_trust
-                )
+                or envelope.get("effective_trust") != item.effective_trust
             ):
                 issues.append("skill_package_changed")
             expected = set(item.file_paths)
@@ -262,8 +265,16 @@ def _write_bytes(path: Path, content: bytes, *, executable: bool = False) -> Non
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if path.exists() and path.is_symlink():
         raise SkillBackupError("backup destination contains a symlink")
-    path.write_bytes(content)
-    os.chmod(path, 0o700 if executable else 0o600)
+    descriptor, tmp_name = tempfile.mkstemp(prefix=".skill-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content)
+            os.fchmod(handle.fileno(), 0o700 if executable else 0o600)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
 
 
 def _file_entry(root: Path, path: Path, kind: BackupFileKind) -> BackupFileEntry:

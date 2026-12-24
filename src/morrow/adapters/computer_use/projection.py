@@ -10,6 +10,7 @@ from typing import Any
 
 from morrow.adapters.computer_use.census import bounds_geometry
 from morrow.adapters.computer_use.registry import TrustedDesktopRegistry, WindowGeometry
+from morrow.core.computer_actions import ActionOutcome
 from morrow.core.computer_use import (
     MAX_AX_DEPTH,
     MAX_AX_ELEMENTS,
@@ -18,7 +19,6 @@ from morrow.core.computer_use import (
     MAX_IMAGE_LONG_EDGE_PX,
     MAX_IMAGE_PIXELS,
     MAX_TEXT_CHARS,
-    ActionOutcome,
     AxElement,
     ComputerUseContractError,
     ComputerUseDelivery,

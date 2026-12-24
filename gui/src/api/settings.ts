@@ -1,11 +1,16 @@
-import type { ModelRefWire } from './types'
+import type { CredentialStatus, ModelRefWire } from './types'
+export interface CredentialStoreInfo {
+  backend: 'file' | 'keyring' | null
+  env_override: boolean
+}
 export interface ProviderSettingsView {
   revision: number
   active_model: ModelRefWire | null
+  credential_store?: CredentialStoreInfo
   adapters: {adapter_id: string; discovery: boolean; reasoning_efforts?: string[]}[]
   presets: {preset_id: string; provider_id: string; adapter: string; base_url: string; model_id: string; api_model_id: string}[]
-  providers: {provider_id: string; adapter: string; base_url: string; credential_configured: boolean
-    last_test: {ok: boolean; message: string | null} | null
+  providers: {provider_id: string; adapter: string; base_url: string; credential_status: CredentialStatus
+    last_test: {ok: boolean; model_id?: string | null; error_code?: string | null; message: string | null; tested_at?: string} | null
     models: {model_id: string; api_model_id: string; capabilities: Record<string, unknown> | null; effective_capabilities?: {reasoning_efforts: string[]; input_types: string[]; tool_protocol: string}}[]}[]
 }
 export interface ChatSettings {
@@ -32,6 +37,7 @@ export interface ChatPermissionsView {
     permission: {access_scope: string; approval_mode: string; process_isolation: string; workspace_read_only: boolean; grant_id: string | null} | null} | null
   grants: {computer_use?: ComputerPermissionSummary; grant_id: string; row_version: number; capabilities: string[]; expires_at: string; status: 'active' | 'revoked' | 'expired'}[]
   next_grant_cursor: string | null
+  scope_authority?: {approval_id: string; revision: number; active: boolean}
   session_scopes: {items: {scope: string; revision: number; approval_id: string}[]; next_cursor: string | null}
 }
 
@@ -85,8 +91,8 @@ export interface ComputerWindowSelection {
 
 export interface ComputerPermissionSummary {
   apps: string[]
-  window_scope: 'selected_windows' | 'legacy_app_windows'
-  window_count: number | null
+  window_scope: 'selected_windows'
+  window_count: number
   operations: ('observe' | 'action')[]
   delivery: 'foreground' | 'background'
   image_share: 'none' | 'controlled_window'

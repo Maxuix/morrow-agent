@@ -37,12 +37,12 @@ from morrow.adapters.computer_use.projection import (
     reported_window_geometry,
 )
 from morrow.adapters.computer_use.registry import TrustedDesktopRegistry, WindowGeometry
+from morrow.core.computer_actions import ActionOutcome
 from morrow.core.computer_admission import AdmittedDiscover, AdmittedExecute, AdmittedObserve
 from morrow.core.computer_use import (
     MAX_AX_DEPTH,
     MAX_DISCOVERED_TARGETS,
     MAX_IMAGE_LONG_EDGE_PX,
-    ActionOutcome,
     CloseRunSessionRequest,
     ComputerUseAppIdentity,
     ComputerUseContractError,

@@ -51,6 +51,10 @@ function statusText(row: PreferenceRow): string {
   return `未知状态 ${status}`
 }
 
+function normalizeStatement(value: string): string {
+  return value.split(/\s+/u).filter(Boolean).join(' ').toLocaleLowerCase()
+}
+
 /** Rows default to workspace order, then global; a row never re-sorts on toggle. */
 export function PreferenceList({
   client,
@@ -90,10 +94,35 @@ export function PreferenceList({
   useLeaveGuard(registerGuard, editorDirty, promptLeave)
 
   const allRows = useMemo(() => collectRows(documents), [documents])
+  const liveRows = useMemo(() => allRows.filter(row => (row.status ?? 'active') !== 'deleted'), [allRows])
   const visible = useMemo(() => filterRows(allRows, query, source, status), [allRows, query, source, status])
   const counts = rowCounts(visible)
   const failed = (['workspace', 'global'] as const).filter(scope => documents[scope].status === 'error')
   const loading = (['workspace', 'global'] as const).every(scope => documents[scope].status === 'loading')
+  const hasFilter = query !== '' || source !== 'all' || status !== 'all'
+  const trimmedQuery = query.trim().toLocaleLowerCase()
+
+  const workspaceActiveNorms = useMemo(
+    () => new Set(
+      liveRows
+        .filter(row => row.scope === 'workspace' && (row.status ?? 'active') === 'active')
+        .map(row => normalizeStatement(row.statement)),
+    ),
+    [liveRows],
+  )
+  const globalActiveNorms = useMemo(
+    () => new Set(
+      liveRows
+        .filter(row => row.scope === 'global' && (row.status ?? 'active') === 'active')
+        .map(row => normalizeStatement(row.statement)),
+    ),
+    [liveRows],
+  )
+  const hasBothActiveScopes = workspaceActiveNorms.size > 0 && globalActiveNorms.size > 0
+  const hasDirectOverride = useMemo(
+    () => [...globalActiveNorms].some(norm => workspaceActiveNorms.has(norm)),
+    [globalActiveNorms, workspaceActiveNorms],
+  )
 
   const closeEditor = () => {
     setEditor(null)
@@ -160,56 +189,60 @@ export function PreferenceList({
     <section className="pp-prefs" aria-label="行为偏好">
       <header className="pp-card-head">
         <h2 className="pp-card-title">行为偏好</h2>
-        <button
-          type="button"
-          className="pp-button pp-primary"
-          disabled={!connected}
-          onClick={() => openEditor('add', source === 'global' ? 'global' : 'workspace')}
-        >
-          ＋ 新增偏好
-        </button>
+        {liveRows.length > 0 && (
+          <button
+            type="button"
+            className="pp-button pp-primary"
+            disabled={!connected}
+            onClick={() => openEditor('add', source === 'global' ? 'global' : 'workspace')}
+          >
+            ＋ 新增偏好
+          </button>
+        )}
       </header>
 
-      <div className="pp-toolbar">
-        <label className="pp-field pp-grow">
-          <span className="pp-field-title">搜索规则</span>
-          <input
-            className="pp-input"
-            aria-label="搜索规则"
-            placeholder="按正文或 ID 搜索"
-            value={query}
-            onChange={event => setQuery(event.target.value)}
-          />
-        </label>
-        <div className="pp-filter" role="group" aria-label="来源">
-          <span className="pp-field-title">来源</span>
-          {(['all', 'workspace', 'global'] as const).map(value => (
-            <button
-              key={value}
-              type="button"
-              className="pp-button"
-              aria-pressed={source === value}
-              onClick={() => setSource(value)}
-            >
-              {SOURCE_LABELS[value]}
-            </button>
-          ))}
+      {liveRows.length > 0 && (
+        <div className="pp-toolbar">
+          <label className="pp-field pp-grow">
+            <span className="pp-field-title">搜索规则</span>
+            <input
+              className="pp-input"
+              aria-label="搜索规则"
+              placeholder="按正文或 ID 精确定位"
+              value={query}
+              onChange={event => setQuery(event.target.value)}
+            />
+          </label>
+          <div className="pp-filter" role="group" aria-label="来源">
+            <span className="pp-field-title">来源</span>
+            {(['all', 'workspace', 'global'] as const).map(value => (
+              <button
+                key={value}
+                type="button"
+                className="pp-button"
+                aria-pressed={source === value}
+                onClick={() => setSource(value)}
+              >
+                {SOURCE_LABELS[value]}
+              </button>
+            ))}
+          </div>
+          <div className="pp-filter" role="group" aria-label="状态">
+            <span className="pp-field-title">状态</span>
+            {(['all', 'active', 'disabled'] as const).map(value => (
+              <button
+                key={value}
+                type="button"
+                className="pp-button"
+                aria-pressed={status === value}
+                onClick={() => setStatus(value)}
+              >
+                {STATUS_LABELS[value]}
+              </button>
+            ))}
+          </div>
         </div>
-        <div className="pp-filter" role="group" aria-label="状态">
-          <span className="pp-field-title">状态</span>
-          {(['all', 'active', 'disabled'] as const).map(value => (
-            <button
-              key={value}
-              type="button"
-              className="pp-button"
-              aria-pressed={status === value}
-              onClick={() => setStatus(value)}
-            >
-              {STATUS_LABELS[value]}
-            </button>
-          ))}
-        </div>
-      </div>
+      )}
 
       {failed.map(scope => (
         <p key={scope} className="pp-error" role="alert">
@@ -219,16 +252,29 @@ export function PreferenceList({
       ))}
       {loading && <p className="pp-hint" role="status">正在读取偏好…</p>}
 
+      {!loading && hasBothActiveScopes && (
+        <p className="pp-notice" role="status">
+          {hasDirectOverride
+            ? '检测到同义冲突：当前工作区规则会覆盖全局规则。'
+            : '同时存在工作区与全局生效规则：发生冲突时，当前工作区规则覆盖全局规则。'}
+        </p>
+      )}
+
       <ul className="pp-pref-list">
         {visible.map(row => {
           const state = rows[row.key] ?? { status: 'idle', message: '' }
           const deleted = row.status === 'deleted'
+          const active = (row.status ?? 'active') === 'active'
+          const norm = normalizeStatement(row.statement)
+          const overriddenByWorkspace = active && row.scope === 'global' && workspaceActiveNorms.has(norm)
+          const overridesGlobal = active && row.scope === 'workspace' && globalActiveNorms.has(norm)
+          const exactIdMatch = trimmedQuery !== '' && row.preference_id.toLocaleLowerCase() === trimmedQuery
           return (
             <li key={row.key} className={`pp-pref-row${(row.status ?? 'active') === 'disabled' ? ' is-disabled' : ''}`}>
               <button
                 type="button"
                 role="switch"
-                aria-checked={(row.status ?? 'active') === 'active'}
+                aria-checked={active}
                 aria-label={`${statusText(row)}：${row.statement}`}
                 className="pp-switch"
                 disabled={state.status === 'busy' || deleted || !connected}
@@ -240,6 +286,9 @@ export function PreferenceList({
                 <p className="pp-pref-statement">{row.statement}</p>
                 <p className="pp-hint">
                   {row.scope === 'global' ? '全局 · 影响所有工作区' : '当前工作区'} · {statusText(row)}
+                  {overriddenByWorkspace ? ' · 已被工作区规则覆盖' : ''}
+                  {overridesGlobal ? ' · 覆盖同名全局规则' : ''}
+                  {exactIdMatch ? ' · ID 精确匹配' : ''}
                   {row.evidence_ids?.length ? ` · 证据 ${row.evidence_ids.length} 条` : ' · 无关联证据'}
                   {row.status === 'active' || row.status === 'disabled'
                     ? ` · ${row.preference_id} · r${row.revision}`
@@ -268,23 +317,40 @@ export function PreferenceList({
           )
         })}
       </ul>
-      {!loading && visible.length === 0 && (
-        <p className="pp-hint">
-          没有匹配的规则。
-          {(query !== '' || source !== 'all' || status !== 'all') && (
-            <button type="button" className="pp-button" onClick={() => { setQuery(''); setSource('all'); setStatus('all') }}>
-              清除筛选
+      {!loading && liveRows.length === 0 && (
+        <div className="pp-field" aria-label="行为偏好空状态">
+          <p className="pp-hint">还没有行为偏好规则。添加前可选择仅作用于当前工作区或全局。</p>
+          <p className="pp-hint">示例：先给结论，再说明理由；测试命令优先使用项目脚本。</p>
+          <div className="pp-savebar-actions">
+            <button
+              type="button"
+              className="pp-button pp-primary"
+              aria-label="添加偏好"
+              disabled={!connected}
+              onClick={() => openEditor('add', 'workspace')}
+            >
+              添加偏好
             </button>
-          )}
+          </div>
+        </div>
+      )}
+      {!loading && liveRows.length > 0 && visible.length === 0 && hasFilter && (
+        <p className="pp-hint">
+          没有匹配项。
+          <button type="button" className="pp-button" onClick={() => { setQuery(''); setSource('all'); setStatus('all') }}>
+            清空筛选
+          </button>
         </p>
       )}
 
-      <footer className="pp-pref-footer">
-        <p className="pp-hint" role="status">
-          已加载 {counts.loaded} 条 · 已启用 {counts.enabled} 条（记录状态，不是本次运行使用数量）
-        </p>
-        <button type="button" className="pp-button" onClick={() => void showDiagnostics()}>解析详情</button>
-      </footer>
+      {liveRows.length > 0 && (
+        <footer className="pp-pref-footer">
+          <p className="pp-hint" role="status">
+            已加载 {counts.loaded} 条 · 已启用 {counts.enabled} 条（记录状态，不是本次运行使用数量）
+          </p>
+          <button type="button" className="pp-button" onClick={() => void showDiagnostics()}>解析详情</button>
+        </footer>
+      )}
       <details className="pp-more">
         <summary>高级：同作用域批量修改（最多 8 项）</summary>
         <div className="pp-filter" role="group" aria-label="批量作用域">

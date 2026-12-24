@@ -1,17 +1,28 @@
-import { useEffect, useRef, useState } from 'react'
-import type { ApiClient } from '../../api/client'
+import { createContext, useContext, useEffect, useRef, useState } from 'react'
+import type { ApiClient, WorkspaceEntry } from '../../api/client'
 import { ApiError } from '../../api/client'
 import type { ManagementCommand, ManagementQueries, Scope } from '../../api/management'
 import type { Mutate } from './types'
 
+export const WorkspaceCatalogContext = createContext<readonly WorkspaceEntry[] | null>(null)
+
 /** Workspace identity is the display name, never Profile.name. */
 export function useWorkspaceName(client: ApiClient, workspaceId: string | null): string {
+  const catalog = useContext(WorkspaceCatalogContext)
+  const cachedEntry = workspaceId && catalog
+    ? catalog.find(item => item.workspace_id === workspaceId)
+    : undefined
   const [name, setName] = useState('')
   const [scope, setScope] = useState<string | null>(null)
   useEffect(() => {
     if (workspaceId === null) {
       setName('')
       setScope(null)
+      return
+    }
+    if (cachedEntry) {
+      setScope(workspaceId)
+      setName(cachedEntry.display_name || workspaceId.slice(0, 12))
       return
     }
     setScope(workspaceId)
@@ -26,7 +37,8 @@ export function useWorkspaceName(client: ApiClient, workspaceId: string | null):
       })
       .catch(() => { if (active) setName(workspaceId.slice(0, 12)) })
     return () => { active = false }
-  }, [client, workspaceId])
+  }, [client, workspaceId, cachedEntry])
+  if (cachedEntry) return cachedEntry.display_name || (workspaceId ?? '').slice(0, 12)
   if (scope !== workspaceId) return (workspaceId ?? '').slice(0, 12)
   return name || (workspaceId ?? '').slice(0, 12)
 }

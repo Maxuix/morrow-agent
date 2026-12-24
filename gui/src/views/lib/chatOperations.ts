@@ -17,10 +17,10 @@ export type ChatOperation =
 type ChatOperationEntry = ChatOperation & { name: string; label: string }
 
 const entries: ChatOperationEntry[] = [
-  { name: '/task', label: '查看当前任务与产物', kind: 'artifacts', inspector: 'artifacts' },
-  { name: '/task show', label: '查看当前任务与产物', kind: 'artifacts', inspector: 'artifacts' },
+  { name: '/task', label: '查看任务与产物', kind: 'artifacts', inspector: 'artifacts' },
+  { name: '/task show', label: '查看任务与产物', kind: 'artifacts', inspector: 'artifacts' },
   { name: '/task new', label: '创建当前对话任务', kind: 'new-task' },
-  { name: '/task accept', label: '接受当前任务结果', kind: 'accept-task' },
+  { name: '/task accept', label: '接受所选任务结果', kind: 'accept-task' },
   { name: '/task cancel', label: '取消当前任务', kind: 'cancel-task' },
   { name: '/task abandon', label: '放弃当前任务', kind: 'abandon-task' },
   { name: '/task resume', label: '继续当前任务', kind: 'resume-task' },

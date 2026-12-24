@@ -1,15 +1,19 @@
+import type { DirtyGuard } from '../state/navigation'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ApiClient } from '../api/client'
 import type { SyncStore } from '../state/sync'
 import { useRunView } from '../state/runView'
 import type {
+  PlanningUsageWire,
   SessionOwnershipWire,
   TaskPlanCandidateWire,
+  TaskPlanDraftDetailWire,
+  TaskPlanDraftOptionWire,
   TaskPlanFrozenPlanWire,
   TaskPlanViewWire,
   WorkflowDraftDiagnosticWire,
 } from '../api/types'
-import type { TaskPlanState, TaskPlanStore } from '../state/taskPlan'
+import type { TaskPlanStore } from '../state/taskPlan'
 import {
   blockerText,
   latestOperation,
@@ -18,10 +22,11 @@ import {
   taskPlanPhaseLabel,
   taskPlanStatusHint,
 } from './lib/taskPlan'
-import { buildGraphLayout, parseRevision } from './lib/graph'
+import { buildGraphLayout, isDirectRun, parseRevision } from './lib/graph'
 import { WORKFLOW_STATUS_LABELS, shortId } from './lib/labels'
 import { nodeStatusText } from './lib/execution'
-import { PlanReviewWorkspace } from './PlanReviewWorkspace'
+import { DirectNodeCard } from './DirectNodeCard'
+import { DraftPlanReview } from './DraftPlanReview'
 import { RunGraph } from './RunGraph'
 
 /**
@@ -32,7 +37,24 @@ import { RunGraph } from './RunGraph'
  * status overlaid. All facts come from the server projection; the panel never
  * fabricates DAG or run state.
  */
-export function TaskPlanPanel({ store, client, syncStore, connection, showRun, onPreferRun, onReturnToRoot, active = true }: {
+export function TaskPlanPanel({
+  store,
+  client,
+  syncStore,
+  connection,
+  showRun,
+  embedded = false,
+  onPreferRun,
+  onReturnToRoot,
+  active = true,
+  selectedRunId,
+  selectedNodeId,
+  onSelectNode,
+  registerGuard,
+  hasRunReview = false,
+}: {
+  embedded?: boolean
+  hasRunReview?: boolean
   store: TaskPlanStore
   client: ApiClient
   syncStore: SyncStore
@@ -43,9 +65,20 @@ export function TaskPlanPanel({ store, client, syncStore, connection, showRun, o
   onReturnToRoot?: (() => void) | null
   /** Inactive Inspector tabs stay mounted but must not start run-view reads. */
   active?: boolean
+  /** Shared workflow_run_id from PlanWorkflowInspector; defaults to view.run. */
+  selectedRunId?: string | null
+  /** Shared per-run node selection driven with WorkflowPanel. */
+  selectedNodeId?: string | null
+  onSelectNode?: (nodeId: string | null) => void
+  registerGuard?: (guard: DirtyGuard) => () => void
 }) {
   const state = useSyncExternalStore(store.subscribe, store.getState)
-  const { view } = state
+  const { view: sessionView } = state
+  const currentPlanRunId = sessionView?.run?.workflow_run_id ?? null
+  const viewingOtherRun =
+    showRun && selectedRunId != null && currentPlanRunId !== null && selectedRunId !== currentPlanRunId
+  const view = viewingOtherRun ? null : sessionView
+  const repairRun = view?.allowed_actions.includes('repair') ? view.run : null
   const phase = taskPlanPhase(view)
   const operation = view === null ? null : latestOperation(view)
   // After a reconnect, reconcile once from the authoritative view; the event
@@ -58,16 +91,24 @@ export function TaskPlanPanel({ store, client, syncStore, connection, showRun, o
   }, [active, connection, store])
 
   const draftDiagnostics: WorkflowDraftDiagnosticWire[] = view?.draft?.draft.diagnostics ?? []
-  const runView = useRunView(client, syncStore, view?.run?.workflow_run_id ?? null, active)
+  const effectiveRunId = selectedRunId !== undefined ? selectedRunId : currentPlanRunId
+  const { view: rawRunView, error: runViewError, retry: retryRunView } = useRunView(
+    client,
+    syncStore,
+    effectiveRunId,
+    active && showRun,
+  )
+  const runView =
+    rawRunView !== null && rawRunView.run.workflow_run_id === effectiveRunId ? rawRunView : null
   const showDraft = view !== null && view.draft !== null && !showRun
   const [reviewFullscreen, setReviewFullscreen] = useState(false)
 
   // An isolated workflow-node conversation owns no planning binding of its own:
   // it shows the owning run and the frozen plan version it was admitted with,
   // never the root session's current (possibly regenerated) draft.
-  if (view !== null && view.ownership?.role === 'node') {
+  if (sessionView?.ownership?.role === 'node') {
     return (
-      <section className="flex h-full flex-col overflow-y-auto" aria-label="任务计划">
+      <section className={embedded ? 'flex flex-col' : 'flex h-full flex-col overflow-y-auto'} aria-label="任务计划">
         <h2 className="px-4 pt-4 pb-2 text-xs font-medium tracking-wide text-secondary">任务计划</h2>
         <div className="flex flex-col gap-3 px-4 pb-4 text-sm">
           {state.loadError !== null && (
@@ -75,13 +116,13 @@ export function TaskPlanPanel({ store, client, syncStore, connection, showRun, o
               <button type="button" className="editor-button" onClick={() => void store.refresh()}>重试</button>
             </p>
           )}
-          <ExecutionOwnershipCard ownership={view.ownership} plan={view.plan} onReturnToRoot={onReturnToRoot} />
+          <ExecutionOwnershipCard ownership={sessionView.ownership} plan={sessionView.plan} onReturnToRoot={onReturnToRoot} />
         </div>
       </section>
     )
   }
   return (
-    <section className="flex h-full flex-col overflow-y-auto" aria-label="任务计划">
+    <section className={embedded ? 'flex flex-col' : 'flex h-full flex-col overflow-y-auto'} aria-label="任务计划">
       <h2 className="px-4 pt-4 pb-2 text-xs font-medium tracking-wide text-secondary">任务计划</h2>
       <div className="flex flex-col gap-3 px-4 pb-4 text-sm">
         {state.loadError !== null && (
@@ -89,38 +130,45 @@ export function TaskPlanPanel({ store, client, syncStore, connection, showRun, o
             <button type="button" className="editor-button" onClick={() => void store.refresh()}>重试</button>
           </p>
         )}
-        <PlanStatusLine phase={phase} view={view} operation={operation} />
+        {!viewingOtherRun && <PlanStatusLine phase={phase} view={view} operation={operation} />}
+        {phase === 'select_plan' && view?.draft_options && (
+          <PlanOptions options={view.draft_options} client={client} store={store} active={active} />
+        )}
         {phase === 'generating' && (
-          <button type="button" className="editor-button" disabled={state.busy}
+          <button type="button" className="editor-button" disabled={store.generationControlsBlocked}
             onClick={() => void store.cancelGeneration()}>
             取消生成
           </button>
         )}
-        {showRun && view !== null && view.run !== null && (
+        {showRun && effectiveRunId !== null && (
           <FrozenRunTopology
-            run={view.run}
+            active={active}
+            key={effectiveRunId}
+            runId={effectiveRunId}
+            isLatestRun={currentPlanRunId === effectiveRunId}
             runView={runView}
-            draftAvailable={view.draft !== null}
+            error={runViewError}
+            onRetry={retryRunView}
+            draftAvailable={!embedded && sessionView?.draft != null}
             onShowDraft={() => onPreferRun(false)}
+            selectedNodeId={selectedNodeId}
+            onSelectNode={onSelectNode}
           />
         )}
         {showDraft && view !== null && (
           <div className="flex flex-col gap-3">
-            {view.run !== null && (
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <button type="button" className="editor-button" onClick={() => onPreferRun(true)}>
-                  查看运行图
-                </button>
-
-              </div>
-            )}
-            <PlanReviewWorkspace
+            <DraftPlanReview
+              active={active}
+              key={view.draft?.draft.draft_id}
               store={store}
               state={state}
+              registerGuard={registerGuard}
               connection={connection}
               phase={phase}
               fullscreen={reviewFullscreen}
               onToggleFullscreen={() => setReviewFullscreen((value) => !value)}
+              onStarted={() => { setReviewFullscreen(false); onPreferRun(true) }}
+              onShowRun={view.run === null ? undefined : () => onPreferRun(true)}
             />
           </div>
         )}
@@ -145,7 +193,7 @@ export function TaskPlanPanel({ store, client, syncStore, connection, showRun, o
             ))}
           </ul>
         )}
-        {state.error !== null && <p role="alert" className="text-xs text-failed">{state.error}</p>}
+        {!viewingOtherRun && state.error !== null && <p role="alert" className="text-xs text-failed">{state.error}</p>}
 
         {connection !== 'live' && (
           <p role="status" className="text-xs text-blocked">连接中断，正在重连。</p>
@@ -156,75 +204,261 @@ export function TaskPlanPanel({ store, client, syncStore, connection, showRun, o
         {view !== null && view.run !== null && (
           <details><summary className="cursor-pointer text-xs text-secondary">执行详情</summary><RunStatusCard view={view} phase={phase} /></details>
         )}
-        {view !== null && view.run !== null && view.allowed_actions.includes('repair') && (
+        {repairRun !== null && (
           <div className="flex flex-wrap items-center gap-2">
-            <button type="button" className="editor-button border-accent text-accent" disabled={state.busy || connection !== 'live'}
-              onClick={() => void store.prepareRepair()}>生成修复计划</button>
+            <button type="button" className="editor-button border-accent text-accent"
+              disabled={state.busy || connection !== 'live' || repairRun.row_version == null}
+              onClick={async () => {
+                if (!await store.prepareRepair(repairRun)) return
+                const binding = store.getState().view?.binding
+                if (binding?.mode === 'repair' && binding.parent_run_id === repairRun.workflow_run_id) {
+                  onPreferRun(false)
+                }
+              }}>生成修复计划</button>
 
           </div>
         )}
-        {(phase === 'running' || phase === 'pausing' || phase === 'paused') && view !== null && (
-          <RunControlActions view={view} store={store} state={state} connection={connection} />
-        )}
-        {operation?.usage !== undefined && (
-          <details className="text-xs text-secondary"><summary>生成用量</summary><p className="font-mono">
-            {operation.usage.attempts} 次规划请求 ·{' '}
-            {operation.usage.availability === 'available' && operation.usage.total_tokens !== null
-              ? `${operation.usage.total_tokens} tokens${operation.usage.cost_amount_minor !== null ? ` · ${operation.usage.cost_amount_minor}${operation.usage.cost_currency ?? ''}` : ''}`
-              : '用量不可用'}
-          </p></details>
-        )}
+        {(phase === 'running' || phase === 'pausing' || (phase === 'paused' && !hasRunReview)) &&
+          view?.allowed_actions.includes('change') && view.binding?.mode !== 'change' && (
+            <button type="button" className="editor-button self-start border-accent text-accent"
+              disabled={state.busy || connection !== 'live'}
+              onClick={async () => {
+                await store.prepareChange(view.run)
+                if (store.getState().view?.binding?.mode === 'change') onPreferRun(false)
+              }}>修改后续计划</button>
+          )}
+        {operation && <PlanningUsageDetails key={operation.planning_operation_id} usage={operation.usage}
+          load={active ? () => client.taskPlanOperation(store.workspace, store.session, operation.planning_operation_id) : undefined}
+          revision={operation.row_version} />}
       </div>
     </section>
   )
 }
 
+const PLAN_OPTION_LABELS = { initial: '初始计划', change: '变更计划', repair: '修复计划' }
+
+function PlanOptions({ options, client, store, active }: {
+  options: TaskPlanDraftOptionWire[]
+  client: ApiClient
+  store: TaskPlanStore
+  active: boolean
+}) {
+  const [selected, setSelected] = useState('')
+  const option = options.find(item => item.binding_id === selected)
+  const draftId = option?.draft_id ?? null
+  return (
+    <div className="flex flex-col gap-2 text-xs">
+      <label className="flex flex-col gap-1">计划候选
+        <select value={option?.binding_id ?? ''} onChange={event => setSelected(event.target.value)}>
+          <option value="">请选择</option>
+          {options.map(item => (
+            <option key={item.binding_id} value={item.binding_id}>
+              {PLAN_OPTION_LABELS[item.mode]}{item.parent_run_id ? ` · ${shortId(item.parent_run_id)}` : ''}
+            </option>
+          ))}
+        </select>
+      </label>
+      {option && draftId === null && <p className="text-secondary">此候选尚未生成草稿。</p>}
+      {active && draftId && <PlanDraftPreview key={draftId} client={client} store={store} draftId={draftId} />}
+    </div>
+  )
+}
+
+export function PlanDraftPreview({ client, store, draftId }: {
+  client: ApiClient
+  store: TaskPlanStore
+  draftId: string
+}) {
+  const [detail, setDetail] = useState<TaskPlanDraftDetailWire | null>(null)
+  const [error, setError] = useState(false)
+  const [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    let cancelled = false
+    void client.taskPlanDraftDetail(store.workspace, store.session, draftId).then(
+      value => { if (!cancelled) setDetail(value) },
+      () => { if (!cancelled) setError(true) },
+    )
+    return () => { cancelled = true }
+  }, [client, store, draftId, attempt])
+  if (error) return <p role="alert">候选读取失败。{' '}
+    <button type="button" className="editor-button" onClick={() => {
+      setError(false)
+      setAttempt(value => value + 1)
+    }}>重试</button>
+  </p>
+  if (!detail) return <p role="status">正在读取候选…</p>
+  const {draft, version} = detail
+  return (
+    <section aria-label="计划候选详情" className="rounded-[8px] border border-subtle p-2">
+      <h3 className="font-medium">{draft.draft.source.name} · v{draft.draft.row_version}</h3>
+      <ul className="mt-1 space-y-1">
+        {draft.draft.source.nodes.map(node => (
+          <li key={node.node_id}>
+            {version?.node_metadata[node.node_id]?.title ?? node.node_id} · {node.task_contract.objective}
+          </li>
+        ))}
+      </ul>
+    </section>
+  )
+}
+
+export function PlanningUsageDetails({ usage, load, revision }: {
+  usage?: PlanningUsageWire
+  load?: () => Promise<{usage?: PlanningUsageWire}>
+  revision?: number
+}) {
+  const [open, setOpen] = useState(false)
+  const [received, setReceived] = useState<PlanningUsageWire | null>(null)
+  const [failed, setFailed] = useState(false)
+  const [retry, setRetry] = useState(0)
+  const loadRef = useRef(load)
+  loadRef.current = load
+  const canLoad = load !== undefined
+  useEffect(() => {
+    if (!open || usage !== undefined || !canLoad) return
+    let cancelled = false
+    setFailed(false)
+    void loadRef.current?.().then(value => {
+      if (!cancelled) { setReceived(value.usage ?? null); setFailed(value.usage === undefined) }
+    }, () => { if (!cancelled) setFailed(true) })
+    return () => { cancelled = true }
+  }, [canLoad, open, revision, retry, usage])
+  const loaded = usage ?? received
+  return <details className="text-xs text-secondary" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>生成用量</summary>
+    {loaded === null ? (failed
+      ? <p role="alert">生成用量读取失败。{' '}<button type="button" className="editor-button" onClick={() => setRetry(value => value + 1)}>重试</button></p>
+      : <p role="status">正在读取生成用量…</p>)
+      : <PlanningUsageFacts usage={loaded}/>}
+  </details>
+}
+
+function PlanningUsageFacts({ usage }: { usage: PlanningUsageWire }) {
+  const reported = usage.reported_cost
+  return (
+    <>
+      <p className="font-mono">
+        {usage.attempts} 次规划请求 ·{' '}
+        {usage.availability === 'available' && usage.total_tokens !== null
+          ? `${usage.total_tokens} tokens`
+          : '用量不可用'}
+      </p>
+      {reported && reported.amounts.length > 0 ? (
+        <div>
+          <p>
+            {reported.availability === 'complete' ? '服务商报告费用' : '已知费用下界'}
+            {' · '}{reported.observed_requests}/{reported.expected_requests ?? '?'} 次请求有费用记录
+          </p>
+          <ul className="font-mono">
+            {reported.amounts.map((amount) => (
+              <li key={`${amount.currency}/${amount.source}`}>
+                {amount.currency} {amount.amount_minor} 最小货币单位 · {amount.source}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        <p>费用不可用</p>
+      )}
+    </>
+  )
+}
+
 /** Read-only frozen run topology with live node status overlaid; the graph
  *  never changes after start even when the draft is edited later. */
-function FrozenRunTopology({ run, runView, draftAvailable, onShowDraft }: {
-  run: NonNullable<TaskPlanViewWire['run']>
+function FrozenRunTopology({
+  active,
+  runId,
+  isLatestRun,
+  runView,
+  error,
+  onRetry,
+  draftAvailable,
+  onShowDraft,
+  selectedNodeId: controlledNodeId,
+  onSelectNode,
+}: {
+  active: boolean
+  runId: string
+  isLatestRun: boolean
   runView: import('../api/types').RunViewWire | null
+  error: string | null
+  onRetry: () => void
   draftAvailable: boolean
   onShowDraft: () => void
+  selectedNodeId?: string | null
+  onSelectNode?: (nodeId: string | null) => void
 }) {
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
-  const layout = useMemo(
-    () => (runView === null ? null : buildGraphLayout(parseRevision(runView.revision), runView.nodes)),
+  const [localSelectedNodeId, setLocalSelectedNodeId] = useState<string | null>(null)
+  const graph = useMemo(
+    () => (runView !== null ? parseRevision(runView.revision) : null),
     [runView],
   )
+  const direct = graph !== null && isDirectRun(graph)
+  const layout = useMemo(
+    () => (active && graph !== null && !direct ? buildGraphLayout(graph, runView?.nodes ?? [], { inherited: runView?.inherited_artifacts }) : null),
+    [active, graph, direct, runView],
+  )
+  const selectedNodeId = controlledNodeId !== undefined ? controlledNodeId : localSelectedNodeId
+  const effectiveSelectedNodeId =
+    selectedNodeId ?? (direct && graph !== null ? graph.nodes[0]?.node_id ?? null : null)
+  const handleSelectNode = (nodeId: string | null) => {
+    if (onSelectNode !== undefined) {
+      onSelectNode(nodeId)
+    } else {
+      setLocalSelectedNodeId(nodeId)
+    }
+  }
   const selectedNode = useMemo(
     () =>
-      selectedNodeId === null
+      effectiveSelectedNodeId === null
         ? null
-        : runView?.nodes.find((item) => item.node.node_id === selectedNodeId) ?? null,
-    [runView, selectedNodeId],
+        : runView?.nodes.find((item) => item.node.node_id === effectiveSelectedNodeId) ?? null,
+    [runView, effectiveSelectedNodeId],
   )
   return (
-    <section className="flex flex-col gap-2" aria-label="运行拓扑（冻结）">
+    <section className="flex flex-col gap-2" aria-label="运行拓扑（冻结）" data-workflow-run-id={runId}>
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <span className="rounded-[8px] border border-subtle px-1.5 py-0.5 text-secondary">
-          运行图 · 只读
+          运行图 · 只读{!isLatestRun ? ` · ${shortId(runId)}` : ''}
         </span>
         {draftAvailable && (
           <button type="button" className="editor-button" onClick={onShowDraft}>查看当前草稿</button>
         )}
 
       </div>
-      {runView === null || layout === null ? (
+      {error && <p role="alert" className="text-xs text-failed">{error}{' '}
+        <button type="button" className="editor-button" onClick={onRetry}>重试</button>
+      </p>}
+      {active && (graph !== null && direct ? (
+        <DirectNodeCard
+          nodeView={selectedNode}
+          revisionNode={graph.nodes[0] as (typeof graph.nodes)[number]}
+          selected={effectiveSelectedNodeId === graph.nodes[0]?.node_id}
+          onSelect={() => handleSelectNode(graph.nodes[0]?.node_id ?? null)}
+        />
+      ) : layout !== null ? (
+        <RunGraph
+          key={runId}
+          layout={layout}
+          selectedNodeId={effectiveSelectedNodeId}
+          onSelectNode={handleSelectNode}
+        />
+      ) : !error ? (
         <p className="rounded-[10px] border border-subtle bg-raised p-3 text-xs text-secondary">运行详情加载中…</p>
-      ) : (
-        <RunGraph layout={layout} onSelectNode={setSelectedNodeId} />
-      )}
-      {selectedNodeId !== null && (
+      ) : null)}
+      {effectiveSelectedNodeId !== null && (
         <p className="text-xs text-secondary">
-          节点 {selectedNodeId}
+          节点 {effectiveSelectedNodeId}
           {selectedNode !== null
             ? ` · 状态 ${nodeStatusText(
                 WORKFLOW_STATUS_LABELS[selectedNode.node.status] ?? selectedNode.node.status,
                 selectedNode.execution,
               )}`
-            : ''}
-          {run.active_node_ids.includes(selectedNodeId) ? ' · 仍在活动' : ''}；完整运行详情见下方运行记录。
+            : runView !== null
+              ? ' · 尚未创建运行记录'
+              : ''}
+          ；完整运行详情见下方运行记录。
         </p>
       )}
     </section>
@@ -237,7 +471,6 @@ export function RunStatusCard({ view, phase }: { view: TaskPlanViewWire; phase: 
   return (
     <section className="rounded-[10px] border border-subtle bg-raised p-3 text-xs" aria-label="当前运行">
       <p>运行 {run.workflow_run_id.slice(-8)} · 状态 {WORKFLOW_STATUS_LABELS[run.status] ?? run.status}
-        {run.pause_requested === true && run.status !== 'paused' ? ' · 已请求暂停' : ''}
         {run.result_status !== null && (run.result_status === 'succeeded' ? ' · 成功' : ' · 需要修订')}</p>
       {(phase === 'pausing' || run.status === 'draining') && (
         <p role="status" className="mt-1 text-blocked">正在暂停…</p>
@@ -247,10 +480,10 @@ export function RunStatusCard({ view, phase }: { view: TaskPlanViewWire; phase: 
           修改摘要：已执行锁定 {view.candidate.past_node_ids.length} 个
           {view.candidate.added_node_ids !== undefined && view.candidate.added_node_ids.length > 0 ? ` · 新增 ${view.candidate.added_node_ids.join(', ')}` : ''}
           {view.candidate.removed_node_ids !== undefined && view.candidate.removed_node_ids.length > 0 ? ` · 删除 ${view.candidate.removed_node_ids.join(', ')}` : ''}
-          {view.candidate.stable ? ' · 已暂停' : ' · 正在暂停'}
+          {view.candidate.stable ? ' · 已暂停' : view.candidate.handoff_wait === 'suspended_node' ? ' · 当前步骤挂起' : ' · 正在暂停'}
         </p>
       )}
-      <p className="mt-1 text-secondary">进行中节点：{run.active_node_ids.length > 0 ? run.active_node_ids.join(', ') : '无'}</p>
+      <p className="mt-1 text-secondary">当前节点：{run.active_node_ids.length > 0 ? run.active_node_ids.join(', ') : '无'}</p>
       {run.nodes.length > 0 && (
         <ul className="mt-1 space-y-0.5" aria-label="节点状态">
           {run.nodes.map((node) => (
@@ -260,7 +493,6 @@ export function RunStatusCard({ view, phase }: { view: TaskPlanViewWire; phase: 
                 node.execution,
               )}
               {node.inherited === true ? ' · 继承自上一运行' : ''}
-              {run.active_node_ids.includes(node.node_id) ? ' · 仍在活动' : ''}
             </li>
           ))}
         </ul>
@@ -273,46 +505,6 @@ export function RunStatusCard({ view, phase }: { view: TaskPlanViewWire; phase: 
   )
 }
 
-function RunControlActions({ view, store, state, connection }: {
-  view: TaskPlanViewWire
-  store: TaskPlanStore
-  state: TaskPlanState
-  connection: string
-}) {
-  return (
-    <div className="flex flex-wrap items-center gap-2">
-      {view.allowed_actions.includes('pause') && (
-        <button type="button" className="editor-button" disabled={state.busy || connection !== 'live'}
-          onClick={() => void store.pause()}>暂停后续准入</button>
-      )}
-      {view.allowed_actions.includes('change') && (
-        <button type="button" className="editor-button border-accent text-accent" disabled={state.busy || connection !== 'live'}
-          onClick={() => void store.prepareChange()}>修改后续计划</button>
-      )}
-      {view.allowed_actions.includes('save_candidate') && (
-        <button type="button" className="editor-button" disabled={state.busy || connection !== 'live'}
-          onClick={() => void store.applyChange('save_candidate')}>只保存修改</button>
-      )}
-      {view.allowed_actions.includes('accept_change') && (
-        <button type="button" className="editor-button border-accent text-accent" disabled={state.busy || connection !== 'live' || view.candidate?.stable !== true}
-          onClick={() => void store.applyChange('accept_change')}>采纳并继续</button>
-      )}
-      {view.allowed_actions.includes('reject_change') && (
-        <button type="button" className="editor-button" disabled={state.busy || connection !== 'live'}
-          onClick={() => void store.applyChange('reject_change')}>放弃修改</button>
-      )}
-      {view.allowed_actions.includes('resume') && (
-        <button type="button" className="editor-button" disabled={state.busy || connection !== 'live'}
-          onClick={() => void store.resumeRun()}>继续原计划</button>
-      )}
-      {view.candidate !== null && view.candidate.stable !== true && (
-        <span className="text-xs text-blocked">正在暂停；可起草修改，但要等暂停落定后才能采纳继续。</span>
-      )}
-      {connection !== 'live' && <span className="text-xs text-blocked">连接中断，暂不能暂停或修改。</span>}
-    </div>
-  )
-}
-
 export function PlanAdjustmentCard({ candidate }: { candidate: TaskPlanCandidateWire }) {
   const added = candidate.added_node_ids ?? []
   const removed = candidate.removed_node_ids ?? []
@@ -321,7 +513,7 @@ export function PlanAdjustmentCard({ candidate }: { candidate: TaskPlanCandidate
     <article className="rounded-[10px] border border-accent p-3 text-xs" aria-label="计划调整">
       <h3 className="text-sm font-medium">计划调整</h3>
       <p className="mt-1 text-secondary">
-        {candidate.reason ?? '系统建议调整尚未开始的工作'}
+        {candidate.reason ?? (candidate.origin === 'user' ? '按要求调整尚未开始的步骤' : '系统建议调整尚未开始的工作')}
       </p>
       <p className="mt-1">
         已执行锁定 {candidate.past_node_ids.length} 个
@@ -329,8 +521,10 @@ export function PlanAdjustmentCard({ candidate }: { candidate: TaskPlanCandidate
         {removed.length > 0 ? ` · 删除 ${removed.join(', ')}` : ''}
         {changed.length > 0 ? ` · 任务变更 ${changed.join(', ')}` : ''}
       </p>
+      {candidate.added_edges?.length ? <p className="mt-1">新增依赖 {candidate.added_edges.map(([from, to]) => `${from} → ${to}`).join('、')}</p> : null}
+      {candidate.removed_edges?.length ? <p className="mt-1">移除依赖 {candidate.removed_edges.map(([from, to]) => `${from} → ${to}`).join('、')}</p> : null}
       <p className="mt-1 text-secondary">
-        {candidate.stable ? '待确认' : '暂停完成后可应用修改。'}
+        {candidate.stable ? '待确认' : candidate.handoff_wait === 'suspended_node' ? '当前步骤还有挂起的执行段。完成该步骤后可应用修改。' : '暂停完成后可应用修改。'}
       </p>
     </article>
   )
@@ -341,7 +535,8 @@ function PlanStatusLine({ phase, view, operation }: {
   view: TaskPlanViewWire | null
   operation: TaskPlanViewWire['operations'][number] | null
 }) {
-  const label = taskPlanPhaseLabel(phase)
+  const label = phase === 'paused' && view?.run?.nodes.some(node => node.execution?.reason === 'provider_failure')
+    ? '模型请求中断，工作流待恢复' : taskPlanPhaseLabel(phase)
   return (
     <div className="rounded-[10px] border border-subtle bg-raised p-3">
       <p className="text-sm font-medium">{label}</p>

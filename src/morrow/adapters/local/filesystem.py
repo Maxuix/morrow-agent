@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from morrow.core.local_tools import LocalFileKind
 
@@ -26,6 +27,14 @@ class DirectoryItem:
     name: str
     kind: LocalFileKind
     size: int
+
+
+class FileSystemReadError(RuntimeError):
+    """Bounded read or directory enumeration failure from the adapter."""
+
+    def __init__(self, code: Literal["file_too_large", "read_failed", "list_failed"]) -> None:
+        super().__init__(code)
+        self.code = code
 
 
 class FileSystemMutationError(RuntimeError):
@@ -107,7 +116,7 @@ class FileSystemAdapter:
             if not stat.S_ISREG(metadata.st_mode):
                 raise ValueError("file is not an admitted regular file")
             if metadata.st_size > max_bytes:
-                raise ValueError("file is too large")
+                raise FileSystemReadError("file_too_large")
             flags = os.O_RDONLY
             no_follow = getattr(os, "O_NOFOLLOW", 0)
             non_blocking = getattr(os, "O_NONBLOCK", 0)
@@ -117,11 +126,7 @@ class FileSystemAdapter:
             finally:
                 os.close(fd)
         except (OSError, ValueError) as exc:
-            from morrow.services.files import LocalFileError
-
-            if isinstance(exc, ValueError) and "large" in str(exc):
-                raise LocalFileError("file_too_large", "文件超过读取上限") from exc
-            raise LocalFileError("read_failed", "文件读取失败") from exc
+            raise FileSystemReadError("read_failed") from exc
 
     @staticmethod
     def _confined_fd_supported() -> bool:
@@ -142,7 +147,7 @@ class FileSystemAdapter:
             chunks.append(chunk)
             total += len(chunk)
             if total > max_bytes:
-                raise ValueError("file is too large")
+                raise FileSystemReadError("file_too_large")
         return b"".join(chunks)
 
     @classmethod
@@ -151,7 +156,7 @@ class FileSystemAdapter:
         if not stat.S_ISREG(metadata.st_mode):
             raise ValueError("file is not an admitted regular file")
         if metadata.st_size > max_bytes:
-            raise ValueError("file is too large")
+            raise FileSystemReadError("file_too_large")
         no_follow = getattr(os, "O_NOFOLLOW", 0)
         non_blocking = getattr(os, "O_NONBLOCK", 0)
         fd = os.open(name, os.O_RDONLY | no_follow | non_blocking, dir_fd=parent_fd)
@@ -165,9 +170,7 @@ class FileSystemAdapter:
             with os.scandir(path) as entries:
                 ordered = sorted(entries, key=lambda entry: (entry.name.casefold(), entry.name))
         except OSError as exc:
-            from morrow.services.files import LocalFileError
-
-            raise LocalFileError("list_failed", "目录读取失败") from exc
+            raise FileSystemReadError("list_failed") from exc
         # Yield lazily after names are collected and sorted: callers that hit
         # their entry budget can stop before stat-ing the rest of the directory.
         for entry in ordered:
@@ -190,6 +193,37 @@ class FileSystemAdapter:
                 kind=kind,
                 size=metadata.st_size if kind is LocalFileKind.FILE else 0,
             )
+
+    def iter_directory_confined(
+        self, path: Path, *, workspace_root: Path
+    ) -> Iterator[DirectoryItem]:
+        """Enumerate a pinned directory without following a replaced parent link."""
+        descriptor = None
+        try:
+            self._require_confined_mutation_support()
+            descriptor = self._open_directory_chain(workspace_root, path)
+            with os.scandir(descriptor) as entries:
+                for entry in entries:
+                    metadata = entry.stat(follow_symlinks=False)
+                    mode = metadata.st_mode
+                    kind = (
+                        LocalFileKind.DIRECTORY
+                        if stat.S_ISDIR(mode)
+                        else LocalFileKind.FILE
+                        if stat.S_ISREG(mode)
+                        else LocalFileKind.SYMLINK
+                        if stat.S_ISLNK(mode)
+                        else LocalFileKind.SPECIAL
+                    )
+                    yield DirectoryItem(
+                        path=path / entry.name,
+                        name=entry.name,
+                        kind=kind,
+                        size=metadata.st_size if kind is LocalFileKind.FILE else 0,
+                    )
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
 
     def atomic_write(
         self,

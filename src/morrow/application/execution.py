@@ -14,8 +14,12 @@ validated by its own endpoint against durable facts.
 
 from __future__ import annotations
 
+from morrow.application.workflows.transitions import available_run_actions
 from morrow.core.execution import ApprovalResolution, ToolExecutionState
-from morrow.core.workflows.runs import WorkflowStatus
+from morrow.core.workflows.runs import (
+    WorkflowStatus,
+    workflow_run_action_reason,
+)
 
 PROTOCOL_VERSION = 1
 
@@ -41,6 +45,7 @@ class ExecutionProjection:
         workspace_id,
         supervisor=None,
         planning=None,
+        workflow_drivers=None,
         chat_pause_enabled: bool = False,
     ):
         self.manager = manager
@@ -48,6 +53,7 @@ class ExecutionProjection:
         self.workspace_id = workspace_id
         self.supervisor = supervisor
         self.planning = planning
+        self.workflow_drivers = workflow_drivers
         # Chat-turn pause advertisement (P03/P04, lane D coordination): the
         # composition enables this when the chat pause endpoint and the chat
         # AgentLoop pause control are wired. Default off keeps the C0 chat
@@ -64,6 +70,9 @@ class ExecutionProjection:
             self.workspace_id, session_id
         ):
             runs[run.workflow_run_id] = run
+        for run in self.journal.workflows.runs_for_origin_session(self.workspace_id, session_id):
+            if not run.status.terminal:
+                runs.setdefault(run.workflow_run_id, run)
         for run in self.journal.workflows.active_runs_for_leaf_session(
             self.workspace_id, session_id
         ):
@@ -77,7 +86,10 @@ class ExecutionProjection:
             revisions.append(planning.pop("_row_version", 0))
         chat = self._chat_execution(session_id)
         if chat is not None:
-            executions.append(chat)
+            if any(run.origin_session_id == session_id for run in runs.values()):
+                executions.insert(0, chat)
+            else:
+                executions.append(chat)
         updated_at = self.journal.now().isoformat()
         if not executions:
             return {
@@ -124,7 +136,20 @@ class ExecutionProjection:
         )
         state = self._workflow_state(run)
         phase = "node_execution" if node_run_ids else "admission"
-        actions = self._workflow_actions(run, state)
+        owns_control = not leaf and (run.origin_session_id or root_session_id) == session_id
+        actions = self._workflow_actions(run, state) if owns_control else []
+        unavailable = {
+            action: (
+                workflow_run_action_reason(run, action)
+                or (
+                    "Workflow control belongs to its origin Session"
+                    if not owns_control
+                    else "Workflow control is waiting for execution to settle"
+                )
+            )
+            for action, wire in (("cancel", "stop"), ("pause", "pause"), ("resume", "resume"))
+            if wire not in actions
+        }
         return {
             "protocol_version": PROTOCOL_VERSION,
             "owner": "workflow",
@@ -132,15 +157,20 @@ class ExecutionProjection:
             "phase": phase,
             "agent_run_id": None,
             "workflow_run_id": run.workflow_run_id,
+            "row_version": run.row_version,
+            "control_channel": "workflow_operation" if run.origin_session_id else "workflow_run",
+            "unavailable_actions": unavailable,
             "root_task_run_id": run.root_task_run_id,
-            "root_session_id": root_session_id,
+            "root_session_id": run.origin_session_id or root_session_id,
+            "execution_session_id": root_session_id,
             "leaf": leaf,
             "node_run_ids": node_run_ids,
             "planning_operation_id": None,
             "allowed_actions": actions,
             # Isolated node conversations are execution detail; the root Session
             # keeps accepting ordinary input that queues behind the run.
-            "accepts_chat_input": not leaf,
+            "accepts_chat_input": not leaf
+            and (run.origin_session_id is None or run.origin_session_id == session_id),
         }
 
     def _workflow_state(self, run):
@@ -150,6 +180,11 @@ class ExecutionProjection:
             return STATE_NEEDS_RECOVERY
         if run.status is WorkflowStatus.PAUSED:
             return STATE_PAUSED
+        if (
+            self.workflow_drivers is not None
+            and run.workflow_run_id in self.workflow_drivers.waiting_for_provider
+        ):
+            return "waiting_for_provider"
         if run.status is WorkflowStatus.QUEUED:
             return STATE_QUEUED
         if run.pause_requested or run.status is WorkflowStatus.DRAINING:
@@ -161,40 +196,32 @@ class ExecutionProjection:
             return STATE_NEEDS_RECOVERY
         return STATE_RUNNING
 
-    @staticmethod
-    def _workflow_actions(run, state):
+    def _workflow_actions(self, run, state):
         if state in (STATE_STOPPING, STATE_NEEDS_RECOVERY):
             return []
-        if state is STATE_PAUSED:
-            return ["resume", "change"]
-        actions = ["stop"]
-        if not run.pause_requested:
-            actions += ["pause", "change"]
-        else:
-            actions += ["change"]
-        return actions
+        actions = available_run_actions(self.journal, run)
+        projected = ["stop" if action == "cancel" else action for action in actions]
+        if run.origin_session_id is None:
+            projected.append("change")
+        return projected
 
     # Planning ownership -----------------------------------------------------------
 
     def _planning_execution(self, session_id):
         if self.planning is None:
             return None
-        operations = self.planning.repo.operations(self.workspace_id, session_id)
-        open_operations = [
-            operation for operation in operations if operation.status in ("queued", "running")
-        ]
-        if open_operations:
-            operation = open_operations[-1]
-            return self._planning_view(operation, STATE_RUNNING, ["stop"])
+        active = self.planning.repo.active_operations(self.workspace_id, session_id)
+        if active:
+            return self._planning_view(active[0], STATE_RUNNING, ["stop"])
         # A cancel intent is durable while the in-flight Provider job still
         # has to settle; show stopping until the job leaves the registry.
-        settling = [
-            operation
-            for operation in operations
-            if operation.status == "cancelled" and self._planning_job_live(operation)
-        ]
-        if settling:
-            return self._planning_view(settling[-1], STATE_STOPPING, [])
+        for operation_id, job in reversed(self.planning.jobs.items()):
+            if not job.done():
+                operation = self.planning.repo.operation(
+                    self.workspace_id, session_id, operation_id
+                )
+                if operation is not None and operation.status == "cancelled":
+                    return self._planning_view(operation, STATE_STOPPING, [])
         return None
 
     def _planning_view(self, operation, state, actions):
@@ -214,11 +241,6 @@ class ExecutionProjection:
             "accepts_chat_input": True,
             "_row_version": operation.row_version,
         }
-
-    def _planning_job_live(self, operation):
-        jobs = getattr(self.planning, "jobs", None)
-        job = jobs.get(operation.planning_operation_id) if jobs else None
-        return job is not None and not job.done()
 
     # Ordinary chat ownership --------------------------------------------------------
 
@@ -245,6 +267,10 @@ class ExecutionProjection:
                 )
                 actions = ["pause", "stop"] if self.chat_pause_enabled else ["stop"]
             return self._chat_view(agent_run_id, state, actions)
+        if paused and session_id not in getattr(self.manager, "drivers", {}):
+            target = self.journal.interactions.unfinished_chat_run(self.workspace_id, session_id)
+            if target:
+                return self._chat_view(target, STATE_NEEDS_RECOVERY, [])
         if pause_open:
             # The interrupted turn has settled; the task waits for the user's
             # continue/correction, which the resume path accepts once (D07).

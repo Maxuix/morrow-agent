@@ -19,6 +19,8 @@ from morrow.core.local_tools import TrackedCommandStatus, TrackedCommandView, Tr
 from morrow.core.runtime_policy import COMMAND_DURATION_MAX_MS
 
 TRACKED_OUTPUT_RETAIN_BYTES = 256 * 1024
+MAX_TRACKED_COMMANDS = 64
+MAX_RETAINED_TERMINALS = 4
 _POLL_CHUNK_BYTES = 8 * 1024
 _RELEASE_REASONS = frozenset({"cancel", "terminate", "accept", "open"})
 
@@ -60,6 +62,24 @@ class TrackedProcessRegistry:
     def __init__(self) -> None:
         self._items: dict[str, TrackedExecution] = {}
         self._lock = threading.Lock()
+        self._starting = 0
+
+    def _prune_locked(self) -> None:
+        """Keep recent tails. Never evict live groups or unclaimed validation evidence."""
+        eligible = []
+        for item in self._items.values():
+            self._refresh(item)
+            if item.status is TrackedCommandStatus.RUNNING:
+                continue
+            if item.validation_kind and item.terminal_fact is None:
+                continue
+            if _group_alive(item.spawned.process.pid) or any(
+                not r.done() for r in item.spawned.readers
+            ):
+                continue
+            eligible.append(item.execution_id)
+        for key in eligible[:-MAX_RETAINED_TERMINALS]:
+            del self._items[key]
 
     def has_running(self) -> bool:
         """Cancellation is not process exit; refresh actual process state under the registry lock."""
@@ -99,7 +119,19 @@ class TrackedProcessRegistry:
             adapter, "persistent_acceptance_stdio", False
         ):
             spawn_args["persistent_stdio"] = True
-        spawned = await adapter.spawn(**spawn_args)
+        with self._lock:
+            self._prune_locked()
+            if len(self._items) + self._starting >= MAX_TRACKED_COMMANDS:
+                raise TrackedProcessError(
+                    "process_failed", "跟踪进程已达上限，请先轮询验证结果或停止进程"
+                )
+            self._starting += 1
+        try:
+            spawned = await adapter.spawn(**spawn_args)
+        except BaseException:
+            with self._lock:
+                self._starting -= 1
+            raise
         execution = TrackedExecution(
             execution_id="exec_" + secrets.token_hex(12),
             session_id=session_id,
@@ -115,6 +147,7 @@ class TrackedProcessRegistry:
             secret_bytes=secret_bytes,
         )
         with self._lock:
+            self._starting -= 1
             self._items[execution.execution_id] = execution
         return execution
 
@@ -197,6 +230,7 @@ class TrackedProcessRegistry:
                 execution.stop_requested = True
                 self._apply(_observe(True, execution.spawned.process.returncode, True), execution)
                 signalled.append(execution)
+            self._prune_locked()
         for execution in signalled:
             execution.adapter.request_stop(execution.spawned)
         return tuple(item.execution_id for item in signalled)
@@ -249,7 +283,7 @@ class TrackedProcessRegistry:
         if execution is None:
             raise TrackedProcessError(
                 "not_found",
-                "没有这个执行。poll 和 stop 不会启动新进程。",
+                "执行不存在或已过期。poll 和 stop 不会启动新进程。",
             )
         same_task = execution.session_id == session_id and execution.task_id == task_id
         same_session_service = (

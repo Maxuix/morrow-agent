@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from datetime import datetime
 from typing import Protocol, Self, TypeVar
 
 from morrow.core.artifacts import ArtifactMetadata
 from morrow.core.context import ContextCheckpoint, SessionLineage
 from morrow.core.domain import (
     ArtifactReference,
+    ContextRunSummary,
     DurableAgentRun,
     DurableConversationRecord,
     DurableSession,
@@ -124,6 +126,8 @@ class ConversationJournalPort(Protocol):
         self, workspace_id: str, session_id: str
     ) -> tuple[DurableConversationRecord, ...]: ...
 
+    def turn_stopped_for_budget(self, workspace_id: str, session_id: str, turn_id: str) -> bool: ...
+
     def load_effective_records(
         self, workspace_id: str, session_id: str
     ) -> tuple[DurableConversationRecord, ...]: ...
@@ -153,6 +157,14 @@ class AgentRunPort(Protocol):
     def list_session_agent_runs(
         self, workspace_id: str, session_id: str
     ) -> tuple[DurableAgentRun, ...]: ...
+
+    def context_run_summaries(
+        self,
+        workspace_id: str,
+        session_id: str,
+        task_run_id: str | None,
+        workflow_ids: Sequence[str],
+    ) -> tuple[ContextRunSummary, ...]: ...
 
     def get_permission_snapshot(
         self, workspace_id: str, permission_snapshot_id: str
@@ -192,6 +204,10 @@ class AgentRunObservabilityPort(Protocol):
     def list_model_requests(
         self, workspace_id: str, agent_run_id: str
     ) -> tuple[ModelRequestObservation, ...]: ...
+
+    def recent_model_requests(
+        self, workspace_id: str, agent_run_id: str, limit: int
+    ) -> tuple[tuple[ModelRequestObservation, ...], int]: ...
 
     def get_agent_run_terminal_metrics(
         self, workspace_id: str, agent_run_id: str
@@ -504,7 +520,13 @@ class RecoveryJournalPort(ToolExecutionJournalPort, TransactionalJournalPort, Pr
 
     def get_open_report(self, workspace_id: str, session_id: str) -> RecoveryReport | None: ...
 
-    def save_report(self, workspace_id: str, report: RecoveryReport) -> RecoveryReport: ...
+    def save_report(
+        self,
+        workspace_id: str,
+        report: RecoveryReport,
+        *,
+        expected_report: RecoveryReport | None = None,
+    ) -> RecoveryReport: ...
 
     def get_recovery_receipt(
         self, workspace_id: str, session_id: str, command_id: str
@@ -530,6 +552,8 @@ class ArtifactMetadataJournalPort(Protocol):
 
     def get_artifact(self, workspace_id: str, artifact_id: str) -> ArtifactMetadata | None: ...
 
+    def artifact_is_registered(self, artifact_id: str) -> bool: ...
+
     def list_artifacts(
         self,
         workspace_id: str,
@@ -548,6 +572,16 @@ class ArtifactMetadataJournalPort(Protocol):
 
     def artifact_bytes_for_task(self, workspace_id: str, task_run_id: str) -> int: ...
 
+    def workspace_snapshot_bytes(self, workspace_id: str) -> int: ...
+
+    def expired_workspace_snapshots(
+        self, workspace_id: str, at: datetime
+    ) -> tuple[ArtifactMetadata, ...]: ...
+
+    def workspace_snapshot_can_expire(
+        self, workspace_id: str, artifact_id: str, at: datetime
+    ) -> bool: ...
+
     def list_artifact_references(
         self, workspace_id: str, artifact_id: str
     ) -> tuple[ArtifactReference, ...]: ...
@@ -555,6 +589,12 @@ class ArtifactMetadataJournalPort(Protocol):
 
 class ArtifactJournalPort(ArtifactMetadataJournalPort, ToolExecutionJournalPort, Protocol):
     """Artifact metadata plus execution references used by ArtifactService."""
+
+    def transact(self, work: Callable[[Self], T]) -> T: ...
+
+    def transact_once(self, work: Callable[[Self], T]) -> T: ...
+
+    def after_commit(self, callback: Callable[[], None]) -> None: ...
 
 
 class TaskJournalPort(

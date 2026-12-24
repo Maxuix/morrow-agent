@@ -39,13 +39,27 @@ class ConfigurationStateError(RuntimeError):
     """The Profile store rejected an otherwise valid write."""
 
 
+class ProfilePublicationError(ConfigurationStateError):
+    """The replacement may already be visible even though sync failed."""
+
+    def __init__(self, revision: int | None):
+        self.revision = revision
+        self.publication = (
+            "published_durability_unconfirmed"
+            if revision is not None
+            else "publication_unconfirmed"
+        )
+        super().__init__(
+            f"画像第 {revision} 版已可见，但持久化未确认，请重新加载核对。"
+            if revision is not None
+            else "画像发布结果未确认，请重新加载核对。"
+        )
+
+
 class ConfigPatchService:
     """Prepare and apply optimistic single-field Profile changes."""
 
-    def __init__(
-        self, project_store, global_store, workspace_id: str, session=None, **_ignored
-    ) -> None:
-        del global_store
+    def __init__(self, project_store, workspace_id: str, session=None) -> None:
         self.project_store = project_store
         self.workspace_id = workspace_id
         self.session = session
@@ -78,6 +92,26 @@ class ConfigPatchService:
             current.revision or 0,
             current.presence,
         )
+
+    def _sync_session(self, state):
+        if self.session is not None:
+            self.session.profile = state.profile
+            self.session.profile_revision = state.revision
+            self.session.profile_presence = state.presence
+
+    def _check_write(self, written):
+        if written.status is StateWriteStatus.REVISION_CONFLICT:
+            raise ConfigurationConflictError("配置版本已变化，请重试")
+        if written.status is StateWriteStatus.OK:
+            return
+        if written.error in {"published_durability_unconfirmed", "publication_unconfirmed"}:
+            if self.session is not None:
+                try:
+                    self._sync_session(self._state_for("workspace", "profile"))
+                except ConfigurationReadOnlyError:
+                    self.session.read_only = True
+            raise ProfilePublicationError(written.revision)
+        raise ConfigurationStateError("配置写入失败")
 
     def _state(self, command: ConfigurationCommand) -> _State:
         return self._state_for(command.scope, command.target)
@@ -157,7 +191,7 @@ class ConfigPatchService:
             )
         return command.model_copy(update={"operation": "set", "value": old_value})
 
-    def prepare(self, command: ConfigurationCommand, **_ignored) -> PreparedConfigurationChange:
+    def prepare(self, command: ConfigurationCommand) -> PreparedConfigurationChange:
         command = self._command(command)
         state = self._state(command)
         if command.operation == "reset":
@@ -219,6 +253,7 @@ class ConfigPatchService:
         if not operation_id.strip():
             raise ConfigurationValidationError("operation_id 不能为空")
         state = self._state(prepared.command)
+        self._sync_session(state)
         current_digest = configuration_state_digest(state.presence, state.profile)
         if (
             prepared.changed
@@ -247,10 +282,7 @@ class ConfigPatchService:
                 self.workspace_id, candidate, expected_revision=state.revision
             )
             presence = StatePresence.PRESENT
-        if written.status is StateWriteStatus.REVISION_CONFLICT:
-            raise ConfigurationConflictError("配置版本已变化，请重试")
-        if written.status is not StateWriteStatus.OK:
-            raise ConfigurationStateError("配置写入失败")
+        self._check_write(written)
         if self.session is not None:
             self.session.profile = candidate
             self.session.profile_revision = written.revision or 0
@@ -290,6 +322,7 @@ class ConfigPatchService:
         if expected_revision < 0:
             raise ConfigurationValidationError("expected_revision 必须是非负整数")
         state = self._state_for("workspace", "profile")
+        self._sync_session(state)
         if state.revision != expected_revision:
             raise ConfigurationConflictError("Profile 版本已变化，请重新读取后再保存")
         try:
@@ -302,10 +335,7 @@ class ConfigPatchService:
         written = self.project_store.write_profile(
             self.workspace_id, validated, expected_revision=state.revision
         )
-        if written.status is StateWriteStatus.REVISION_CONFLICT:
-            raise ConfigurationConflictError("配置版本已变化，请重试")
-        if written.status is not StateWriteStatus.OK:
-            raise ConfigurationStateError("配置写入失败")
+        self._check_write(written)
         revision = written.revision or 0
         if self.session is not None:
             self.session.profile = validated

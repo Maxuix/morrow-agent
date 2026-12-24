@@ -108,7 +108,12 @@ class WorkflowEventEmitter:
                 created_at=self.clock(),
             ),
         )
+        payload_snapshot = dict(event.payload)
         self.journal.after_commit(lambda: self.hub.publish(event.cursor))
         for subscriber in tuple(self.subscribers):
-            subscriber(event_type, aggregate_kind, aggregate_id, payload)
+            self.journal.after_commit(
+                lambda subscriber=subscriber: subscriber(
+                    event_type, aggregate_kind, aggregate_id, payload_snapshot
+                )
+            )
         return event

@@ -188,6 +188,26 @@ class SqliteConversationJournal:
 
         return self.backend.transact(work)
 
+    def get_record(self, workspace_id, session_id, record_id):
+        row = self.backend.read_one(
+            "SELECT r.record_id,r.session_id,r.conversation_position,r.kind,r.payload_json "
+            "FROM conversation_records r JOIN sessions s ON s.session_id=r.session_id "
+            "WHERE s.workspace_id=? AND r.session_id=? AND r.record_id=?",
+            (workspace_id, session_id, record_id),
+        )
+        return _record_from_row(row) if row is not None else None
+
+    def recent_user_record_ids(self, workspace_id, session_id, limit):
+        rows = self.backend.read_all(
+            "SELECT r.record_id FROM conversation_records r "
+            "JOIN sessions s ON s.session_id=r.session_id "
+            "WHERE s.workspace_id=? AND r.session_id=? AND r.kind='message' "
+            "AND json_extract(r.payload_json,'$.role')='user' "
+            "ORDER BY r.conversation_position DESC LIMIT ?",
+            (workspace_id, session_id, limit),
+        )
+        return tuple(row[0] for row in rows)
+
     def load_records(
         self, workspace_id: str, session_id: str
     ) -> tuple[DurableConversationRecord, ...]:
@@ -248,6 +268,18 @@ class SqliteConversationJournal:
             return (*prefix, *local)
 
         return visit(session_id, 0)
+
+    def turn_stopped_for_budget(self, workspace_id, session_id, turn_id):
+        from morrow.core.models import AgentStopCode
+
+        row = self.backend.read_one(
+            "SELECT json_extract(r.payload_json,'$.stop_code') FROM conversation_records r "
+            "JOIN sessions s USING(session_id) WHERE s.workspace_id=? AND r.session_id=? "
+            "AND r.kind='terminal' AND json_extract(r.payload_json,'$.turn_id')=? "
+            "ORDER BY r.conversation_position DESC LIMIT 1",
+            (workspace_id, session_id, turn_id),
+        )
+        return row is not None and row[0] == AgentStopCode.CONTEXT_BUDGET.value
 
     def get_receipt(
         self, workspace_id: str, session_id: str, client_message_id: str

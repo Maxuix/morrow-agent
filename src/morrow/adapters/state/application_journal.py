@@ -125,6 +125,16 @@ class SqliteApplicationJournal:
             return None
         return _receipt_from_row(row)
 
+    def has_foreign_receipt(self, workspace_id: str, command_id: str) -> bool:
+        return (
+            self.backend.read_one(
+                "SELECT 1 FROM command_receipts "
+                "WHERE receipt_kind = 'application_command' AND receipt_key = ? AND workspace_id != ?",
+                (command_id, workspace_id),
+            )
+            is not None
+        )
+
     def put_receipt(
         self, workspace_id: str, receipt: ApplicationCommandReceipt
     ) -> ApplicationCommandReceipt:

@@ -2,7 +2,7 @@
 /*
  * Bundle budget check for the GUI build output. Plain node, no deps.
  * Fails (exit 1) if:
- *   - total JS across dist exceeds 1900 KiB
+ *   - total JS across dist exceeds 2000 KiB
  *   - any single JS file exceeds 500 KiB
  *   - total CSS across dist exceeds 120 KiB
  *   - any font asset is not .woff2
@@ -11,49 +11,17 @@ import { readdirSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const DIST = fileURLToPath(new URL('../../src/morrow/gui_static', import.meta.url))
+const DIST =
+  process.env.MORROW_GUI_DIST ??
+  fileURLToPath(new URL('../../src/morrow/gui_static', import.meta.url))
 
-// Total JS still counts every emitted chunk, including vendor. The previous
-// 720 KiB cap was a single-bundle ceiling with ~3 KiB of slack. Vendor split
-// does not shrink that total; it keeps React / xyflow off the app chunk so
-// product code can grow. 500 KiB is the per-file gate that matches Vite's
-// large-chunk warning.
-//
-// The combined ceiling moved 800 -> 832 KiB with the preference-profile-ui
-// plan: the graphical preference surface (list, editor, history, ordered
-// batch) replaced the old ContextDrawer editors and netted ~9 KiB while the
-// old forms were deleted, and lazy loading cannot reduce the total because
-// every emitted chunk is counted. The user explicitly asked for a higher
-// ceiling (2026-09-08), so 832 KiB (+4%) leaves ~29 KiB of deliberate
-// headroom; the per-file 500 KiB gate and the CSS gate stay unchanged, so an
-// unbounded regression still fails the build. Recorded in
-// docs/acceptance/preference-profile-ui-redesign.md.
-//
-// Workbench refactor transition (2026-09-11): the Inspector shell lands while
-// the legacy panels still ship (they migrate in packages 5/8 and are deleted
-// in package 10). The user explicitly raised the ceiling to 1000 KiB so the
-// remaining packages do not churn the gate; package 10 must still record the
-// final total against the 832 KiB pre-refactor baseline in the delivery
-// report. Recorded in
-// docs/decisions/gui-workbench-transitional-js-budget-2026-09-11.md.
-//
-// Mature text rendering (2026-09-16, subplan 2 of
-// workflow-delivery-preview-2026-09-16): the self-written Markdown parser and
-// textarea-overlay editor were replaced by react-markdown + remark-gfm and
-// CodeMirror 6 (@uiw/react-codemirror) with the seven required language
-// families. Measured on this branch: 983.5 KiB before the swap, 1795.2 KiB
-// after it (net +811.7 KiB). The increment is library code, not app code:
-// markdown vendor 153.6, CodeMirror core 365.7 and languages 297.5 KiB. It
-// was minimised first: only the required languages, one default theme, no
-// all-language/all-theme aggregate packages, static Lezer highlighting for
-// fenced blocks (no EditorView per block), and the replaced implementations
-// deleted. The plan forbids returning to the hand-written renderers for
-// budget reasons, so the total ceiling moves 1000 -> 1900 KiB (+5.9% over
-// the measured total). The per-file 500 KiB gate and the CSS gate stay
-// unchanged, so an unbounded regression still fails the build. Recorded in
-// docs/acceptance/workflow-delivery-preview-2026-09-16.md and .agent/PLAN.md
-// section 5.
-const JS_BUDGET = 1900 * 1024
+// All emitted JS counts, including lazy and vendor chunks. The current aggregate
+// budget includes react-markdown/GFM, the CodeMirror core and language bundles,
+// and final Stage 2 M04/M05 workspace/session/directory modules (1900 -> 1960 -> 1980 KiB),
+// relaxed to 2000 KiB per owner authorization for F-JOINT-02 so verified Node 24/26
+// builds clear the 8 KiB headroom warning (24864 bytes headroom).
+// The per-file limit is independent of the aggregate limit.
+const JS_BUDGET = 2000 * 1024
 const JS_CHUNK_BUDGET = 500 * 1024
 const CSS_BUDGET = 120 * 1024
 const FONT_EXTENSIONS = new Set(['.woff2', '.woff', '.ttf', '.otf', '.eot'])
@@ -101,12 +69,22 @@ console.log('--------------------')
 console.log(
   `  JS total:    ${fmt(jsBytes).padStart(10)}  (budget ${fmt(JS_BUDGET)})`,
 )
+const jsHeadroom = JS_BUDGET - jsBytes
+console.log(`  JS headroom: ${jsHeadroom} bytes`)
+if (jsHeadroom >= 0 && jsHeadroom < 8 * 1024) {
+  console.warn('  JS headroom is below 8 KiB; review bundle growth before adding modules.')
+}
+const maxJs = rows.find(({ rel }) => rel.endsWith('.js'))
 console.log(
-  `  JS chunk:    ${fmt(JS_CHUNK_BUDGET).padStart(10)}  (per .js file)`,
+  `  JS chunk:    ${fmt(maxJs?.size ?? 0).padStart(10)}  (max ${maxJs?.rel ?? 'none'}, limit ${fmt(JS_CHUNK_BUDGET)})`,
 )
 console.log(
   `  CSS total:   ${fmt(cssBytes).padStart(10)}  (budget ${fmt(CSS_BUDGET)})`,
 )
+console.log(`  CSS headroom: ${CSS_BUDGET - cssBytes} bytes`)
+if (CSS_BUDGET - cssBytes >= 0 && CSS_BUDGET - cssBytes < 4 * 1024) {
+  console.warn('  CSS headroom is below 4 KiB; review stylesheet growth before adding utilities.')
+}
 console.log(`  Fonts total: ${fmt(fontBytes).padStart(10)}  (woff2 only)`)
 console.log(`  Other:       ${fmt(otherBytes).padStart(10)}`)
 console.log(`  All files:   ${fmt(totalBytes).padStart(10)}  (${rows.length} files)`)

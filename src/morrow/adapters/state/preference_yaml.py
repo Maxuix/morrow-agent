@@ -275,11 +275,15 @@ class PreferenceYamlStore:
                 self._backup(path)
             next_value = _with_revision(value, current.revision + 1)
             _write_bytes(path, _yaml_bytes(next_value), self.failure_injector)
-            return (
-                self._load_global(_read_raw(path))
-                if scope == "global"
-                else self.load_workspace(workspace_id or "")
-            )
+            if scope != "global":
+                return self.load_workspace(workspace_id or "")
+            try:
+                visible = self._load_global(_read_raw(path))
+            except (OSError, RuntimeError, ValueError):
+                raise PreferenceYamlIoError("publication_unconfirmed") from None
+            if visible.status is not PreferenceYamlLoadStatus.OK or visible.value != next_value:
+                raise PreferenceYamlIoError("publication_unconfirmed")
+            return visible
 
     def _backup(self, path: Path) -> None:
         try:

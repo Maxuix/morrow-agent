@@ -68,7 +68,9 @@ class SkillManagementQueries:
                     "status": status,
                     "enabled": status.enabled,
                     "versions": versions,
-                    "usage": self.services.usage.list(skill_id=status.skill_id, limit=100)
+                    "usage": self.services.usage.list(
+                        skill_id=status.skill_id, version_scope=scope, limit=100
+                    )
                     if self.services.usage
                     else (),
                 }

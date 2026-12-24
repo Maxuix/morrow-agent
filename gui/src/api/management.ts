@@ -47,6 +47,44 @@ export interface ResolvedContext {
   knowledge: { selection: { record_id: string; revision: number }; revision: KnowledgeRevision | null }[]
   memory_selection_id: string | null; pending_learning_count: number; convention_count: number
   language: string | null; verbosity: string | null
+  available_requests?: { model_request_id: string; attempt_ordinal: number; purpose: string; state: string; admitted_at: string }[]
+  request_list_omitted_count?: number
+  request_inspection?: RequestContextInspection
+}
+export interface RequestContextSource {
+  kind: string; label: string; source_id: string; state: string; reason_label: string
+  path?: string | null; scope?: string | null; targets?: string[]; version?: string | null
+  content_sha256?: string | null; hash_domain?: string; extent?: string
+  start_line?: number | null; end_line?: number | null
+  start_byte?: number | null; end_byte?: number | null
+  byte_domain?: 'decoded_utf8' | 'artifact_bytes' | null
+  byte_count?: number | null; evidence_refs?: string[]; count?: number
+  current_status: string; body_status: string
+}
+export interface RequestContextInspection {
+  status: 'recorded' | 'not_recorded' | 'no_requests'
+  model_request_id: string | null; agent_run_id?: string; attempt_ordinal?: number
+  message?: string | null; context_revision?: number; revision_digest?: string
+  coverage?: string; unknown_access_count?: number; omitted_count?: number
+  estimated_context_tokens?: number; estimator?: string; compaction_boundary?: number
+  conflict_audit?: string
+  evidence_bundles?: {
+    entry_id: string; status: 'recorded' | 'unavailable'; message?: string
+    history_page?: {
+      page: number; total: number; has_more: boolean
+      items: {kind: string; reference: Record<string, unknown>; content?: string; content_truncated?: boolean}[]
+    }
+    value?: {
+      history?: {goals_count: number; constraints_count: number; facts_count: number; executions_count?: number}
+      evidence_digest: string; goals: { record_id: string | null; position: number }[]
+      facts: { execution_id: string; kind: string; validator_kind: string | null; status: string
+        exit_code: number | null; current_status: string; coverage: string
+        files: { path: string; sha256: string }[]; artifact_ids: string[] }[]
+      pending: { reference_id: string; kind: string; status: string }[]
+      unknown_execution_ids: string[]; omitted_file_count: number; omitted_unknown_count: number
+    }
+  }[]
+  groups: { key: string; label: string; sources: RequestContextSource[] }[]
 }
 export interface PreferencePage {
   document: { scope: Scope; revision: number; entries: Preference[] }
@@ -56,11 +94,11 @@ export interface PreferencePage {
 }
 export interface Knowledge {
   head: { knowledge_id: string; semantic_key: string; category: string; status: ManagedStatus; row_version: number }
-  revision: KnowledgeRevision | null; timeline: KnowledgeRevision[]
+  revision: KnowledgeRevision | null; timeline: KnowledgeRevision[]; next_cursor?: string | null
   evidence: { evidence_id: string; source_kind: string; excerpt_redacted: string | null }[]
 }
 export interface LearningPage {
-  candidates: { expired?: boolean; candidate: { candidate_id: string; candidate_type: string; status: string
+  candidates: { skill_draft_status?: string; published_version_id?: string | null; expired?: boolean; candidate: { candidate_id: string; candidate_type: string; status: string
     row_version: number; semantic_key: string; proposed_scope: string; proposed_payload: Record<string, unknown> }
     evidence: { evidence_id: string; source_kind: string; excerpt_redacted: string | null }[]
     target: { statement: string | null; reason: string | null }; conflicts: { candidate_id: string }[]
@@ -82,7 +120,7 @@ export interface ManagedSkill {
   versions: { version: { version_id: string; display_version: string | null; tree_digest: string; source_kind: string }
     summary: string | null; manifest: { required_tools: string[]; required_mcp_servers: string[]; requested_permissions: string[] } | null
     scripts: string[]; inspection_error: string | null }[]
-  usage: { usage_id: string; version_id: string; terminal_status: string }[]
+  usage: { usage_id: string; version_id: string; status: string; agent_run_id: string }[]
 }
 export interface SkillDraft {
   draft: { draft_id: string; name: string; status: string; row_version: number; revision: number

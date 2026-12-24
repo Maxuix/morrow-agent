@@ -6,11 +6,14 @@ import json
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 
+from morrow.adapters.state.session_metadata import SessionMetadataJournal
 from morrow.adapters.state.transaction import SqliteJournalBackend
 from morrow.core.agent_runs import WorkflowAgentRunRef
+from morrow.core.application import ApplicationError
 from morrow.core.capabilities import AccessScope, ApprovalMode, ProcessIsolation
 from morrow.core.domain import (
     AgentRunSnapshot,
+    ContextRunSummary,
     DurableAgentRun,
     DurableTaskRun,
     DurableTurn,
@@ -156,7 +159,11 @@ class SqliteRunPermissionJournal:
             "WHERE n.agent_run_id=?",
             (run.agent_run_id,),
         )
-        if row is None:
+        return self._attach_workflow_ref(run, row)
+
+    @staticmethod
+    def _attach_workflow_ref(run, row):
+        if row is None or row[0] is None:
             return run
         ref = WorkflowAgentRunRef(
             workflow_revision_id=row[0],
@@ -172,14 +179,54 @@ class SqliteRunPermissionJournal:
     ) -> tuple[DurableAgentRun, ...]:
         rows = self.backend.read_all(
             "SELECT r.agent_run_id, r.turn_id, r.session_id, r.resume_of_agent_run_id, "
-            "r.snapshot_json, r.created_at_unix, r.permission_snapshot_id FROM agent_runs r "
-            "JOIN sessions s ON s.session_id = r.session_id "
+            "r.snapshot_json, r.created_at_unix, r.permission_snapshot_id, "
+            "w.workflow_revision_id, n.workflow_run_id, n.node_run_id, n.node_id, n.attempt "
+            "FROM agent_runs r JOIN sessions s ON s.session_id = r.session_id "
+            "LEFT JOIN workflow_node_runs n ON n.agent_run_id=r.agent_run_id "
+            "LEFT JOIN workflow_runs w ON w.workflow_run_id=n.workflow_run_id "
             "WHERE r.session_id = ? AND s.workspace_id = ? "
             # Persisted timestamps have second precision; opaque IDs do not order admissions.
             "ORDER BY r.created_at_unix ASC, r.rowid ASC",
             (session_id, workspace_id),
         )
-        return tuple(self._with_workflow_ref(_agent_from_row(row)) for row in rows)
+        return tuple(self._attach_workflow_ref(_agent_from_row(row[:7]), row[7:]) for row in rows)
+
+    def context_run_summaries(self, workspace_id, session_id, task_run_id, workflow_ids):
+        # Resolve every owned execution segment without loading snapshot_json.
+        rows = self.backend.read_all(
+            """WITH nodes AS (
+                SELECT n.node_run_id,n.workflow_run_id,n.node_id,n.attempt,
+                       w.workflow_revision_id
+                FROM workflow_node_runs n JOIN workflow_runs w USING(workflow_run_id)
+                WHERE n.workspace_id=?1 AND w.workspace_id=?1
+                  AND n.workflow_run_id IN (SELECT value FROM json_each(?4))
+                  AND (?3 IS NULL OR w.root_task_run_id=?3 OR n.leaf_task_run_id=?3)
+            ), bindings AS (
+                SELECT g.agent_run_id,g.node_run_id FROM workflow_node_segments g
+                JOIN nodes USING(node_run_id,workflow_run_id) WHERE g.workspace_id=?1
+            ), ids AS (
+                SELECT r.agent_run_id FROM agent_runs r JOIN turns t USING(turn_id)
+                WHERE t.session_id=?2 AND r.session_id=?2 AND (?3 IS NULL OR t.task_run_id=?3)
+                UNION SELECT agent_run_id FROM bindings
+            )
+            SELECT r.agent_run_id,r.session_id,r.created_at_unix,s.metadata_json,
+                   n.workflow_revision_id,n.workflow_run_id,n.node_run_id,n.node_id,n.attempt
+            FROM ids JOIN agent_runs r USING(agent_run_id) JOIN sessions s USING(session_id)
+            LEFT JOIN bindings b USING(agent_run_id) LEFT JOIN nodes n USING(node_run_id)
+            WHERE s.workspace_id=?1 ORDER BY r.created_at_unix,r.rowid""",
+            (workspace_id, session_id, task_run_id, json.dumps(workflow_ids)),
+        )
+        summaries = []
+        for row in rows:
+            try:
+                title = SessionMetadataJournal.decode(row[3])["title"]
+            except ApplicationError:
+                title = None
+            item = ContextRunSummary(
+                agent_run_id=row[0], session_id=row[1], created_at=_from_unix(row[2]), title=title
+            )
+            summaries.append(self._attach_workflow_ref(item, row[4:]))
+        return tuple(summaries)
 
     def get_permission_snapshot(
         self, workspace_id: str, permission_snapshot_id: str

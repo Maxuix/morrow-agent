@@ -1,5 +1,6 @@
 """Session settings with independently explicit workspace/global default writes."""
 
+import asyncio
 from typing import Literal
 
 from pydantic import Field
@@ -11,6 +12,7 @@ from morrow.core.application import ApplicationError, ApplicationErrorCode
 from morrow.core.domain import session_can_start_work
 from morrow.core.models import ChatSettings, ProtocolModel
 from morrow.core.runtime_policy import ComputerUseSettings
+from morrow.server.workspaces import request_workspace
 
 
 class SettingsRequest(ProtocolModel):
@@ -30,10 +32,10 @@ class LocalCandidatesRequest(ProtocolModel):
 
 def settings_routes(host, parse):
     def context(request):
-        return host.context.workspaces.get(request.path_params["workspace_id"])
+        return request_workspace(host, request)
 
     async def settings(request):
-        sid = request.path_params["session_id"]
+        sid = request.path_params.get("session_id")
         if request.method == "GET":
             return JSONResponse(
                 await host.execute_query(lambda: context(request).chat.settings.view(sid))
@@ -44,10 +46,17 @@ def settings_routes(host, parse):
             c = context(request)
             value = c.chat.settings.put(sid, body.scope, body.settings, body.expected_revision)
             if body.scope == "session":
+                asyncio.get_running_loop().call_soon(c.workflow_drivers.reconcile)
                 c.chat.streams.changed(sid)
             else:
-                contexts = c.workspaces.contexts.values() if body.scope == "global" else (c,)
+                contexts = (
+                    c.workspaces.contexts.values()
+                    if body.scope == "global" and c.workspaces is not None
+                    else (c,)
+                )
                 for ctx in contexts:
+                    ctx.emitter.emit("capabilities.changed", "workspace", ctx.workspace_id, {})
+                    asyncio.get_running_loop().call_soon(ctx.workflow_drivers.reconcile)
                     for subscribed in tuple(ctx.chat.streams.states):
                         ctx.chat.streams.changed(subscribed)
             return value
@@ -137,4 +146,5 @@ def settings_routes(host, parse):
             settings,
             methods=["GET", "POST"],
         ),
+        Route("/v1/workspaces/{workspace_id}/chat-settings", settings, methods=["GET", "POST"]),
     ]

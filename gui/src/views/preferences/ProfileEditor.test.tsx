@@ -38,17 +38,21 @@ function model(overrides: Partial<Model> = {}): Model {
 }
 
 describe('ProfileEditor contract', () => {
-  it('renders all six fields with their real values and disables saving when clean', () => {
-    const html = renderToStaticMarkup(<ProfileEditor model={model()} workspaceName="Morrow 工程" />)
+  it('shows read-only summary first without blank group forms, and expands all six fields on edit', () => {
+    const summary = renderToStaticMarkup(<ProfileEditor model={model()} workspaceName="Morrow 工程" />)
+    expect(summary).toContain('Morrow')
+    expect(summary).toContain('Python 3.12')
+    expect(summary).toContain('Ruff line-length 100')
+    expect(summary).not.toContain('Morrow 工程')
+    expect(summary).not.toContain('添加目标')
+    expect(summary).not.toContain('添加约束')
+
+    const editing = renderToStaticMarkup(<ProfileEditor model={model()} workspaceName="Morrow 工程" startEditing />)
     for (const label of ['项目名称', '项目概述', '技术栈', '项目目标', '项目约束', '项目约定']) {
-      expect(html).toContain(label)
+      expect(editing).toContain(label)
     }
-    expect(html).not.toContain('Morrow 工程')
-    expect(html).not.toContain('文档 r7')
-    expect(html).toContain('Ruff line-length 100')
-    expect(html).not.toContain('尚无未保存修改')
-    expect(html).not.toContain('描述项目，不会重命名工作区或目录。')
-    expect(html).toMatch(/<button[^>]*disabled[^>]*>保存项目画像/)
+    expect(editing).not.toContain('Morrow 工程')
+    expect(editing).toMatch(/<button[^>]*disabled[^>]*>保存项目画像/)
   })
 
   it('shows the draft, its dirty state and both save actions', () => {
@@ -64,11 +68,12 @@ describe('ProfileEditor contract', () => {
     expect(html).not.toMatch(/<button[^>]*disabled[^>]*>保存项目画像/)
   })
 
-  it('separates a missing profile from a failed read', () => {
+  it('separates a missing profile from a failed read and invites one goal first', () => {
     const empty = renderToStaticMarkup(
       <ProfileEditor model={model({ snapshot: { profile: null, revision: 0 } })} workspaceName="新工程" />,
     )
-    expect(empty).toContain('项目名称')
+    expect(empty).toContain('先补一句项目目标')
+    expect(empty).not.toContain('添加技术栈')
     expect(empty).not.toContain('加载失败')
     const failed = renderToStaticMarkup(
       <ProfileEditor model={model({ snapshot: null, queryError: '项目画像加载失败，请重试。' })} workspaceName="新工程" />,

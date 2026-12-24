@@ -1,4 +1,7 @@
+import '../../styles/preferences.css'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
+import { useModalFocus } from '../../components/useModalFocus'
 import type { DirtyGuard } from '../../state/navigation'
 
 /**
@@ -31,9 +34,10 @@ export function LeaveGuardDialog({
   onStay: () => void
   onKeepDraft?: () => void
 }): ReactNode {
+  const { dialog, initialFocus: stay } = useModalFocus(open)
   if (!open) return null
-  return (
-    <dialog className="pp-guard" open aria-labelledby="leave-guard-title">
+  return createPortal(
+    <dialog ref={dialog} className="pp-guard" aria-labelledby="leave-guard-title" onCancel={event => {event.preventDefault(); onStay()}}>
       <h2 id="leave-guard-title">{title}</h2>
       <p>{description}</p>
       <div className="pp-guard-actions">
@@ -44,9 +48,9 @@ export function LeaveGuardDialog({
           <button type="button" className="pp-button" onClick={onKeepDraft}>{keepDraftLabel ?? '保留草稿并离开'}</button>
         )}
         <button type="button" className="pp-button pp-danger" onClick={onDiscard}>{discardLabel}</button>
-        <button type="button" className="pp-button" onClick={onStay}>{stayLabel}</button>
+        <button ref={stay} type="button" className="pp-button" onClick={onStay}>{stayLabel}</button>
       </div>
-    </dialog>
+    </dialog>, document.body,
   )
 }
 
@@ -75,16 +79,34 @@ export function useLeavePrompt(): {
   settle: (ok: boolean) => void
 } {
   const [open, setOpen] = useState(false)
-  const resolver = useRef<((ok: boolean) => void) | null>(null)
+  const pending = useRef<{ promise: Promise<boolean>; resolve: (ok: boolean) => void } | null>(null)
   const confirmLeave = useCallback(() => {
+    if (pending.current !== null) return pending.current.promise
+    let resolve!: (ok: boolean) => void
+    const promise = new Promise<boolean>(settle => { resolve = settle })
+    pending.current = { promise, resolve }
     setOpen(true)
-    return new Promise<boolean>(resolve => { resolver.current = resolve })
+    return promise
   }, [])
   const settle = useCallback((ok: boolean) => {
+    const current = pending.current
+    pending.current = null
     setOpen(false)
-    const resolve = resolver.current
-    resolver.current = null
-    resolve?.(ok)
+    current?.resolve(ok)
+  }, [])
+  useEffect(() => () => {
+    const current = pending.current
+    pending.current = null
+    current?.resolve(false)
   }, [])
   return { open, confirmLeave, settle }
+}
+
+export function useDirtyLeaveGuard(
+  registerGuard: ((guard: DirtyGuard) => () => void) | undefined,
+  isDirty: boolean,
+) {
+  const prompt = useLeavePrompt()
+  useLeaveGuard(registerGuard, isDirty, () => (isDirty ? prompt.confirmLeave() : Promise.resolve(true)))
+  return prompt
 }

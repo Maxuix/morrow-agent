@@ -94,7 +94,8 @@ class SkillUsageService:
             tool_call_count=tool_call_count,
             artifact_refs=tuple(artifact_refs),
             facts_digest="0" * 64,
-            created_at=created_at or _now(self.clock),
+            # The operational journal stores whole UTC seconds.
+            created_at=(created_at or _now(self.clock)).replace(microsecond=0),
         )
         usage = usage.model_copy(update={"facts_digest": usage_digest(usage)})
         existing = self.journal.get_skill_usage(self.workspace_id, usage.usage_id)
@@ -150,6 +151,7 @@ class SkillUsageService:
         *,
         skill_id: str | None = None,
         version_id: str | None = None,
+        version_scope: str | None = None,
         agent_run_id: str | None = None,
         limit: int = 100,
         offset: int = 0,
@@ -158,6 +160,7 @@ class SkillUsageService:
             self.workspace_id,
             skill_id=skill_id,
             version_id=version_id,
+            version_scope=version_scope,
             agent_run_id=agent_run_id,
             limit=limit,
             offset=offset,

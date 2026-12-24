@@ -13,6 +13,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator
 
+from morrow.core.accounting import TaskAccountingSummary
 from morrow.core.artifacts import ArtifactKind
 from morrow.core.domain import (
     ARTIFACT_ID_PREFIX,
@@ -29,7 +30,7 @@ TASK_ARTIFACT_PREVIEW_TOTAL_BYTES = 512 * 1024
 
 ArtifactAvailability = Literal["available", "staging", "missing", "corrupt", "unavailable"]
 TaskArtifactSource = Literal[
-    "task_evidence", "registered_result", "workflow_output", "command_output"
+    "task_evidence", "registered_result", "workflow_output", "workflow_delivery", "command_output"
 ]
 ContentEncoding = Literal["utf8", "binary", "unknown"]
 
@@ -193,6 +194,7 @@ class TaskArtifactsWire(ProtocolModel):
     """Complete read model for the Artifacts and Terminal Inspector tabs."""
 
     validation_historical: bool = False
+    accounting: TaskAccountingSummary | None = None
 
     schema_version: Literal[TASK_ARTIFACTS_SCHEMA_VERSION] = TASK_ARTIFACTS_SCHEMA_VERSION
     session_id: str

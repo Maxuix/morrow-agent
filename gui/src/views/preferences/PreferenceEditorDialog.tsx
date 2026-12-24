@@ -75,7 +75,7 @@ export function PreferenceEditorDialog({
         </label>
         {mode === 'add' ? (
           <fieldset className="pp-scope">
-            <legend className="pp-field-title">作用范围</legend>
+            <legend className="pp-field-title">作用范围（添加前请确认）</legend>
             {(['workspace', 'global'] as const).map(value => (
               <label key={value} className="pp-radio">
                 <input
@@ -88,7 +88,11 @@ export function PreferenceEditorDialog({
                 {value === 'workspace' ? '当前工作区' : '所有工作区（全局）'}
               </label>
             ))}
-
+            <p className="pp-hint" role="status">
+              {target === 'global'
+                ? '全局规则会影响所有工作区；如当前项目存在同名规则，项目规则优先。'
+                : '仅作用于当前工作区；冲突时会覆盖全局规则。'}
+            </p>
           </fieldset>
         ) : (
           <p className="pp-hint">
@@ -98,7 +102,7 @@ export function PreferenceEditorDialog({
         {shown && <p className="pp-error" role="alert">{shown}</p>}
         <div className="pp-dialog-actions">
           <button type="button" className="pp-button pp-primary" disabled={busy} onClick={submit}>
-            {mode === 'add' ? '添加偏好' : '保存修改'}
+            {mode === 'add' ? (target === 'global' ? '添加到全局' : '添加偏好') : '保存修改'}
           </button>
           <button type="button" className="pp-button" onClick={onCancel}>取消</button>
         </div>

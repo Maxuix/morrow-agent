@@ -8,9 +8,10 @@ from datetime import datetime
 from typing import Literal
 
 from morrow.application.compaction_persistence import compaction_entries_from_checkpoints
+from morrow.application.execution_pause import ExecutionPauseService
 from morrow.application.preferences.jobs import PreferenceReviewJobEnqueuer
 from morrow.application.preferences.run_projection import select_run_preferences
-from morrow.application.recovery import RecoveryService
+from morrow.application.recovery import RecoveryService, recovery_tool_envelope
 from morrow.application.tasks import TaskOutcomeAssembler, TaskService
 from morrow.core.agent_runs import PreparedAgentRunSpec
 from morrow.core.application import ApplicationError, ApplicationErrorCode
@@ -35,6 +36,7 @@ from morrow.core.domain import (
     session_can_start_work,
     sha256_digest,
 )
+from morrow.core.execution import ToolExecutionDisposition, ToolExecutionState
 from morrow.core.journal import TurnLifecycleJournalPort
 from morrow.core.memory_selection import MemoryQuery, MemorySelection
 from morrow.core.memory_selection_ports import (
@@ -185,7 +187,7 @@ class TurnSubmissionCoordinator:
         # failure raises here so the ordinary error path closes the leaf.
         leaf_bindings: tuple = ()
         if self.workflow_leaf is not None and terminal.finish_reason is FinishReason.STOP:
-            leaf_bindings = self.workflow_leaf.prepare_terminal_outputs()
+            leaf_bindings = self.workflow_leaf.output_committer.prepare_terminal_outputs()
 
         def work(txn: TurnLifecycleJournalPort) -> bool:
             writer.persist_with_records(planned)
@@ -198,7 +200,7 @@ class TurnSubmissionCoordinator:
                     terminal=terminal,
                 )
             if self.workflow_leaf is not None:
-                clear_task = self.workflow_leaf.apply_terminal_in_txn(
+                clear_task = self.workflow_leaf.output_committer.apply_terminal_in_txn(
                     txn,
                     session,
                     terminal,
@@ -208,11 +210,10 @@ class TurnSubmissionCoordinator:
             else:
                 clear_task = self._apply_task_terminal_in_txn(txn, session, terminal)
                 if terminal.finish_reason is FinishReason.INTERRUPTED:
-                    from morrow.application.task_continuity import save_chat_interruption
-
-                    save_chat_interruption(
+                    ExecutionPauseService(
+                        txn, workspace_id=self.workspace_id
+                    ).record_chat_interruption(
                         txn,
-                        workspace_id=self.workspace_id,
                         session_id=session.session_id,
                         state=self.state,
                         terminal=terminal,
@@ -306,7 +307,7 @@ class TurnSubmissionCoordinator:
             return result
         if prompt_projection is None and self.prompt_assembler is not None:
             try:
-                prompt_projection = self.prompt_assembler.prepare_for_task()
+                prompt_projection = self.prompt_assembler.prepare_for_user_input(user_input)
             except Exception as exc:
                 raise StorageError(
                     StorageErrorCode.NEEDS_REPAIR,
@@ -426,7 +427,7 @@ class TurnSubmissionCoordinator:
                 created_at=stamp,
             )
             if self.workflow_leaf is not None:
-                self.workflow_leaf.create_turn_in_txn(txn, durable_turn)
+                self.workflow_leaf.admission.create_turn_in_txn(txn, durable_turn)
             else:
                 txn.create_turn(self.workspace_id, durable_turn)
             if follow_up_task is not None:
@@ -444,12 +445,12 @@ class TurnSubmissionCoordinator:
                     # Workflow leaf admission checks frozen evidence and revocation,
                     # never the mutable head; ordinary disable cannot reach an
                     # already-admitted Run.
-                    definition_skills = self.workflow_leaf.check_turn_admission_in_txn(
+                    definition_skills = self.workflow_leaf.admission.check_turn_admission_in_txn(
                         txn, prepared_spec
                     )
                     # Input binding joins the same authoritative transaction, so
                     # a Pause can never land between binding and admission.
-                    self.workflow_leaf.bind_node_inputs_in_txn(txn)
+                    self.workflow_leaf.admission.bind_node_inputs_in_txn(txn)
                 else:
                     from morrow.application.agent_definitions.admission import (
                         require_definition_admission,
@@ -472,14 +473,13 @@ class TurnSubmissionCoordinator:
             skill_plan = (
                 self.skill_selection.select(
                     agent_run_id=stored_agent_run_id,
-                    **(
-                        {
-                            "exact_version_ids": definition_skills,
-                            "available_tools": tuple(tool.function.name for tool in tools),
-                        }
-                        if definition_skills is not None
-                        else {}
-                    ),
+                    exact_version_ids=definition_skills,
+                    available_tools=tuple(tool.function.name for tool in tools),
+                    available_mcp_servers=tuple(
+                        launch.server_id for launch in prepared_mcp_run.launch_snapshots
+                    )
+                    if prepared_mcp_run is not None
+                    else (),
                     user_input=user_input,
                     workspace_id=self.workspace_id,
                     now=stamp,
@@ -554,7 +554,7 @@ class TurnSubmissionCoordinator:
                 ),
             )
             if self.workflow_leaf is not None:
-                if self.workflow_leaf.parallel_read_digest is not None:
+                if self.workflow_leaf.admission.parallel_read_digest is not None:
                     from morrow.application.turn_permissions import build_permission_snapshot
 
                     permission = build_permission_snapshot(
@@ -570,7 +570,7 @@ class TurnSubmissionCoordinator:
                     txn.freeze_agent_run_permission_snapshot(
                         self.workspace_id, stored_agent_run_id, permission
                     )
-                self.workflow_leaf.admit_node_in_txn(
+                self.workflow_leaf.admission.admit_node_in_txn(
                     txn, agent_run_id=stored_agent_run_id, turn_id=turn_id
                 )
             if prepared_mcp_run is not None:
@@ -652,7 +652,11 @@ class TurnSubmissionCoordinator:
             session.skill_context_projection = None
             if exc.code is StorageErrorCode.NEEDS_REPAIR:
                 session.health = SessionHealth.QUARANTINED
-            raise
+                raise
+            # The user row and receipt have committed. Do not submit another turn
+            # or let the loop finalize this one without its frozen projection.
+            self._mark_needs_recovery(session)
+            return TurnSubmitResult("recovery", accepted.turn_id)
         self.state.turn_id = accepted.turn_id
         self.state.task_run_id = accepted.task_run_id
         self.state.agent_run_id = accepted.agent_run_id
@@ -897,6 +901,11 @@ class SessionRestoreCoordinator:
         try:
             checkpoints = self.journal.list_context_checkpoints(self.workspace_id, row.session_id)
             entries = compaction_entries_from_checkpoints(checkpoints)
+            from morrow.application.compaction_evidence import validate_saved_evidence
+
+            for entry in entries:
+                if hasattr(entry, "evidence"):
+                    validate_saved_evidence(entry.evidence, self.journal, self.workspace_id)
             session.restore_compaction_entries(entries)
         except (StorageError, ValueError):
             # A corrupt projection must never silently fall back to the full recent tail: doing so
@@ -905,7 +914,55 @@ class SessionRestoreCoordinator:
             session.restore_compaction_entries(())
             session.health = SessionHealth.QUARANTINED
 
+    def _repair_unpaired_refusals(self, session: Session) -> None:
+        """A pre-handler close can commit before its paired error message."""
+        pending = session.log.unresolved_call_ids
+        if (
+            not pending
+            or session.health is not SessionHealth.OK
+            or session.lifecycle is not SessionLifecycle.ACTIVE
+        ):
+            return
+        sid = session.session_id
+        records = self.journal.load_records(self.workspace_id, sid)
+        assistant = next((row for row in reversed(records) if row.payload.get("tool_calls")), None)
+        if assistant is None:
+            return
+        by_call = {
+            row.call_id: row
+            for row in self.journal.list_session_executions(self.workspace_id, sid)
+            if row.assistant_record_id == assistant.record_id
+        }
+        pairs = []
+        for call_id in pending:
+            row = by_call.get(call_id)
+            if (
+                row is None
+                or row.state is not ToolExecutionState.CLOSED
+                or row.executing_at is not None
+                or row.disposition
+                not in {
+                    ToolExecutionDisposition.DENIED,
+                    ToolExecutionDisposition.FAILED,
+                    ToolExecutionDisposition.CANCELLED,
+                }
+            ):
+                break
+            pairs.append((call_id, recovery_tool_envelope("执行前已终止，未运行工具")))
+        if pairs:
+            planned = session.log.plan_recovery_close(tuple(pairs))
+            writer = DurableConversationWriter(
+                session.log,
+                self.journal,
+                workspace_id=self.workspace_id,
+                session_id=sid,
+                id_source=self.recovery.id_source,
+            )
+            writer.persist_with_records(planned)
+            session.log.apply_committed(planned)
+
     def _restore_active_work(self, session: Session) -> None:
+        self._repair_unpaired_refusals(session)
         session.run_context_projection = None
         session.skill_context_projection = None
         report = self.recovery.discover(session.session_id, session.log)
@@ -947,6 +1004,7 @@ class SessionRestoreCoordinator:
                 self.workspace_id,
                 snapshot,
                 prompt_assembler=self.prompt_assembler,
+                agent_run_id=self.state.agent_run_id,
             )
             session.skill_context_projection = session.run_context_projection.skill_context
         except StorageError as exc:
@@ -1154,6 +1212,9 @@ def build_agent_run_snapshot(
         source_revisions=revisions,
         run_policy_digest=sha256_digest(canonical_json_bytes(run_policy.model_dump(mode="json"))),
         tool_schema_digest=sha256_digest(canonical_json_bytes(tool_payload)),
+        main_chat_toolset_version=(
+            prepared_spec.main_chat_toolset_version if prepared_spec else None
+        ),
         permission_profile_digest=sha256_digest(
             canonical_json_bytes(session.permission_profile.model_dump(mode="json"))
         ),

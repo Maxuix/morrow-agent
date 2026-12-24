@@ -1,5 +1,6 @@
+import type { WorkflowCardView, WorkflowOperation } from '../../api/chat'
 import type { StageFrame, TimelineItem } from '../../api/chat'
-import type { ApprovalWire, ControlReceiptWire } from '../../api/types'
+import type { ApprovalWire } from '../../api/types'
 import { uniqueApprovals } from '../../state/approvalDecision'
 import type { ActivityRun } from '../../state/activity'
 
@@ -7,7 +8,7 @@ import type { ActivityRun } from '../../state/activity'
  * Unified mixed-transcript merge (P10.1, D11/D15).
  *
  * One ordered entry list drives the whole chat transcript: timeline items,
- * execution regions, workflow task cards, durable control receipts, the live
+ * execution regions, workflow task cards, the live
  * reply draft and pending approvals. Nothing renders as a separately appended
  * block any more, and every entry carries a deterministic position:
  *
@@ -15,7 +16,6 @@ import type { ActivityRun } from '../../state/activity'
  * - execution regions and workflow cards anchor right after their host user
  *   message (turn id / task id), so plans and results stay where the task
  *   started — unanchorable runs fall back to the tail in arrival order;
- * - control receipts keep their durable created_at order after the spine;
  * - stage-frame fallback and the busy placeholder are regions too, so a
  *   duplicate trailing region cannot coexist with a real one;
  * - approvals anchor after their task's user message when possible; the draft
@@ -26,27 +26,13 @@ import type { ActivityRun } from '../../state/activity'
  * stream, this merge degrades to a pass-through.
  */
 
-/** One workflow task card as served by `/workflow-interactions`. */
-export interface WorkflowCardView {
-  client_message_id: string
-  position: number
-  text: string
-  status: string
-  workflow_run_id: string | null
-  task_run_id: string | null
-  run_status: string | null
-  outcome: {summary: string; task_status: string} | null
-  workflow: {workflow_definition_id: string; workflow_revision_id: string}
-}
-
 export type TranscriptEntry =
   | {kind: 'item'; id: string; item: TimelineItem}
-  | {kind: 'region'; id: string; run: ActivityRun; stages: StageFrame[]; placeholder?: 'pending'}
+  | {kind: 'region'; id: string; run: ActivityRun; stages: StageFrame[]; approvals?: ApprovalWire[]; placeholder?: 'pending'}
   | {kind: 'card'; id: string; card: WorkflowCardView}
-  | {kind: 'receipt'; id: string; receipt: ControlReceiptWire}
+  | {kind: 'operation'; id: string; operation: WorkflowOperation}
   | {kind: 'draft'; id: string; text: string}
   | {kind: 'approval'; id: string; approval: ApprovalWire}
-  | {kind: 'acceptance'; id: string}
 
 export interface TranscriptSource {
   items: TimelineItem[]
@@ -55,12 +41,11 @@ export interface TranscriptSource {
   /** Live stage frames backing regions and the no-activity fallback. */
   stageFrames: StageFrame[]
   busy: boolean
-  receipts: ControlReceiptWire[]
   cards: WorkflowCardView[]
+  operations?: WorkflowOperation[]
   draft: {message_id: string; text: string} | null
   approvals: ApprovalWire[]
-  /** Root task result is ready for acceptance. */
-  acceptReady: boolean
+  placeApprovalsInActivity?: boolean
   /** `wf:{workflow_run_id}` → root task run id, from the durable run view. */
   rootTaskOf?: (workflowRunId: string) => string | null
 }
@@ -87,7 +72,8 @@ export function buildTranscript(source: TranscriptSource): Transcript {
   const runs = mergeRuns(source.runs)
   const entries: TranscriptEntry[] = []
   // Anchors: execution region / workflow card → host item id.
-  const regionHost = new Map<string, ActivityRun>()
+  const regionHost = new Map<string, ActivityRun[]>()
+  const regionApprovals = new Map<string, ApprovalWire[]>()
   const cardHost = new Map<string, WorkflowCardView>()
   const approvalHost = new Map<string, ApprovalWire[]>()
   const trailingRuns: ActivityRun[] = []
@@ -100,13 +86,16 @@ export function buildTranscript(source: TranscriptSource): Transcript {
     let host: TimelineItem | undefined
     if (run.key.startsWith('turn:')) {
       const turnId = run.key.slice(5)
-      host = items.find(i => i.kind === 'user_message' && i.source.turn_id === turnId)
+      host = items.find(i => (i.kind === 'user_message' || i.kind === 'control_input') && i.source.turn_id === turnId)
     } else {
       const rootTask = run.key.startsWith('wf:') ? source.rootTaskOf?.(run.key.slice(3)) ?? null : null
       host = rootTask ? items.find(i => i.kind === 'user_message' && i.source.task_run_id === rootTask) : undefined
     }
-    if (host) regionHost.set(host.item_id, run)
-    else trailingRuns.push(run)
+    if (host) {
+      const regions = regionHost.get(host.item_id) ?? []
+      regions.push(run)
+      regionHost.set(host.item_id, regions)
+    } else trailingRuns.push(run)
   }
   const seenCards = new Set<string>()
   for (const card of source.cards) {
@@ -119,6 +108,19 @@ export function buildTranscript(source: TranscriptSource): Transcript {
       else entries.push({kind: 'card', id: `card:${card.client_message_id}`, card})
   }
   for (const approval of uniqueApprovals(source.approvals)) {
+    const region = source.placeApprovalsInActivity && approval.workflow_run_id
+      ? runs.find(run => run.items.some(item =>
+        (item.payload.kind === 'approval' && item.payload.approval_id === approval.approval_id)
+        || (item.identity.tool_execution_id ?? (item.payload.kind === 'tool' ? item.payload.tool_execution_id : null))
+          === approval.tool_execution_id,
+      ))
+      : undefined
+    if (region) {
+      const approvals = regionApprovals.get(region.key) ?? []
+      approvals.push(approval)
+      regionApprovals.set(region.key, approvals)
+      continue
+    }
     const host = items.find(item => item.kind === 'user_message' && item.source.task_run_id === approval.task_run_id)
     if (host) {
       const approvals = approvalHost.get(host.item_id) ?? []
@@ -128,16 +130,31 @@ export function buildTranscript(source: TranscriptSource): Transcript {
       trailingApprovals.push(approval)
     }
   }
+  const userItems = new Map(items.filter(item => item.kind === 'user_message')
+    .map(item => [item.source.record_id, item.item_id]))
+  const operationHosts = new Map<string | undefined, Extract<TranscriptEntry, {kind: 'operation'}>[]>()
+  const earlyOperations: Extract<TranscriptEntry, {kind: 'operation'}>[] = []
+  for (const operation of source.operations ?? []) {
+    const host = operation.origin_user_record_id ? userItems.get(operation.origin_user_record_id) : undefined
+    const entry = {kind: 'operation' as const, id: `operation:${operation.command_id}`, operation}
+    if (!host && operation.origin_user_record_id) {
+      earlyOperations.push(entry)
+      continue
+    }
+    const group = operationHosts.get(host)
+    if (group) group.push(entry)
+    else operationHosts.set(host, [entry])
+  }
   // Interleave anchored entries right after their host item, then tail entries.
-  const withAnchors: TranscriptEntry[] = []
+  const withAnchors: TranscriptEntry[] = [...earlyOperations]
   for (const entry of entries) {
-    withAnchors.push(entry)
-    const region = regionHost.get(entry.id)
-    if (region) {
+    withAnchors.push(entry, ...operationHosts.get(entry.id) ?? [])
+    for (const region of regionHost.get(entry.id) ?? []) {
       withAnchors.push({
         kind: 'region',
         id: `region:${region.key}`,
         run: region,
+        approvals: regionApprovals.get(region.key),
         stages: region.key.startsWith('wf:')
           ? source.stageFrames.filter(frame => frame.workflow_run_id === region.key.slice(3))
           : [],
@@ -152,19 +169,14 @@ export function buildTranscript(source: TranscriptSource): Transcript {
       }
     }
   }
-  // Durable control receipts keep their accepted order in the flow.
-  const receipts = [...source.receipts].sort((a, b) =>
-    a.created_at === b.created_at ? a.command_id.localeCompare(b.command_id) : a.created_at.localeCompare(b.created_at),
-  )
-  for (const receipt of receipts) {
-    withAnchors.push({kind: 'receipt', id: `receipt:${receipt.command_id}`, receipt})
-  }
+  withAnchors.push(...operationHosts.get(undefined) ?? [])
   // Unanchorable regions follow; the busy placeholder never duplicates them.
   for (const run of trailingRuns) {
     withAnchors.push({
       kind: 'region',
       id: `region:${run.key}`,
       run,
+      approvals: regionApprovals.get(run.key),
       stages: run.key.startsWith('wf:')
         ? source.stageFrames.filter(frame => frame.workflow_run_id === run.key.slice(3))
         : [],
@@ -187,6 +199,5 @@ export function buildTranscript(source: TranscriptSource): Transcript {
   for (const approval of trailingApprovals) {
     withAnchors.push({kind: 'approval', id: `approval:${approval.approval_id}`, approval})
   }
-  if (source.acceptReady) withAnchors.push({kind: 'acceptance', id: 'acceptance'})
   return {entries: withAnchors, empty: withAnchors.length === 0}
 }

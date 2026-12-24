@@ -38,7 +38,7 @@ def select_run_preferences(
             key = " ".join(entry.statement.split()).casefold()
             if entry.status is PreferenceStatus.ACTIVE:
                 effective[key] = entry
-            else:
+            elif entry.status is PreferenceStatus.DISABLED:
                 effective.pop(key, None)
 
     candidates = sorted(

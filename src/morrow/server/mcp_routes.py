@@ -1,5 +1,6 @@
 """Explicit scoped MCP administration, with supervised catalog discovery."""
 
+import asyncio
 from typing import Literal
 
 from pydantic import Field, SecretStr
@@ -26,6 +27,7 @@ from morrow.core.application import (
     ApplicationError,
     ApplicationErrorCode,
 )
+from morrow.core.credentials import CredentialAccessError
 from morrow.core.domain import sha256_digest
 from morrow.core.mcp import McpServerDefinition, mcp_server_config_digest
 from morrow.core.models import ProtocolModel
@@ -99,7 +101,7 @@ def mcp_routes(host, parse):
     async def query(request):
         q = McpQuery.model_validate(dict(request.query_params), strict=False)
 
-        def read():
+        def read_snapshot():
             c = host.context
             definitions, queries, sid = services(c, q.scope)
             load = definitions.load(q.scope, scope_id=sid)
@@ -114,20 +116,15 @@ def mcp_routes(host, parse):
                     "next_cursor": str((q.page + 1) * 20)
                     if len(rows) > (q.page + 1) * 20
                     else None,
-                }
+                }, None
             definition = definitions.show(q.identity, q.scope, scope_id=sid)
-            bindings = []
+            binding_status = "ok"
             try:
-                for name, reference in credential_bindings(definition).items():
-                    try:
-                        available = bool(c.application.credentials.get(reference))
-                    except Exception:
-                        available = False
-                    bindings.append({"name": name, "available": available})
-                binding_status = "ok"
+                binding_items = tuple(credential_bindings(definition).items())
             except Exception:
+                binding_items = ()
                 binding_status = "binding_requires_configuration"
-            return {
+            payload = {
                 **value,
                 **queries.inspect(q.identity, q.scope, scope_id=sid).model_dump(mode="json"),
                 "configuration": {
@@ -135,21 +132,67 @@ def mcp_routes(host, parse):
                     "cwd": definition.cwd,
                     "tool_policy": definition.tool_policy.model_dump(mode="json"),
                 },
-                "credentials": bindings,
+                "credentials": [],
                 "credential_status": binding_status,
             }
+            check_spec = (
+                load.revision,
+                load.digest,
+                definition.revision,
+                definition.credential_refs,
+                binding_items,
+                c.application.credentials,
+            )
+            return payload, check_spec
+
+        def read_credentials(binding_items, store):
+            bindings = []
+            binding_status = "ok"
+            for name, reference in binding_items:
+                try:
+                    available = bool(store.get(reference))
+                except CredentialAccessError:
+                    available = False
+                    binding_status = "credential_unavailable"
+                except Exception:
+                    available = False
+                bindings.append({"name": name, "available": available})
+            return bindings, binding_status
+
+        def verify_snapshot(expected_rev, expected_digest, expected_server_rev, expected_refs):
+            c = host.context
+            definitions, _, sid = services(c, q.scope)
+            load = definitions.load(q.scope, scope_id=sid)
+            definition = definitions.show(q.identity, q.scope, scope_id=sid)
+            if (
+                load.revision != expected_rev
+                or load.digest != expected_digest
+                or definition.revision != expected_server_rev
+                or definition.credential_refs != expected_refs
+            ):
+                raise ApplicationError(ApplicationErrorCode.STALE, "MCP配置已变化，请刷新")
 
         try:
-            return JSONResponse(
-                await host.execute_query(read), headers={"Cache-Control": "no-store"}
-            )
+            payload, check_spec = await host.execute_query(read_snapshot)
+            if check_spec is not None:
+                exp_rev, exp_digest, exp_srv_rev, exp_refs, binding_items, store = check_spec
+                if binding_items:
+                    bindings, status_text = await host.execute_query(
+                        lambda: read_credentials(binding_items, store), blocking=True
+                    )
+                    await host.execute_query(
+                        lambda: verify_snapshot(exp_rev, exp_digest, exp_srv_rev, exp_refs)
+                    )
+                    payload["credentials"] = bindings
+                    payload["credential_status"] = status_text
+            return JSONResponse(payload, headers={"Cache-Control": "no-store"})
         except Exception as exc:
             raise _error(exc) from None
 
     async def credential(request):
         body = await parse(request, McpCredential)
 
-        def write():
+        async def write():
             c = host.context
             definitions, _, sid = services(c, body.scope)
             definition = definitions.show(body.server_id, body.scope, scope_id=sid)
@@ -161,7 +204,21 @@ def mcp_routes(host, parse):
             value = body.secret.get_secret_value()
             if "\x00" in value:
                 raise ApplicationError(ApplicationErrorCode.INVALID, "凭据格式无效")
-            c.application.credentials.set(reference, value)
+            try:
+                await asyncio.to_thread(c.application.credentials.set, reference, value)
+                current = definitions.show(body.server_id, body.scope, scope_id=sid)
+                if (
+                    current.revision != definition.revision
+                    or current.credential_refs != definition.credential_refs
+                ):
+                    raise ApplicationError(ApplicationErrorCode.STALE, "MCP配置已变化，请刷新")
+            except CredentialAccessError as exc:
+                status = (
+                    ApplicationErrorCode.BUSY
+                    if exc.code == "locked"
+                    else ApplicationErrorCode.UNAVAILABLE
+                )
+                raise ApplicationError(status, exc.message) from None
 
         try:
             await host.execute_command(write)
@@ -259,6 +316,7 @@ def mcp_routes(host, parse):
                                 result_id=extension_document_digest(after),
                             ),
                         )
+                    definitions.invalidate_reused_catalog(c.journal, change)
                     definitions.apply_change(change)
                     if change.after_server is not None:
                         synchronize(change.after_server, body.action in {"add", "update"})
@@ -339,22 +397,23 @@ def mcp_routes(host, parse):
                     state = jobs[body.command_id]
                     state["status"] = "running"
                     try:
-                        environment = resolve_environment(selected, c.application.credentials)
+                        environment = await asyncio.to_thread(
+                            resolve_environment, selected, c.application.credentials
+                        )
 
                         root = c.workspaces.roots[c.workspace_id]
                         catalog = await McpCatalogService(workspace_root=root).refresh(
                             selected, previous=previous, environment=environment
                         )
-                        current = definitions.show(body.server_id, body.scope, scope_id=sid)
-                        saved = c.journal.get_mcp_catalog(body.scope, body.server_id, scope_id=sid)
-                        if mcp_server_config_digest(current) != mcp_server_config_digest(
-                            selected
-                        ) or (saved.revision if saved else None) != (
-                            previous.revision if previous else None
+                        if not definitions.commit_refresh(
+                            c.journal,
+                            selected,
+                            previous,
+                            catalog,
+                            document_revision=body.expected_revision,
                         ):
                             state.update(status="failed", error="configuration_changed")
                             return
-                        c.journal.put_mcp_server(selected, catalog=catalog)
                         state.update(
                             status="completed" if catalog.status.value == "ready" else "failed",
                             catalog_status=catalog.status.value,

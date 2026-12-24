@@ -32,14 +32,13 @@ from morrow.core.workflows.contracts import (
     DELIVERY_FILE_MAX_BYTES,
     DELIVERY_MARKER_MAX_BYTES,
     DELIVERY_TOTAL_MAX_BYTES,
-    SUBMIT_SCHEMA_V1,
     DeliverableRequest,
     DeliveryDescriptor,
     DeliveryResource,
     NodeSubmissionMarker,
     node_submission_artifact_id,
 )
-from morrow.services.files import LocalFileError, WorkspaceFileService, WorkspacePathResolver
+from morrow.services.files import LocalFileError, WorkspaceFileService
 
 _HTML_SUFFIXES = frozenset({"html", "htm"})
 _MARKER_EXCERPT = "structured node result submission"
@@ -93,9 +92,12 @@ class DeliveryRead:
 class WorkflowDeliveryReader:
     """Bounded, workspace-confined read of every explicitly registered file."""
 
-    def __init__(self, root, *, workspace_id: str) -> None:
+    def __init__(
+        self, files: WorkspaceFileService, *, workspace_id: str, authorize_read=None
+    ) -> None:
         self.workspace_id = workspace_id
-        self.files = WorkspaceFileService(WorkspacePathResolver(root))
+        self.authorize_read = authorize_read
+        self.files = files
 
     def read_all(
         self, requests_by_slot: dict[str, tuple[DeliverableRequest, ...]]
@@ -139,7 +141,7 @@ class WorkflowDeliveryReader:
         path = request.path
         builder = HtmlPreviewBuilder(self.files, workspace_id=self.workspace_id)
         try:
-            bundle = builder.build(path)
+            bundle = builder.build(path, authorize_read=self.authorize_read)
         except ApplicationError as exc:
             raise DeliveryError(f"{path} 的静态依赖集合无法构建：{exc.message}") from None
         entry = bundle.file(bundle.entry_path)
@@ -168,66 +170,62 @@ class WorkflowDeliveryReader:
         )
 
     def _read_bytes(self, target, path: str) -> bytes:
+        if self.authorize_read is not None:
+            self.authorize_read(path)
         try:
-            return self.files.filesystem.read_bytes(target, max_bytes=DELIVERY_FILE_MAX_BYTES)
+            return self.files.read_resolved_bytes(target, max_bytes=DELIVERY_FILE_MAX_BYTES)
         except LocalFileError as exc:
             raise DeliveryError(f"{path} 不可交付：{exc.message}") from None
+
+
+def describe_deliveries(
+    reads: tuple[DeliveryRead, ...], *, node_run_id: str
+) -> tuple[DeliveryDescriptor, ...]:
+    """Derive the marker before publishing any bytes."""
+
+    def resource(item):
+        digest = sha256_digest(item.content)
+        artifact_id = delivery_artifact_id(node_run_id, item.slot, item.path, digest)
+        return DeliveryResource(
+            path=item.path,
+            artifact_id=artifact_id,
+            sha256=digest,
+            byte_size=len(item.content),
+        )
+
+    return tuple(
+        DeliveryDescriptor(
+            **resource(read).model_dump(),
+            slot=read.slot,
+            name=read.name,
+            label=read.label,
+            mime=read.mime,
+            resources=tuple(resource(item) for item in read.resources),
+            limitations=read.limitations,
+        )
+        for read in reads
+    )
 
 
 def publish_delivery_snapshots(
     artifacts: ArtifactService,
     reads: tuple[DeliveryRead, ...],
+    descriptors: tuple[DeliveryDescriptor, ...],
     *,
-    node_run_id: str,
     session_id: str,
     task_run_id: str,
-    tool_execution_id: str | None = None,
-) -> tuple[DeliveryDescriptor, ...]:
-    """Publish every verified read as an ordinary-file Artifact snapshot."""
-
-    descriptors: list[DeliveryDescriptor] = []
-    for read in reads:
-        resources: list[DeliveryResource] = []
-        for item in read.resources:
-            metadata = _ensure_snapshot(
+    tool_execution_id: str | None,
+) -> None:
+    for read, descriptor in zip(reads, descriptors, strict=True):
+        for item, snapshot in zip(read.all_files, (descriptor, *descriptor.resources), strict=True):
+            _ensure_snapshot(
                 artifacts,
                 item,
-                node_run_id=node_run_id,
+                artifact_id=snapshot.artifact_id,
                 session_id=session_id,
                 task_run_id=task_run_id,
                 tool_execution_id=tool_execution_id,
             )
-            resources.append(
-                DeliveryResource(
-                    path=item.path,
-                    artifact_id=metadata.artifact_id,
-                    sha256=metadata.sha256,
-                    byte_size=metadata.byte_size,
-                )
-            )
-        entry = _ensure_snapshot(
-            artifacts,
-            read,
-            node_run_id=node_run_id,
-            session_id=session_id,
-            task_run_id=task_run_id,
-            tool_execution_id=tool_execution_id,
-        )
-        descriptors.append(
-            DeliveryDescriptor(
-                slot=read.slot,
-                path=read.path,
-                name=read.name,
-                label=read.label,
-                mime=read.mime,
-                artifact_id=entry.artifact_id,
-                sha256=entry.sha256,
-                byte_size=entry.byte_size,
-                resources=tuple(resources),
-                limitations=read.limitations,
-            )
-        )
-    return tuple(descriptors)
 
 
 @dataclass(frozen=True)
@@ -241,7 +239,9 @@ class RunDelivery:
     inherited: bool
 
 
-def resolve_run_deliveries(view, *, artifacts: ArtifactService) -> tuple[RunDelivery, ...]:
+def resolve_run_deliveries(
+    view, *, artifacts: ArtifactService, mark_integrity: bool = True
+) -> tuple[RunDelivery, ...]:
     """Only the declared, exported slots of one run view, in declared order.
 
     The chain stays frozen revision -> effective output -> the real producer
@@ -260,7 +260,12 @@ def resolve_run_deliveries(view, *, artifacts: ArtifactService) -> tuple[RunDeli
         artifact = output.artifact
         if artifact is None or artifact.producer_node_run_id is None:
             continue
-        marker = read_submission_marker(artifacts, node_run_id=artifact.producer_node_run_id)
+        try:
+            marker = read_submission_marker(
+                artifacts, node_run_id=artifact.producer_node_run_id, mark_integrity=mark_integrity
+            )
+        except ArtifactError:
+            continue
         if marker is None:
             continue
         for descriptor in marker.deliverables:
@@ -279,31 +284,26 @@ def resolve_run_deliveries(view, *, artifacts: ArtifactService) -> tuple[RunDeli
     return tuple(resolved)
 
 
+def _delivery_provenance(tool_execution_id: str) -> ArtifactProvenanceRef:
+    return ArtifactProvenanceRef(
+        kind=ArtifactProvenanceKind.TOOL_EXECUTION,
+        reference_id=tool_execution_id,
+        role="delivery_submission",
+    )
+
+
 def _ensure_snapshot(
     artifacts: ArtifactService,
     read: DeliveryRead,
     *,
-    node_run_id: str,
+    artifact_id: str,
     session_id: str,
     task_run_id: str,
     tool_execution_id: str | None,
 ) -> ArtifactMetadata:
     """Idempotent publish of one immutable byte-exact snapshot."""
 
-    artifact_id = delivery_artifact_id(
-        node_run_id, read.slot, read.path, sha256_digest(read.content)
-    )
-    provenance = (
-        (
-            ArtifactProvenanceRef(
-                kind=ArtifactProvenanceKind.TOOL_EXECUTION,
-                reference_id=tool_execution_id,
-                role="delivery_submission",
-            ),
-        )
-        if tool_execution_id
-        else ()
-    )
+    provenance = (_delivery_provenance(tool_execution_id),) if tool_execution_id else ()
     prior = artifacts.get(artifact_id)
     try:
         if prior is None:
@@ -316,6 +316,12 @@ def _ensure_snapshot(
                 excerpt=f"交付文件 {read.name}"[:128],
                 artifact_id=artifact_id,
             )
+        if (prior.kind, prior.session_id, prior.task_run_id) != (
+            ArtifactKind.DELIVERABLE,
+            session_id,
+            task_run_id,
+        ) or any(ref not in prior.provenance_refs for ref in provenance):
+            raise DeliveryError(f"{read.path} 的交付快照归属冲突")
         if prior.state is ArtifactState.STAGING:
             recovered = artifacts.finalize_staging(artifact_id)
             if recovered.state is ArtifactState.STAGING:
@@ -335,30 +341,58 @@ def _ensure_snapshot(
     return prior
 
 
-def read_submission_marker(artifacts: ArtifactService, *, node_run_id: str):
+def delivery_matches_node(item, node, marker):
+    if (
+        item.kind is not ArtifactKind.DELIVERABLE
+        or item.producer_node_run_id is not None
+        or item.output_slot is not None
+        or (item.session_id, item.task_run_id)
+        != (node.conversation_session_id, node.leaf_task_run_id)
+    ):
+        return False
+    return marker.tool_execution_id is None or (
+        _delivery_provenance(marker.tool_execution_id) in item.provenance_refs
+    )
+
+
+async def read_submission_marker_async(artifacts: ArtifactService, *, node_run_id: str):
+    metadata = artifacts.get(node_submission_artifact_id(node_run_id))
+    if metadata is None or metadata.state is not ArtifactState.AVAILABLE:
+        return None
+    try:
+        raw = (
+            await artifacts.read_async(
+                metadata.artifact_id, max_bytes=metadata.byte_size, mark_integrity=False
+            )
+        ).content
+    except ArtifactError:
+        return None
+    return _parse_submission_marker(raw)
+
+
+def read_submission_marker(
+    artifacts: ArtifactService, *, node_run_id: str, mark_integrity: bool = True
+):
     """The one completed submission of a NodeRun, or None while incomplete."""
 
     metadata = artifacts.get(node_submission_artifact_id(node_run_id))
     if metadata is None or metadata.state is not ArtifactState.AVAILABLE:
         return None
-    raw = artifacts.read(metadata.artifact_id, max_bytes=metadata.byte_size).content
+    raw = artifacts.read(
+        metadata.artifact_id, max_bytes=metadata.byte_size, mark_integrity=mark_integrity
+    ).content
+    return _parse_submission_marker(raw)
+
+
+def _parse_submission_marker(raw):
     try:
         return NodeSubmissionMarker.model_validate_json(raw)
     except ValueError:
         return None
 
 
-def marker_payload(marker: NodeSubmissionMarker, *, protocol_version: int) -> bytes:
-    """Durable marker bytes; a v1 run keeps writing exactly its frozen shape."""
-
-    if protocol_version == SUBMIT_SCHEMA_V1:
-        body: object = {
-            "digest": marker.digest,
-            "slots": list(marker.slots),
-            "replan": marker.replan,
-        }
-    else:
-        body = marker.model_dump(mode="json")
+def marker_payload(marker: NodeSubmissionMarker) -> bytes:
+    body = marker.model_dump(mode="json")
     payload = canonical_json_bytes(body)
     if len(payload) > DELIVERY_MARKER_MAX_BYTES:
         raise DeliveryError("提交记录超过其大小上限")
@@ -367,20 +401,32 @@ def marker_payload(marker: NodeSubmissionMarker, *, protocol_version: int) -> by
 
 def write_submission_marker(
     artifacts: ArtifactService,
-    marker: NodeSubmissionMarker,
+    payload: bytes,
     *,
     node_run_id: str,
-    protocol_version: int,
     session_id: str,
     task_run_id: str,
 ) -> ArtifactMetadata:
+    artifact_id = node_submission_artifact_id(node_run_id)
     try:
+        prior = artifacts.get(artifact_id)
+        if prior is not None and prior.state is ArtifactState.STAGING:
+            if (prior.session_id, prior.task_run_id, prior.kind) != (
+                session_id,
+                task_run_id,
+                ArtifactKind.TASK_SUMMARY,
+            ):
+                raise DeliveryError("提交记录的归属冲突")
+            recovered = artifacts.restore_staging_bytes(payload, artifact_id=artifact_id)
+            if recovered.state is not ArtifactState.AVAILABLE:
+                raise DeliveryError("提交记录未能完成发布，请重试")
+            return recovered
         return artifacts.publish_bytes(
-            marker_payload(marker, protocol_version=protocol_version),
+            payload,
             kind=ArtifactKind.TASK_SUMMARY,
             session_id=session_id,
             task_run_id=task_run_id,
-            artifact_id=node_submission_artifact_id(node_run_id),
+            artifact_id=artifact_id,
             excerpt=_MARKER_EXCERPT,
         )
     except ArtifactError as exc:

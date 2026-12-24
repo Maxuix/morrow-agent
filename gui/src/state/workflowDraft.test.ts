@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '../api/client'
 import type { WorkflowDraftViewWire } from '../api/types'
-import { fixtureDraft, THREE_STEP_SOURCE } from '../views/editor/fixtures'
+import { fixtureDraft, THREE_STEP_SOURCE } from '../test/fixtures/workflowEditor'
 import { WorkflowDraftController, type WorkflowDraftControllerClient } from './workflowDraft'
 
 function deferred<T>() {
@@ -30,6 +30,47 @@ async function settlePromises() {
 afterEach(() => vi.useRealTimers())
 
 describe('WorkflowDraftController', () => {
+  it('discards unsent edits against the latest verified external draft', async () => {
+    const external = draftView({row_version: 3, source: {...THREE_STEP_SOURCE, name: 'External edit'}})
+    const update = vi.fn(async () => external)
+    const controller = new WorkflowDraftController(clientFor(update))
+    controller.load({workspaceId: 'ws_fixture', draftId: 'wdraft_three_step'}, draftView())
+    controller.edit({...THREE_STEP_SOURCE, name: 'Local edit'})
+    expect(controller.observeServer(external, controller.getState().serverSnapshot!)).toBe('conflict')
+    controller.discardLocal()
+    expect(controller.getState()).toMatchObject({
+      serverSnapshot: external, localSource: external.draft.source, externalDrift: null,
+      saveState: 'saved', error: null, acknowledgedGeneration: controller.getState().editGeneration,
+    })
+    expect(controller.dirty).toBe(false)
+    expect(update).not.toHaveBeenCalled()
+  })
+
+  it('keeps the original command through discard and preserves drift newer than its acknowledgement', async () => {
+    const external = draftView({row_version: 3, source: {...THREE_STEP_SOURCE, name: 'External edit'}})
+    const source = {...THREE_STEP_SOURCE, name: 'Submitted edit'}
+    const update = vi.fn<WorkflowDraftControllerClient['updateWorkflowDraft']>()
+      .mockRejectedValueOnce(new ApiError(0, 'network_error', 'connection lost'))
+      .mockResolvedValueOnce(draftView({row_version: 2, source}))
+    const get = vi.fn().mockResolvedValueOnce(external).mockResolvedValueOnce(draftView())
+    const controller = new WorkflowDraftController(clientFor(update, get))
+    controller.load({workspaceId: 'ws_fixture', draftId: 'wdraft_three_step'}, draftView())
+    controller.edit(source)
+    await expect(controller.saveNow()).resolves.toMatchObject({ok: false, reason: 'unknown'})
+    await expect(controller.reconcile()).resolves.toBe('conflict')
+    const unresolved = controller.getState().unresolvedCommand
+    expect(unresolved).not.toBeNull()
+    controller.discardLocal()
+    expect(controller.getState()).toMatchObject({unresolvedCommand: unresolved, saveState: 'conflict', externalDrift: external})
+    expect(controller.dirty).toBe(true)
+    await expect(controller.reconcile()).resolves.toBe('conflict')
+    expect(update.mock.calls[0]).toEqual(update.mock.calls[1])
+    expect(controller.getState()).toMatchObject({unresolvedCommand: null, saveState: 'conflict', externalDrift: external})
+    controller.discardLocal()
+    expect(controller.getState().serverSnapshot?.draft.row_version).toBe(3)
+    expect(controller.dirty).toBe(false)
+  })
+
   it('reactivates after cleanup and confirms a subsequent edit', async () => {
     const update = vi.fn(async (_id, source) => draftView({ source, row_version: 2 }))
     const controller = new WorkflowDraftController(clientFor(update))
@@ -65,7 +106,8 @@ describe('WorkflowDraftController', () => {
     expect(controller.getState().serverSnapshot?.draft.row_version).toBe(1)
     await expect(controller.reconcile()).resolves.toBe('matched')
     expect(controller.dirty).toBe(false)
-    expect(update).toHaveBeenCalledOnce()
+    expect(update).toHaveBeenCalledTimes(2)
+    expect(update.mock.calls[0]).toEqual(update.mock.calls[1])
     controller.dispose()
   })
 
@@ -114,6 +156,24 @@ describe('WorkflowDraftController', () => {
     expect(controller.getState().localSource?.name).toBe('B')
   })
 
+  it('settles the save when a queued edit returns to the newly acknowledged source', async () => {
+    vi.useFakeTimers()
+    const response = deferred<WorkflowDraftViewWire>()
+    const update = vi.fn(() => response.promise)
+    const controller = new WorkflowDraftController(clientFor(update))
+    controller.load({ workspaceId: 'ws_fixture', draftId: 'wdraft_three_step' }, draftView())
+    const submitted = { ...THREE_STEP_SOURCE, name: 'Submitted' }
+    controller.edit(submitted)
+    const saving = controller.saveNow()
+    controller.edit({ ...submitted, name: 'Queued' })
+    response.resolve(draftView({ source: submitted, row_version: 2 }))
+    await settlePromises()
+    controller.edit(submitted)
+    await expect(saving).resolves.toEqual({ ok: true, reason: 'clean' })
+    await vi.runOnlyPendingTimersAsync()
+    expect(update).toHaveBeenCalledOnce()
+  })
+
   it('does not let a late response from an old scope overwrite the current draft', async () => {
     const oldResponse = deferred<WorkflowDraftViewWire>()
     const client = clientFor(() => oldResponse.promise)
@@ -158,9 +218,10 @@ describe('WorkflowDraftController', () => {
       row_version: 2,
       diagnostics: [{ severity: 'error', code: 'graph_cycle', message: 'Remove one edge', node_id: 'review', edge_id: null }],
     })
-    const client = clientFor(async () => {
-      throw new ApiError(0, 'network_error', 'connection dropped')
-    }, async () => {
+    const update = vi.fn<WorkflowDraftControllerClient['updateWorkflowDraft']>()
+      .mockRejectedValueOnce(new ApiError(0, 'network_error', 'connection dropped'))
+      .mockResolvedValueOnce(invalid)
+    const client = clientFor(update, async () => {
       response.resolve(invalid)
       return response.promise
     })
@@ -174,6 +235,85 @@ describe('WorkflowDraftController', () => {
     expect(controller.getState().saveState).toBe('saved')
     expect(controller.getState().checkState).toBe('blocked')
     expect(controller.getState().diagnostics[0]?.code).toBe('graph_cycle')
+  })
+
+  it('acknowledges the sorted server source after adding a step with one save', async () => {
+    vi.useFakeTimers()
+    const agent = { ...THREE_STEP_SOURCE.nodes[0]!, node_id: 'agent_4' }
+    const local = { ...THREE_STEP_SOURCE, nodes: [...THREE_STEP_SOURCE.nodes, agent] }
+    const canonical = { ...local, nodes: [agent, ...THREE_STEP_SOURCE.nodes] }
+    const update = vi.fn(async () => draftView({ source: canonical, row_version: 2 }))
+    const controller = new WorkflowDraftController(clientFor(update))
+    controller.load({ workspaceId: 'ws_fixture', draftId: 'wdraft_three_step' }, draftView())
+    controller.edit(local)
+    await expect(controller.saveNow()).resolves.toEqual({ ok: true, reason: 'saved' })
+    await vi.runOnlyPendingTimersAsync()
+    expect(update).toHaveBeenCalledOnce()
+    expect(controller.dirty).toBe(false)
+    expect(controller.getState().localSource?.nodes[0]?.node_id).toBe('agent_4')
+  })
+
+  it.each([400, 422])('allows a corrected save after definitive HTTP %i', async status => {
+    const update = vi.fn<WorkflowDraftControllerClient['updateWorkflowDraft']>()
+      .mockRejectedValueOnce(new ApiError(status, 'invalid', 'Invalid source'))
+      .mockImplementationOnce(async (_id, source) => draftView({ source, row_version: 2 }))
+    const controller = new WorkflowDraftController(clientFor(update))
+    controller.load({ workspaceId: 'ws_fixture', draftId: 'wdraft_three_step' }, draftView())
+    controller.edit({ ...THREE_STEP_SOURCE, name: 'Bad source' })
+    await expect(controller.saveNow()).resolves.toEqual({ ok: false, reason: 'failed' })
+    expect(controller.getState().unresolvedCommand).toBeNull()
+    controller.edit({ ...THREE_STEP_SOURCE, name: 'Corrected' })
+    await expect(controller.saveNow()).resolves.toEqual({ ok: true, reason: 'saved' })
+    expect(update.mock.calls[1]?.[2]).toBe(1)
+    expect(update.mock.calls[1]?.[3]).not.toBe(update.mock.calls[0]?.[3])
+  })
+
+  it.each([1, 2])('reads back after HTTP 500 before retrying the same command from row %i', async row => {
+    const source = { ...THREE_STEP_SOURCE, name: 'Saved after 500' }
+    const updated = draftView({ source, row_version: 2 })
+    const update = vi.fn<WorkflowDraftControllerClient['updateWorkflowDraft']>()
+      .mockRejectedValueOnce(new ApiError(500, 'error', 'Connection closed during commit'))
+      .mockResolvedValueOnce(updated)
+    const get = vi.fn(async () => row === 1 ? draftView() : updated)
+    const controller = new WorkflowDraftController(clientFor(update, get))
+    controller.load({ workspaceId: 'ws_fixture', draftId: 'wdraft_three_step' }, draftView())
+    controller.edit(source)
+    await expect(controller.saveNow()).resolves.toEqual({ ok: false, reason: 'unknown' })
+    await expect(controller.saveNow()).resolves.toEqual({ ok: false, reason: 'unknown' })
+    expect(update).toHaveBeenCalledOnce()
+    await expect(controller.reconcile()).resolves.toBe('matched')
+    expect(get.mock.invocationCallOrder[0]).toBeLessThan(update.mock.invocationCallOrder[1]!)
+    expect(update.mock.calls[1]).toEqual(update.mock.calls[0])
+    expect(controller.dirty).toBe(false)
+  })
+
+  it('blocks an external edit without manufacturing an unresolved command', async () => {
+    const update = vi.fn()
+    const controller = new WorkflowDraftController(clientFor(update))
+    controller.load({ workspaceId: 'ws_fixture', draftId: 'wdraft_three_step' }, draftView())
+    const baseline = controller.getState().serverSnapshot!
+    const remote = draftView({ source: { ...THREE_STEP_SOURCE, name: 'External edit' }, row_version: 2 })
+    expect(controller.observeServer(remote, baseline)).toBe('conflict')
+    expect(controller.getState().externalDrift).toEqual(remote)
+    expect(controller.getState().unresolvedCommand).toBeNull()
+    controller.edit({ ...THREE_STEP_SOURCE, name: 'Keep this input' })
+    await expect(controller.saveNow()).resolves.toEqual({ ok: false, reason: 'conflict' })
+    expect(controller.getState().localSource?.name).toBe('Keep this input')
+    expect(update).not.toHaveBeenCalled()
+  })
+
+  it.each(['load', 'clear'] as const)('settles a pending save on %s', async change => {
+    const response = deferred<WorkflowDraftViewWire>()
+    const controller = new WorkflowDraftController(clientFor(() => response.promise))
+    controller.load({ workspaceId: 'ws_fixture', draftId: 'wdraft_three_step' }, draftView())
+    controller.edit({ ...THREE_STEP_SOURCE, name: 'Old local edit' })
+    const pending = controller.saveNow()
+    if (change === 'load') controller.load({ workspaceId: 'ws_fixture', draftId: 'wdraft_new' }, draftView())
+    else controller.clear()
+    await expect(pending).resolves.toEqual({ ok: false, reason: 'failed' })
+    response.resolve(draftView({ row_version: 2 }))
+    await settlePromises()
+    expect(controller.getState().serverSnapshot?.draft.row_version).not.toBe(2)
   })
 
   it('never writes frozen or rejected drafts and ignores responses after dispose', async () => {

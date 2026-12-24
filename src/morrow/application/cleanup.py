@@ -18,16 +18,41 @@ from morrow.core.cleanup import OrphanCleanupReport
 from morrow.core.domain import canonical_json_bytes, sha256_digest
 from morrow.core.store import StorageError, StorageErrorCode
 
+CLEANUP_PREVIEW_DIGEST_VERSION = 2
+
 
 class CleanupPreviewChanged(ValueError):
     pass
+
+
+def compute_cleanup_preview_digest(
+    candidates: tuple[CleanupCandidate, ...],
+    metadata: tuple[ArtifactMetadata, ...],
+    referenced: frozenset[str],
+) -> str:
+    """Compute a versioned digest binding exact candidate stat versions and global authority."""
+
+    return sha256_digest(
+        canonical_json_bytes(
+            {
+                "version": CLEANUP_PREVIEW_DIGEST_VERSION,
+                "targets": [asdict(candidate) for candidate in candidates],
+                "authority": sorted(
+                    (item.artifact_id, item.row_version, item.sha256) for item in metadata
+                ),
+                "references": sorted(referenced),
+            }
+        )
+    )
 
 
 class ArtifactCleanupService:
     def __init__(self, artifacts: ArtifactService) -> None:
         self.artifacts = artifacts
 
-    def run(self, *, dry_run: bool = True) -> OrphanCleanupReport:
+    def run(
+        self, *, dry_run: bool = True, expected_digest: str | None = None
+    ) -> OrphanCleanupReport:
         journal = self.artifacts.journal
         if not dry_run and not journal.supports_writes():
             raise StorageError(StorageErrorCode.UNAVAILABLE, "operational store is not writable")
@@ -43,6 +68,9 @@ class ArtifactCleanupService:
             with TrustedArtifactLayout.open(self.artifacts.filesystem) as layout:
                 candidates = layout.scan(metadata, referenced)
                 eligible, refused, reasons = self._classify(candidates, known, referenced)
+                digest = compute_cleanup_preview_digest(candidates, metadata, referenced)
+                if expected_digest is not None and expected_digest != digest:
+                    raise CleanupPreviewChanged("cleanup preview changed")
                 if dry_run:
                     return self._report(
                         dry_run=True,
@@ -52,9 +80,12 @@ class ArtifactCleanupService:
                         quarantined=0,
                         refused=refused,
                         reasons=reasons,
+                        preview_digest=digest,
                     )
 
-                iterator = self._apply_targets(layout, candidates, eligible, refused, reasons)
+                iterator = self._apply_targets(
+                    layout, candidates, eligible, refused, reasons, preview_digest=digest
+                )
                 while True:
                     try:
                         next(iterator)
@@ -74,17 +105,7 @@ class ArtifactCleanupService:
             with TrustedArtifactLayout.open(self.artifacts.filesystem) as layout:
                 candidates = await asyncio.to_thread(layout.scan, metadata, referenced)
                 eligible, refused, reasons = self._classify(candidates, known, referenced)
-                digest = sha256_digest(
-                    canonical_json_bytes(
-                        {
-                            "targets": [asdict(c) for c in candidates],
-                            "authority": sorted(
-                                (m.artifact_id, m.row_version, m.sha256) for m in metadata
-                            ),
-                            "references": sorted(referenced),
-                        }
-                    )
-                )
+                digest = compute_cleanup_preview_digest(candidates, metadata, referenced)
                 if expected_digest is not None and expected_digest != digest:
                     raise CleanupPreviewChanged("cleanup preview changed")
                 if dry_run:
@@ -96,6 +117,7 @@ class ArtifactCleanupService:
                         quarantined=0,
                         refused=refused,
                         reasons=reasons,
+                        preview_digest=digest,
                     )
                     return (report, digest) if with_digest else report
                 if (
@@ -105,7 +127,9 @@ class ArtifactCleanupService:
                     raise StorageError(
                         StorageErrorCode.UNAVAILABLE, "cleanup requires an idle writable owner"
                     )
-                iterator = self._apply_targets(layout, candidates, eligible, refused, reasons)
+                iterator = self._apply_targets(
+                    layout, candidates, eligible, refused, reasons, preview_digest=digest
+                )
                 while True:
                     try:
                         next(iterator)
@@ -117,7 +141,9 @@ class ArtifactCleanupService:
                 StorageErrorCode.UNAVAILABLE, "Artifact cleanup path chain is unsafe"
             ) from exc
 
-    def _apply_targets(self, layout, candidates, eligible, refused, reasons):
+    def _apply_targets(
+        self, layout, candidates, eligible, refused, reasons, *, preview_digest: str | None = None
+    ):
         removed = 0
         quarantined = 0
         for target in eligible:
@@ -161,6 +187,7 @@ class ArtifactCleanupService:
             quarantined=quarantined,
             refused=refused,
             reasons=reasons,
+            preview_digest=preview_digest,
         )
 
     def _quarantine_one(
@@ -285,9 +312,12 @@ class ArtifactCleanupService:
         quarantined: int,
         refused: int,
         reasons: list[str],
+        preview_digest: str | None = None,
     ) -> OrphanCleanupReport:
         return OrphanCleanupReport(
             dry_run=dry_run,
+            scope="data-root",
+            preview_digest=preview_digest,
             inspected=inspected,
             eligible=eligible,
             removed=removed,

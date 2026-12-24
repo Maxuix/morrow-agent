@@ -8,7 +8,9 @@ operational head/audit writes here, never a side effect of compilation.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+
+from pydantic import TypeAdapter, ValidationError
 
 from morrow.application.agent_definitions.publication import DefinitionCatalog
 from morrow.application.workflows.compiler import (
@@ -17,6 +19,7 @@ from morrow.application.workflows.compiler import (
     WorkflowCompilationError,
     compile_workflow,
 )
+from morrow.core.application import ApplicationError, ApplicationErrorCode
 from morrow.core.domain import canonical_json_bytes, sha256_digest, validate_prefixed_id
 from morrow.core.models import ModelRef
 from morrow.core.workflows.definitions import (
@@ -31,7 +34,7 @@ from morrow.core.workflows.definitions import (
 class WorkflowPublication:
     """One publish outcome: the chosen Revision plus that compile's diagnostics.
 
-    A same-command replay never recompiles, so its diagnostics are empty.
+    Replay reuses original diagnostics when available. Created describes this invocation.
     """
 
     revision: WorkflowRevision
@@ -57,7 +60,11 @@ class WorkflowCompilationService:
         }
 
     def validate(
-        self, source: WorkflowDefinitionSource, *, active_model: ModelRef | None
+        self,
+        source: WorkflowDefinitionSource,
+        *,
+        active_model: ModelRef | None,
+        node_models: dict[str, ModelRef] | None = None,
     ) -> CompilationResult:
         """Read-only projection: candidate diagnostics, zero writes, zero identity allocation."""
         return compile_workflow(
@@ -65,7 +72,32 @@ class WorkflowCompilationService:
             agent_versions=self._resolve_versions(source),
             catalog=self.catalog,
             active_model=active_model,
+            node_models=node_models,
         )
+
+    def restore_publication(self, command_id):
+        repo = self.journal.workflows
+        publication = repo.publication(self.workspace_id, command_id)
+        if publication is None:
+            raise ApplicationError(
+                ApplicationErrorCode.NEEDS_RECOVERY, "Workflow publication is missing"
+            )
+        revision = repo.get_revision(self.workspace_id, publication[1])
+        if revision is None:
+            raise ApplicationError(
+                ApplicationErrorCode.NEEDS_RECOVERY, "Published Workflow revision is missing"
+            )
+        try:
+            diagnostics = (
+                TypeAdapter(tuple[CompileDiagnostic, ...]).validate_json(publication[2])
+                if publication[2] is not None
+                else ()
+            )
+        except ValidationError:
+            raise ApplicationError(
+                ApplicationErrorCode.NEEDS_RECOVERY, "Workflow publication diagnostics are damaged"
+            ) from None
+        return WorkflowPublication(revision, diagnostics, False)
 
     def publish(
         self,
@@ -74,7 +106,8 @@ class WorkflowCompilationService:
         source_revision,
         expected_head_revision,
         command_id,
-        active_model: ModelRef | None,
+        active_model: ModelRef | None = None,
+        explicit_model: ModelRef | None = None,
         enabled=True,
     ) -> WorkflowPublication:
         if (
@@ -86,16 +119,15 @@ class WorkflowCompilationService:
         ):
             raise ValueError("invalid Workflow publication metadata")
         validate_prefixed_id(command_id, "cmd")
-        request_hash = sha256_digest(
-            canonical_json_bytes(
-                {
-                    "source": source.content_hash,
-                    "source_revision": source_revision,
-                    "expected_head_revision": expected_head_revision,
-                    "enabled": enabled,
-                }
-            )
-        )
+        request = {
+            "source": source.content_hash,
+            "source_revision": source_revision,
+            "expected_head_revision": expected_head_revision,
+            "enabled": enabled,
+        }
+        if explicit_model is not None:
+            request["active_model"] = explicit_model.model_dump(mode="json")
+        request_hash = sha256_digest(canonical_json_bytes(request))
 
         def work(txn):
             repo = txn.workflows
@@ -103,16 +135,14 @@ class WorkflowCompilationService:
             if replay is not None:
                 if replay[0] != request_hash:
                     raise ValueError("publication command conflicts with prior receipt")
-                revision = repo.get_revision(self.workspace_id, replay[1])
-                if revision is None:
-                    raise ValueError("published Workflow revision is missing")
-                self._require_unrevoked(txn, revision)
-                return WorkflowPublication(revision, (), False)
+                result = self.restore_publication(command_id)
+                self._require_unrevoked(txn, result.revision)
+                return result
             result = compile_workflow(
                 source,
                 agent_versions=self._resolve_versions(source),
                 catalog=self.catalog,
-                active_model=active_model,
+                active_model=explicit_model or active_model,
             )
             if result.candidate is None:
                 raise WorkflowCompilationError(result.diagnostics)
@@ -161,7 +191,11 @@ class WorkflowCompilationService:
                 )
                 created = True
             repo.put_publication(
-                self.workspace_id, command_id, request_hash, revision.workflow_revision_id
+                self.workspace_id,
+                command_id,
+                request_hash,
+                revision.workflow_revision_id,
+                tuple(asdict(diagnostic) for diagnostic in result.diagnostics),
             )
             return WorkflowPublication(revision, result.diagnostics, created)
 

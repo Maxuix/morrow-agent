@@ -22,6 +22,10 @@ dependencies = [
   "websockets>=13,<16",
   "pillow>=12.2,<13",
   "pypdfium2>=5,<6",
+  "tree-sitter==0.25.2",
+  "tree-sitter-python==0.25.0",
+  "tree-sitter-javascript==0.25.0",
+  "tree-sitter-typescript==0.23.2",
 ]
 
 [project.optional-dependencies]
@@ -40,6 +44,21 @@ packages = ["src/morrow"]
 # ignore VCS ignore files so built wheels ship the GUI bundle anyway.
 ignore-vcs = true
 exclude = ["**/__pycache__", "**/*.pyc"]
+
+[tool.hatch.build.targets.sdist]
+# Release inputs must not depend on the checkout path or local VCS exclusions.
+# This is a runtime source distribution; the prebuilt GUI is included below.
+ignore-vcs = true
+include = [
+  "/pyproject.toml",
+  "/.gitignore",
+  "/README.md",
+  "/README.zh-CN.md",
+  "/src/morrow/**/*.py",
+  "/src/morrow/resources/runtime-policy.toml",
+  "/scripts/build_release.py",
+]
+exclude = ["**/__pycache__", "**/*.pyc", "**/node_modules", "**/.agent", "**/.agents"]
 
 [tool.hatch.build.targets.sdist.force-include]
 # Distributions always carry the prebuilt GUI: build it (`pnpm --dir gui
@@ -62,6 +81,7 @@ addopts = "-ra -m 'not live'"
 asyncio_mode = "auto"
 markers = [
   "live: explicit network and real-provider smoke tests (excluded by default)",
+  "local_evidence: checks requiring gitignored local historical plans or acceptance originals",
 ]
 testpaths = ["tests"]
 
@@ -69,7 +89,7 @@ testpaths = ["tests"]
 line-length = 100
 target-version = "py312"
 src = ["src", "tests"]
-exclude = ["docs"]
+extend-exclude = ["docs"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]

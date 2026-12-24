@@ -9,16 +9,16 @@
 
 export const CONTRACT_VERSION = '1.1.0'
 
-export type SegmentStatus = 'active' | 'interrupted' | 'completed'
-export type PauseReason = 'user_interrupt' | 'node_boundary' | 'provider_failure' | 'process_interrupt'
-export type PauseLifecycle = 'requested' | 'quiescing' | 'suspended' | 'resumed'
+type SegmentStatus = 'active' | 'interrupted' | 'completed' | 'failed' | 'cancelled'
+type PauseReason = 'user_interrupt' | 'node_boundary' | 'provider_failure' | 'process_interrupt'
+type PauseLifecycle = 'requested' | 'quiescing' | 'suspended' | 'resumed'
 export type ContentAvailability = 'committed' | 'pending' | 'unsaved'
-export type PlanningOutcomeLayer =
+type PlanningOutcomeLayer =
   | 'model_request'
   | 'candidate_validation'
   | 'planning_operation'
 
-export const TIMELINE_ENTRY_KINDS = [
+const TIMELINE_ENTRY_KINDS = [
   'user_message',
   'assistant_message',
   'turn_status',
@@ -31,18 +31,7 @@ export const TIMELINE_ENTRY_KINDS = [
   'result',
   'artifact_ref',
 ] as const
-export type TimelineEntryKind = (typeof TIMELINE_ENTRY_KINDS)[number]
-
-export const MODEL_REQUEST_OUTCOMES = ['succeeded', 'failed', 'interrupted', 'cancelled'] as const
-export const CANDIDATE_VALIDATION_OUTCOMES = ['valid', 'invalid', 'not_produced'] as const
-export const PLANNING_OPERATION_OUTCOMES = [
-  'running',
-  'paused',
-  'succeeded',
-  'failed',
-  'cancelled',
-  'expired',
-] as const
+type TimelineEntryKind = (typeof TIMELINE_ENTRY_KINDS)[number]
 
 /** Typed terminal result of interrupting the current turn; never "cancelled". */
 export interface TurnInterruptOutcome {
@@ -51,6 +40,7 @@ export interface TurnInterruptOutcome {
   finish_reason: 'interrupted'
   stop_code: 'user_pause' | 'process_interrupted' | 'provider_auth' | 'provider_network'
     | 'provider_rate_limit' | 'provider_timeout' | 'invalid_response' | 'context_budget' | 'internal'
+    | 'provider_tool_replay' | 'model_output_limit'
   committed_position: number | null
   partial_text: string | null
   workflow_run_id: string | null
@@ -62,7 +52,7 @@ export interface TurnInterruptOutcome {
 export interface PauseIntentFact {
   control_generation: number
   command_id: string
-  owner: 'workflow_run' | 'planning_operation' | 'chat_turn'
+  owner: 'workflow_run' | 'chat_turn'
   owner_id: string
   reason: PauseReason
   lifecycle: PauseLifecycle
@@ -151,14 +141,6 @@ export interface TimelineSnapshotPage {
   cursor: TimelineCursor
   revision: number
   reset: boolean
-}
-
-/** Body of the frozen chat control endpoint. */
-export interface GuiControlRequest {
-  command_id: string
-  session_id: string
-  text: string
-  client_message_id: string | null
 }
 
 /** Body of the frozen pause entry; cancel stays a separate action. */

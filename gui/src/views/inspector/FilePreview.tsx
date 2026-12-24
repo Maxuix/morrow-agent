@@ -2,17 +2,14 @@ import { useEffect, useState } from 'react'
 import type { ApiClient } from '../../api/client'
 import type { WorkspaceFileInfo } from '../../api/types'
 import { buttonClass } from '../management/styles'
+import { formatBytes } from '../lib/labels'
 
 /** 与服务端一致的有界上限：超过时只显示类型与大小，不尝试预览。 */
 export const MAX_PREVIEW_BYTES = 20 * 1024 * 1024
 /** 图片像素上限：超大图会拖垮面板，超过时改为只提供下载。 */
 export const MAX_PREVIEW_PIXELS = 50_000_000
 
-export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
-}
+export { formatBytes }
 
 /** 图片像素预算；纯函数，便于在不加载真实图片的情况下断言。 */
 export function exceedsPixelBudget(width: number, height: number): boolean {

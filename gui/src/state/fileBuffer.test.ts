@@ -308,6 +308,10 @@ describe('FileBufferStore', () => {
     })
     store.setDraft(SCOPE, PATH, 'merged draft')
     revision = SHA_B
+    await store.refreshScope(SCOPE)
+    expect(store.buffer(SCOPE, PATH)).toMatchObject({
+      loadedRevision: SHA_A, draftText: 'merged draft', save: { phase: 'conflict', diskRevision: SHA_B },
+    })
     await store.refreshFromDisk(SCOPE, PATH)
     const buffer = store.buffer(SCOPE, PATH)
     expect(buffer.loadedRevision).toBe(SHA_B)
@@ -364,6 +368,36 @@ describe('FileBufferStore', () => {
     } finally {
       Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: original })
     }
+  })
+
+  it('preserves stage, category, status, code and requestId on info vs content failures (M08-02)', async () => {
+    const { store: s1 } = await loaded(call =>
+      call.path.includes('/files/info')
+        ? failure('not_found', 404)
+        : json({ schema_version: 1, workspace_id: 'ws_1', file: contentWire() }),
+    )
+    const b1 = s1.buffer(SCOPE, PATH)
+    expect(b1.loadFailure).toMatchObject({
+      stage: 'info',
+      category: 'not_found',
+      status: 404,
+      code: 'not_found',
+      requestId: b1.requestId,
+    })
+
+    const { store: s2 } = await loaded(call =>
+      call.path.includes('/files/info')
+        ? json({ schema_version: 1, workspace_id: 'ws_1', file: infoWire() })
+        : failure('unavailable', 503),
+    )
+    const b2 = s2.buffer(SCOPE, PATH)
+    expect(b2.loadFailure).toMatchObject({
+      stage: 'content',
+      category: 'unavailable',
+      status: 503,
+      code: 'unavailable',
+      requestId: b2.requestId,
+    })
   })
 })
 

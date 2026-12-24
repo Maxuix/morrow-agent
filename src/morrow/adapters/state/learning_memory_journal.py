@@ -427,15 +427,27 @@ class SqliteLearningMemoryJournal:
         *,
         limit: int = 100,
         revision: int | None = None,
+        latest: bool = False,
+        before_revision: int | None = None,
     ) -> tuple[ProjectKnowledgeRevision, ...]:
         _check_limit(limit, "knowledge revision")
+        direction = "DESC" if latest else "ASC"
         rows = self.backend.read_all(
             f"SELECT {_REVISION_COLUMNS} FROM project_knowledge_revisions "
             "WHERE workspace_id = ? AND knowledge_id = ? AND (? IS NULL OR revision = ?) "
-            "ORDER BY revision ASC, knowledge_revision_id ASC LIMIT ?",
-            (workspace_id, knowledge_id, revision, revision, limit),
+            "AND (? IS NULL OR revision < ?) "
+            f"ORDER BY revision {direction}, knowledge_revision_id ASC LIMIT ?",
+            (
+                workspace_id,
+                knowledge_id,
+                revision,
+                revision,
+                before_revision,
+                before_revision,
+                limit,
+            ),
         )
-        return tuple(_revision_from_row(row) for row in rows)
+        return tuple(_revision_from_row(row) for row in (reversed(rows) if latest else rows))
 
     def put_project_knowledge_revision(
         self, workspace_id: str, revision: ProjectKnowledgeRevision

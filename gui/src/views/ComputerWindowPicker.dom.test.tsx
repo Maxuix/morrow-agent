@@ -103,3 +103,37 @@ it('keeps an expired selection visible until an explicit clear or refresh', asyn
   expect(screen.getByText(/下次普通对话运行使用/)).toBeDefined()
   expect(client.computerWindowCandidates).not.toHaveBeenCalled()
 })
+
+it('requires fresh action, sharing and delivery choices for a new target', async () => {
+  const user = userEvent.setup()
+  const {client, Harness, selection} = fixture()
+  const hybrid = {...view, settings: {...view.settings, mode: 'hybrid' as const},
+    model_capabilities: {function_tools: true, images: true}}
+  const ui = render(<Harness current={hybrid}/>)
+  const click = async (name: string) => user.click(await screen.findByRole('button', {name}))
+  const check = async (name: string) => user.click(await screen.findByRole('checkbox', {name}))
+  await click('读取本地窗口')
+  await check('编辑器')
+  await check('允许操作选中窗口')
+  await check('分享受控窗口图像')
+  await user.selectOptions(screen.getByRole('combobox'), 'foreground')
+  await click('用于下次运行')
+  await click('清除窗口选择')
+  expect(screen.getAllByRole('checkbox').every(x => !(x as HTMLInputElement).checked)).toBe(true)
+  client.computerWindowCandidates.mockResolvedValueOnce({candidates: [
+    {...candidate, candidate_id: 'ccandidate_two', display_label: '第二窗口'}], expires_at: selection.expires_at})
+  await click('读取本地窗口')
+  await check('第二窗口')
+  expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('')
+  await user.selectOptions(screen.getByRole('combobox'), 'background')
+  await click('用于下次运行')
+  expect(client.selectComputerWindows).toHaveBeenLastCalledWith('ws', 's', {
+    candidate_ids: ['ccandidate_two'], allow_action: false, share_images: false, delivery: 'background',
+  })
+  ui.unmount()
+  const change = vi.fn()
+  render(<ComputerWindowPicker client={client as unknown as ApiClient} session="s" workspace="ws"
+    view={hybrid} permission="full-access-manual" selection={selection} onChange={change}/>)
+  expect(change).not.toHaveBeenCalled()
+  expect(screen.getByText(/下次普通对话运行使用/)).toBeDefined()
+})

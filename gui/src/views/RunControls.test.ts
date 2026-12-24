@@ -9,7 +9,6 @@ import {
 import {
   actionErrorMessage,
   rerunResultMessage,
-  rootResumeRequired,
   runControlActions,
 } from './RunControls'
 
@@ -41,13 +40,13 @@ function makeRun(overrides: Partial<WorkflowRunWire> = {}): WorkflowRunWire {
   }
 }
 
-const ROOT_LOADED: TaskRunStatus = 'accepted'
+const ROOT_LOADED: TaskRunStatus = 'open'
 
 describe('runControlActions', () => {
-  it('pause: only running/draining without a pending pause request', () => {
+  it('allows pause for queued, running and blocked runs without a pending pause', () => {
     for (const status of WORKFLOW_STATUSES) {
       const state = runControlActions(makeRun({ status, pause_requested: false }), ROOT_LOADED)
-      expect(state.pause.enabled).toBe(status === 'running' || status === 'draining')
+      expect(state.pause.enabled).toBe(['queued', 'running', 'blocked'].includes(status))
       if (state.pause.enabled) {
         expect(state.pause.reason).toBeNull()
       } else {
@@ -80,48 +79,32 @@ describe('runControlActions', () => {
     ).toBe(false)
   })
 
-  it('cancel: running/draining only — a paused run must be resumed first', () => {
+  it('allows cancel for every nonterminal state when the action projection is missing', () => {
     for (const status of WORKFLOW_STATUSES) {
       const state = runControlActions(makeRun({ status }), ROOT_LOADED)
-      expect(state.cancel.enabled).toBe(status === 'running' || status === 'draining')
+      expect(state.cancel.enabled).toBe(!['completed', 'failed', 'cancelled', 'superseded'].includes(status))
     }
     const paused = runControlActions(makeRun({ status: 'paused' }), ROOT_LOADED)
-    expect(paused.cancel.enabled).toBe(false)
-    expect(paused.cancel.reason).toContain('恢复')
+    expect(paused.cancel.enabled).toBe(true)
+    const stopping = runControlActions(makeRun({
+      status: 'paused', pending_terminal_intent: 'user_cancel',
+    }), ROOT_LOADED)
+    expect([stopping.pause.enabled, stopping.resume.enabled, stopping.cancel.enabled]).toEqual([
+      false, false, false,
+    ])
   })
 
-  it('continue: only a failed run, narrowed by the fetched eligibility', () => {
-    for (const status of WORKFLOW_STATUSES) {
-      const state = runControlActions(makeRun({ status }), ROOT_LOADED)
-      expect(state.continue.enabled).toBe(status === 'failed')
-    }
-    // Without a fetched assessment the server still owns the final verdict.
-    expect(
-      runControlActions(makeRun({ status: 'failed' }), ROOT_LOADED, null).continue.enabled,
-    ).toBe(true)
-    expect(
-      runControlActions(makeRun({ status: 'failed' }), ROOT_LOADED, {
-        eligible: true,
-        reasons: [],
-      }).continue.enabled,
-    ).toBe(true)
-    const blocked = runControlActions(makeRun({ status: 'failed' }), ROOT_LOADED, {
-      eligible: false,
-      reasons: ['last failure stop_code=internal is not a vouched Provider-layer fault'],
-    })
-    expect(blocked.continue.enabled).toBe(false)
-    expect(blocked.continue.reason).toContain('internal')
+  it('does not reopen failed runs through resume', () => {
+    expect(runControlActions(makeRun({status:'failed'}), ROOT_LOADED).resume.enabled).toBe(false)
   })
 
-  it('retry: requires a failed parent and a loaded root task row', () => {
+  it('retry: accepts a failed run while the root is loading', () => {
     for (const status of WORKFLOW_STATUSES) {
       const state = runControlActions(makeRun({ status }), ROOT_LOADED)
       expect(state.retry.enabled).toBe(status === 'failed')
     }
-    expect(runControlActions(makeRun({ status: 'failed' }), null).retry.enabled).toBe(false)
-    expect(runControlActions(makeRun({ status: 'failed' }), null).retry.reason).toContain(
-      '根任务未加载',
-    )
+    expect(runControlActions(makeRun({ status: 'failed' }), null).retry.enabled).toBe(true)
+    expect(runControlActions(makeRun({ status: 'failed' }), 'accepted').retry.enabled).toBe(false)
     const ready = runControlActions(makeRun({ status: 'failed' }), 'ready_for_acceptance')
     expect(ready.retry.enabled).toBe(true)
     expect(ready.retry.reason).toBeNull()
@@ -134,24 +117,12 @@ describe('runControlActions', () => {
         status === 'failed' || status === 'cancelled' || status === 'completed' || status === 'superseded',
       )
     }
-    expect(runControlActions(makeRun({ status: 'completed' }), null).rerun.enabled).toBe(false)
-    expect(runControlActions(makeRun({ status: 'completed' }), null).rerun.reason).toContain(
-      '根任务未加载',
-    )
+    expect(runControlActions(makeRun({ status: 'completed' }), null).rerun.enabled).toBe(true)
+    expect(runControlActions(makeRun({ status: 'completed' }), 'abandoned').rerun.enabled).toBe(false)
   })
 })
 
-describe('rootResumeRequired', () => {
-  it('reopens the root task from every resumable non-open status', () => {
-    // The runtime only accepts a rerun child against an OPEN root task.
-    for (const status of ['failed', 'cancelled', 'ready_for_acceptance'] as const) {
-      expect(rootResumeRequired(status)).toBe(true)
-    }
-    for (const status of ['open', 'accepted', 'abandoned'] as const) {
-      expect(rootResumeRequired(status)).toBe(false)
-    }
-  })
-})
+
 
 describe('actionErrorMessage', () => {
   it('passes ApiError messages through as-is (e.g. OCC conflicts)', () => {

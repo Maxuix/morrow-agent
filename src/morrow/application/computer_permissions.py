@@ -1,35 +1,28 @@
 """Safe local permission summaries, without native identities or observation contents."""
 
+from morrow.core.computer_actions import ComputerUseAction
 from morrow.core.computer_use import (
-    ComputerUseAction,
     ComputerUseRuntimeStatus,
-    ComputerUseScope,
     SelectedWindowScope,
     TargetRef,
 )
 from morrow.core.execution import ToolExecutionDisposition
 
 
-def computer_scope_summary(scope: ComputerUseScope) -> dict[str, object]:
+def computer_scope_summary(scope: SelectedWindowScope) -> dict[str, object]:
     return {
         "apps": [app.bundle_id for app in scope.apps],
-        "window_scope": "selected_windows"
-        if isinstance(scope, SelectedWindowScope)
-        else "legacy_app_windows",
-        "window_count": len(scope.windows) if isinstance(scope, SelectedWindowScope) else None,
+        "window_scope": "selected_windows",
+        "window_count": len(scope.windows),
         "operations": [operation.value for operation in scope.operations],
         "delivery": scope.delivery.value,
         "image_share": scope.image_share.value,
     }
 
 
-def computer_scope_lines(scope: ComputerUseScope) -> tuple[str, ...]:
+def computer_scope_lines(scope: SelectedWindowScope) -> tuple[str, ...]:
     summary = computer_scope_summary(scope)
-    windows = (
-        f"{summary['window_count']} 个明确选中窗口"
-        if summary["window_scope"] == "selected_windows"
-        else "旧应用范围（未记录固定窗口）"
-    )
+    windows = f"{summary['window_count']} 个明确选中窗口"
     operations = "观察与操作" if "action" in summary["operations"] else "仅观察"
     delivery = "前台" if summary["delivery"] == "foreground" else "后台"
     images = "不分享图像" if summary["image_share"] == "none" else "分享受控窗口图像"
@@ -42,7 +35,7 @@ def computer_scope_lines(scope: ComputerUseScope) -> tuple[str, ...]:
 
 
 def computer_action_preview_lines(
-    scope: ComputerUseScope, target: TargetRef | None, action: ComputerUseAction
+    scope: SelectedWindowScope, target: TargetRef | None, action: ComputerUseAction
 ) -> tuple[str, ...]:
     """Only bounded action facts are projected; input text, AX content and native references stay private."""
     label = target.display_label or target.app.bundle_id if target else "观察已失效，请重新观察"

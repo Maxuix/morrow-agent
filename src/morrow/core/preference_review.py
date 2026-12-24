@@ -67,10 +67,6 @@ class PreferenceDialogueMessage(ProtocolModel):
         )
     )
 
-    @property
-    def role(self) -> str:
-        return self.actor
-
 
 class PreferenceReviewContext(ProtocolModel):
     """The only model-visible input to a Preference Review attempt."""
@@ -137,18 +133,6 @@ class PreferenceReviewContext(ProtocolModel):
         """Stable context identity without storing the raw context as a second artifact."""
 
         return hashlib.sha256(canonical_json_bytes(self.model_dump(mode="json"))).hexdigest()
-
-    @property
-    def current_user_content(self) -> str:
-        return self.current_user_message
-
-    @property
-    def evidence_ids(self) -> tuple[str, ...]:
-        return (self.evidence_id,)
-
-    @property
-    def snapshot(self) -> PreferenceReviewSnapshot:
-        return self.active_snapshot
 
 
 class PreferenceReviewOutput(ProtocolModel):

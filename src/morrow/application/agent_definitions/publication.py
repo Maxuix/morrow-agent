@@ -28,6 +28,7 @@ class DefinitionCatalog:
     skill_version_ids: frozenset[str]
     tool_access: Mapping[str, str]
     allowed_tools: frozenset[str]
+    native_sandbox: bool = False
 
 
 @dataclass(frozen=True)

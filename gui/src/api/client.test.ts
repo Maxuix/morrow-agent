@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { ApiClient, ApiError } from './client'
+import { describe, expect, it, vi } from 'vitest'
+import { ApiClient, ApiError, formatApiError } from './client'
 
 interface RecordedRequest {
   url: string
@@ -257,4 +257,315 @@ it('scopes legacy resources while preserving global discovery and explicit chat 
   await client.sessionMetadata('ws_b','ses_b',{command_id:'cmd_name',expected_revision:2,title:'项目'})
   expect(recorded.map(r=>r.url)).toEqual(['/v1/workspaces/ws_b/meta','/v1/workspaces/ws_b/events?after=0&limit=100','/v1/workspaces','/v1/workspaces/ws_a/sessions/ses_a','/v1/workspaces/ws_b/sessions/ses_b/metadata'])
   expect(client.scopePath('/v1/events/stream')).toBe('/v1/workspaces/ws_b/events/stream')
+})
+
+describe('structured ApiClient error handling', () => {
+  it('wraps corrupt JSON responses as structured invalid_response without leaking raw parser messages', async () => {
+    const fetchImpl: typeof fetch = async () =>
+      new Response('<html>502 Bad Gateway', {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    const client = new ApiClient({ baseUrl: '', token: 't', fetchImpl })
+
+    await expect(client.providerSettings()).rejects.toMatchObject({
+      status: 200,
+      code: 'invalid_response',
+    })
+    try {
+      await client.providerSettings()
+    } catch (error) {
+      expect(error).toBeInstanceOf(ApiError)
+      expect(formatApiError(error, 'fallback')).toBe('服务响应损坏或格式无效，请重试。')
+    }
+  })
+
+  it('wraps offline TypeError failures and structured model_not_found errors cleanly', async () => {
+    const offlineClient = new ApiClient({
+      baseUrl: '',
+      token: 't',
+      fetchImpl: async () => {
+        throw new TypeError('Failed to fetch')
+      },
+    })
+    await expect(offlineClient.providerSettings()).rejects.toMatchObject({
+      status: 0,
+      code: 'network_error',
+    })
+    try {
+      await offlineClient.providerSettings()
+    } catch (error) {
+      expect(formatApiError(error, 'fallback')).toBe('无法连接到服务，请检查本地服务是否正在运行。')
+    }
+
+    const notFoundClient = new ApiClient({
+      baseUrl: '',
+      token: 't',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 'model_not_found',
+              message: 'No such model',
+              model_id: 'offline',
+              http_status: 404,
+            },
+          }),
+          { status: 404, headers: { 'content-type': 'application/json' } },
+        ),
+    })
+    try {
+      await notFoundClient.providerSettings()
+    } catch (error) {
+      expect(error).toBeInstanceOf(ApiError)
+      expect((error as ApiError).detail).toEqual({ modelId: 'offline', httpStatus: 404 })
+      expect(formatApiError(error, 'fallback')).toBe('找不到模型 offline')
+    }
+  })
+})
+
+describe('S2-B4-2 session actions, command receipt, and workspace-scoped tasks', () => {
+  it('calls workspace-scoped sessionActions, commandReceipt, getTaskInWorkspace, and cancelTaskInWorkspace even when client has another ambient workspaceId', async () => {
+    const requests: Array<{ url: string; method: string; body: unknown }> = []
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      const body = init?.body ? JSON.parse(String(init.body)) : null
+      requests.push({ url, method, body })
+
+      if (url === '/v1/workspaces/ws_other/sessions/ses_1/actions') {
+        return new Response(
+          JSON.stringify({
+            session: {
+              session_id: 'ses_1',
+              lifecycle: 'active',
+              health: 'ok',
+              created_at: '2026-12-15T00:00:00Z',
+              updated_at: '2026-12-15T00:01:00Z',
+              current_task_run_id: 'task_1',
+              parent_session_id: null,
+            },
+            metadata: { title: 'Demo', pinned: false, revision: 1 },
+            current_task: {
+              task_run_id: 'task_1',
+              session_id: 'ses_1',
+              purpose: 'user',
+              status: 'open',
+              attempt: 1,
+              row_version: 3,
+              created_at: '2026-12-15T00:00:00Z',
+              updated_at: '2026-12-15T00:01:00Z',
+              accepted_at: null,
+              closed_at: null,
+              cancellable: true,
+            },
+            driving: false,
+            queued_input_count: 0,
+            is_user_session: true,
+            active_workflow_runs: [],
+            actions: {
+              archive: { allowed: true, mode: 'cancel_task_first', reasons: ['cancellable_task'] },
+              unarchive: { allowed: false, mode: 'blocked', reasons: ['not_archived'] },
+              fork: { allowed: true, mode: 'allowed', reasons: [] },
+            },
+          }),
+        )
+      }
+      if (url === '/v1/workspaces/ws_other/commands/cmd_abc') {
+        return new Response(
+          JSON.stringify({
+            found: true,
+            receipt: {
+              command_id: 'cmd_abc',
+              operation: 'chat_fork',
+              result_kind: 'session',
+              result_id: 'ses_child',
+              session_id: 'ses_1',
+              row_version: null,
+              created_at: '2026-12-15T00:02:00Z',
+            },
+          }),
+        )
+      }
+      if (url === '/v1/workspaces/ws_other/tasks/task_1') {
+        return new Response(
+          JSON.stringify({
+            task: {
+              task_run_id: 'task_1',
+              session_id: 'ses_1',
+              purpose: 'user',
+              status: 'open',
+              attempt: 1,
+              row_version: 3,
+              created_at: '2026-12-15T00:00:00Z',
+              updated_at: '2026-12-15T00:01:00Z',
+              accepted_at: null,
+              closed_at: null,
+            },
+          }),
+        )
+      }
+      if (url === '/v1/workspaces/ws_other/tasks/task_1/cancel') {
+        return new Response(
+          JSON.stringify({
+            result: {
+              task: {
+                task_run_id: 'task_1',
+                session_id: 'ses_1',
+                purpose: 'user',
+                status: 'cancelled',
+                attempt: 1,
+                row_version: 4,
+                created_at: '2026-12-15T00:00:00Z',
+                updated_at: '2026-12-15T00:03:00Z',
+                accepted_at: null,
+                closed_at: '2026-12-15T00:03:00Z',
+              },
+              archive_precondition: {
+                session_id: 'ses_1',
+                updated_at: '2026-12-15T00:03:00Z',
+                end_record_id: 'rec_9',
+              },
+            },
+            receipt: { disposition: 'accepted' },
+          }),
+        )
+      }
+      if (url === '/v1/workspaces/ws_other/sessions/ses_1/archive') {
+        return new Response(
+          JSON.stringify({
+            session: {
+              session_id: 'ses_1',
+              lifecycle: 'archived',
+              health: 'ok',
+              created_at: '2026-12-15T00:00:00Z',
+              updated_at: '2026-12-15T00:04:00Z',
+              current_task_run_id: null,
+              parent_session_id: null,
+            },
+            receipt: { disposition: 'replay' },
+          }),
+        )
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const client = new ApiClient({ baseUrl: '', token: 't', workspaceId: 'ws_active', fetchImpl })
+
+    const actions = await client.sessionActions('ws_other', 'ses_1')
+    expect(actions.actions.archive.mode).toBe('cancel_task_first')
+    expect(actions.current_task?.cancellable).toBe(true)
+
+    const receipt = await client.commandReceipt('ws_other', 'cmd_abc')
+    expect(receipt.found).toBe(true)
+    expect(receipt.receipt?.result_id).toBe('ses_child')
+
+    const task = await client.getTaskInWorkspace('ws_other', 'task_1')
+    expect(task.task_run_id).toBe('task_1')
+
+    const cancelWithGuard = await client.cancelTaskInWorkspace('ws_other', 'task_1', 3, 'cmd_cancel_1', {
+      session_id: 'ses_1',
+      expected_updated_at: '2026-12-15T00:01:00Z',
+      expected_end_record_id: 'rec_9',
+    })
+    expect(cancelWithGuard).toEqual({
+      task: expect.objectContaining({ status: 'cancelled', row_version: 4 }),
+      archive_precondition: {
+        session_id: 'ses_1',
+        updated_at: '2026-12-15T00:03:00Z',
+        end_record_id: 'rec_9',
+      },
+      disposition: 'accepted',
+    })
+
+    await client.cancelTaskInWorkspace('ws_other', 'task_1', 3, 'cmd_cancel_legacy')
+
+    const archived = await client.sessionLifecycle(
+      'ws_other',
+      'ses_1',
+      'archive',
+      '2026-12-15T00:03:00Z',
+      'cmd_archive_1',
+    )
+    expect(archived.session.lifecycle).toBe('archived')
+    expect(archived.disposition).toBe('replay')
+
+    expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+      'GET /v1/workspaces/ws_other/sessions/ses_1/actions',
+      'GET /v1/workspaces/ws_other/commands/cmd_abc',
+      'GET /v1/workspaces/ws_other/tasks/task_1',
+      'POST /v1/workspaces/ws_other/tasks/task_1/cancel',
+      'POST /v1/workspaces/ws_other/tasks/task_1/cancel',
+      'POST /v1/workspaces/ws_other/sessions/ses_1/archive',
+    ])
+    expect(requests[3]?.body).toEqual({
+      command_id: 'cmd_cancel_1',
+      expected_row_version: 3,
+      archive_guard: {
+        session_id: 'ses_1',
+        expected_updated_at: '2026-12-15T00:01:00Z',
+        expected_end_record_id: 'rec_9',
+      },
+    })
+    expect(requests[4]?.body).toEqual({
+      command_id: 'cmd_cancel_legacy',
+      expected_row_version: 3,
+    })
+  })
+})
+
+it('binds the node correction to the same session in the route and request body', async () => {
+  const client = new ApiClient({
+    baseUrl: '', token: '',
+    fetchImpl: async (url, init) => {
+      expect(String(url)).toContain('/sessions/ses_root/task-plan/node-steer')
+      expect(JSON.parse(String(init?.body))).toEqual({
+        session_id: 'ses_root', command_id: 'cmd_steer', workflow_run_id: 'wrun_1',
+        node_run_id: 'nrun_1', text: 'include units',
+      })
+      return Response.json({ disposition: 'accepted' })
+    },
+  })
+  const result = await client.chatNodeSteer('ws_test', 'ses_root', {
+    command_id: 'cmd_steer', workflow_run_id: 'wrun_1', node_run_id: 'nrun_1', text: 'include units',
+  })
+  expect(result.disposition).toBe('accepted')
+})
+
+
+it.each([false, true])('only withdraws blocked steering after confirmation (%s)', async accept => {
+  const calls: Record<string, unknown>[] = []
+  const fetchImpl: typeof fetch = async (_, init) => {
+    calls.push(JSON.parse(String(init?.body)))
+    return calls.length === 1
+      ? Response.json({error: {code:'conflict', message:'blocked', details:{blocked_steering_count:17}}}, {status:409})
+      : Response.json({result:{driving:true}})
+  }
+  const client = new ApiClient({baseUrl:'',token:'',fetchImpl})
+  vi.stubGlobal('window', {confirm: () => accept})
+  try {
+    const result = client.resumeRun('wrun_demo','cmd_continue',8)
+    if (accept) await expect(result).resolves.toMatchObject({driving:true})
+    else await expect(result).rejects.toMatchObject({status:409})
+    expect(calls).toHaveLength(accept ? 2 : 1)
+    expect(calls[0]).not.toHaveProperty('discard_blocked_steering')
+    if (accept) expect(calls[1]).toEqual({...calls[0],discard_blocked_steering:true})
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('resolveApproval sends only command_id and decision without legacy approved flag', async () => {
+  const bodies: Array<{ url: string; body: Record<string, unknown> }> = []
+  const fetchImpl: typeof fetch = async (input, init) => {
+    bodies.push({ url: String(input), body: JSON.parse(String(init?.body)) })
+    return Response.json({ result: { approval: { approval_id: 'apr_1' }, delivery: 'live', executed: false } })
+  }
+  const client = new ApiClient({ baseUrl: '', token: 't', fetchImpl })
+  await client.resolveApproval('apr_1', 'allow_once', 'cmd_apr_1')
+  await client.resolveApproval('apr_1', 'deny', 'cmd_apr_2')
+  expect(bodies).toEqual([
+    { url: '/v1/approvals/apr_1/resolve', body: { command_id: 'cmd_apr_1', decision: 'allow_once' } },
+    { url: '/v1/approvals/apr_1/resolve', body: { command_id: 'cmd_apr_2', decision: 'deny' } },
+  ])
 })

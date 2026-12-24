@@ -1,9 +1,22 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { type RefObject, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { ChatCapabilities } from '../api/chat'
+import { ComposerSelectionShell } from './chat/ComposerSelectionArea'
+import { type ComposerSelectionController, useComposerSelection } from './chat/useComposerSelection'
+
 export function shouldSend(event: {key: string; shiftKey: boolean; isComposing: boolean; keyCode?: number}, composing: boolean) {
   return event.key === 'Enter' && !event.shiftKey && !event.isComposing && !composing && event.keyCode !== 229
 }
-export interface ChatCommand {name: string; label: string; disabled?: boolean}
+export interface ChatCommand {
+  name: string
+  label: string
+  aliases?: string[]
+  aliasOf?: string
+  disabled?: boolean
+  disabledReason?: string
+  shortcut?: boolean
+  acceptsArguments?: boolean
+  requiresArguments?: boolean
+}
 
 /**
  * Command dispatch: the command must be the first token of the message.
@@ -14,10 +27,11 @@ export function resolveCommand(text: string, commands: ChatCommand[]): {command:
   if (!text.startsWith('/')) return null
   const trimmed = text.trim()
   const exact = commands.find(c => c.name === trimmed)
-  if (exact && !exact.disabled) return {command: exact, fullText: trimmed}
+  if (exact?.disabled) return null
+  if (exact && !exact.requiresArguments) return {command: exact, fullText: trimmed}
   const first = trimmed.split(/\s+/, 1)[0]
-  const prefixed = commands.find(c => c.name === first)
-  if (prefixed && !prefixed.disabled) return {command: prefixed, fullText: trimmed}
+  const prefixed = commands.find(c => c.name === first && c.acceptsArguments)
+  if (prefixed && !prefixed.disabled && trimmed.length > prefixed.name.length) return {command: prefixed, fullText: trimmed}
   return null
 }
 
@@ -27,7 +41,11 @@ export function resolveCommand(text: string, commands: ChatCommand[]): {command:
  * so it never lingers under other popovers.
  */
 export function commandMenuVisible(manualOpen: boolean, dismissed: boolean, text: string): boolean {
-  return !dismissed && (manualOpen || text.startsWith('/'))
+  return !dismissed && (manualOpen || looksLikeSlashCommand(text))
+}
+
+export function looksLikeSlashCommand(text: string): boolean {
+  return /^\/(?:[a-z][a-z-]*)?(?:\s|$)/i.test(text)
 }
 
 /**
@@ -64,135 +82,695 @@ export interface ComposerPrimaryControl {
   onTrigger: () => void
 }
 
+export function ComposerPlusPanel({
+  selection,
+  canAttach,
+  pending,
+  text,
+  workflow,
+  plusItems,
+  shortcuts,
+  onPickFiles,
+  onText,
+  onPrepareWorkflow,
+  focusInput,
+}: {
+  selection: ComposerSelectionController
+  canAttach: boolean
+  pending: boolean
+  text: string
+  workflow?: ChatCommand
+  shortcuts?: ReactNode
+  plusItems?: ReactNode
+  onPickFiles?: () => void
+  onText: (text: string) => void
+  onPrepareWorkflow: (command: ChatCommand) => void
+  focusInput: () => void
+}) {
+  return (
+    <ComposerSelectionShell
+      selection={selection}
+      title="输入工具"
+      role="menu"
+      align="left"
+    >
+      <div className="selection-group">
+        <span className="selection-section-label">附件与上下文</span>
+        {canAttach && onPickFiles && (
+          <button
+            type="button"
+            role="menuitem"
+            className="selection-option"
+            disabled={pending}
+            onClick={() => {
+              selection.close({ restoreFocus: false })
+              onPickFiles()
+            }}
+          >
+            <span className="selection-option-head">
+              <span className="selection-option-title">上传附件</span>
+              <span className="menu-note">拖拽 / 粘贴</span>
+            </span>
+          </button>
+        )}
+        {canAttach && (
+          <button
+            type="button"
+            role="menuitem"
+            className="selection-option"
+            disabled={pending}
+            onClick={() => {
+              onText(insertFileReference(text))
+              selection.close({ restoreFocus: 'textarea-end' })
+              focusInput()
+            }}
+          >
+            <span className="selection-option-head">
+              <span className="selection-option-title">引用工作区文件</span>
+              <span className="menu-note">@ · 按 ↓ 键盘选取</span>
+            </span>
+          </button>
+        )}
+      </div>
+
+      <div className="selection-group border-t border-subtle pt-2">
+        <span className="selection-section-label">任务与命令</span>
+        {workflow && (
+          <button
+            type="button"
+            role="menuitem"
+            className="selection-option"
+            disabled={pending || workflow.disabled}
+            onClick={() => onPrepareWorkflow(workflow)}
+          >
+            <span className="selection-option-head">
+              <span className="selection-option-title">生成工作流计划</span>
+              <span className="menu-note">/workflow</span>
+            </span>
+          </button>
+        )}
+        {plusItems}
+        <button
+          type="button"
+          role="menuitem"
+          className="selection-option"
+          onClick={() => selection.open('command', { commandTrigger: 'plus' })}
+        >
+          <span className="selection-option-head">
+            <span className="selection-option-title">查看命令</span>
+            <span className="menu-note">/</span>
+          </span>
+        </button>
+      </div>
+
+      {shortcuts && (
+        <div className="selection-group border-t border-subtle pt-2">
+          <span className="selection-section-label">项目工具与管理入口</span>
+          {shortcuts}
+        </div>
+      )}
+    </ComposerSelectionShell>
+  )
+}
+
+function CommandShortcuts({ commands, selection, onCommand }: {
+  commands: ChatCommand[]
+  selection: ComposerSelectionController
+  onCommand: (name: string) => void
+}) {
+  return commands.filter(command => command.shortcut).map(command => (
+    <button key={command.name} type="button" role="menuitem" className="selection-option"
+      disabled={command.disabled} onClick={() => {
+        selection.close({restoreFocus: false, dismissCommand: true})
+        onCommand(command.name)
+      }}>
+      <span className="selection-option-head">
+        <span className="selection-option-title">{command.label}</span>
+        <span className="menu-note">{command.disabledReason ?? command.name}</span>
+      </span>
+    </button>
+  ))
+}
+
+export function ComposerCommandPanel({
+  selection,
+  text,
+  commands,
+  sendDisabled,
+  activeIntent,
+  onCommand,
+  onPrepareCommand,
+  onSendOrdinary,
+  focusInput,
+}: {
+  selection: ComposerSelectionController
+  text: string
+  commands: ChatCommand[]
+  sendDisabled: boolean
+  activeIntent: 'send' | 'steer' | 'follow_up'
+  onCommand: (command: string, fullText?: string) => void
+  onPrepareCommand: (command: ChatCommand) => void
+  onSendOrdinary: (intent: 'send' | 'steer' | 'follow_up') => void
+  focusInput: () => void
+}) {
+  const prefix = text.startsWith('/') ? text.trimStart().split(/\s+/, 1)[0] : ''
+  const matchesToken = (token: string) =>
+    token.startsWith(prefix) &&
+    (text.length === prefix.length || !prefix || token === prefix || token.startsWith(prefix + ' '))
+  const matching = commands.filter(
+    command => !command.aliasOf && (matchesToken(command.name) || Boolean(command.aliases?.some(matchesToken))),
+  )
+  const incomplete = commands.find(command => command.requiresArguments && !command.disabled && command.name === text.trim())
+  return (
+    <ComposerSelectionShell
+      selection={selection}
+      title="命令菜单"
+      align="full"
+      onClose={() => selection.close({
+        restoreFocus: selection.isSheet ? 'textarea' : selection.commandTrigger === 'plus' ? 'trigger' : 'textarea',
+        dismissCommand: true,
+      })}
+    >
+      <div className="chat-command-grid">
+        {matching.map(command => (
+          <button
+            type="button"
+            className="editor-button"
+            key={command.name}
+            disabled={command.disabled}
+            onClick={() => {
+              if (command.requiresArguments) {
+                onPrepareCommand(command)
+                return
+              }
+              selection.close({ restoreFocus: false, dismissCommand: true })
+              focusInput()
+              const resolved = resolveCommand(text, [command])
+              if (resolved) onCommand(command.name, resolved.fullText)
+              else onCommand(command.name)
+            }}
+          >
+            <span>{command.label}</span>{' '}
+            <span className="menu-note font-mono">
+              {command.name}
+              {command.aliases?.length ? `（别名 ${command.aliases.join('、')}）` : ''}
+            </span>
+            {command.disabledReason && <small className="block">{command.disabledReason}</small>}
+          </button>
+        ))}
+        {looksLikeSlashCommand(text) && !resolveCommand(text, commands) && (
+          <div className="chat-command-fallback">
+            {text.trim() !== '/' && (
+              <p className="selection-status-note">
+                {incomplete
+                  ? '填写任务目标后发送'
+                  : commands.some(c => c.disabled && c.name === text.trim().split(/\s+/, 1)[0]) || text.trim() === '/accept'
+                    ? '此命令在当前会话状态下不可用'
+                    : '无匹配命令'}
+              </p>
+            )}
+            {text.trim() !== '/' && !incomplete && (
+              <button
+                type="button"
+                className="editor-button"
+                disabled={sendDisabled}
+                onClick={() => {
+                  selection.close({ restoreFocus: false, dismissCommand: true })
+                  onSendOrdinary(activeIntent)
+                }}
+              >
+                作为普通消息发送
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </ComposerSelectionShell>
+  )
+}
+
+export function prepareCommandText(text: string, command: ChatCommand, commands: ChatCommand[]): string {
+  const current = text.trimStart()
+  const token = current.trimEnd().split(/\s+/, 1)[0] ?? ''
+  const existing = commands.find(item => item.requiresArguments && item.name === token)
+  const matchesCommandOrAlias =
+    command.name.startsWith(token) || Boolean(command.aliases?.some(alias => alias.startsWith(token)))
+  const target = existing
+    ? current.slice(existing.name.length).trimStart()
+    : token === current.trimEnd() && token.startsWith('/') && matchesCommandOrAlias
+      ? ''
+      : current
+  return `${command.name} ${target}`
+}
+
+export function ComposerSelectionHost({
+  selection,
+  text,
+  commands,
+  canAttach = false,
+  hasAttachments = false,
+  pending,
+  ready,
+  active = false,
+  intent = 'send',
+  plusItems,
+  onPickFiles,
+  onText,
+  onCommand,
+  onSend,
+  permissionPanel,
+  modelPanel,
+  workflowPanel,
+}: {
+  selection: ComposerSelectionController
+  text: string
+  commands: ChatCommand[]
+  canAttach?: boolean
+  hasAttachments?: boolean
+  pending: boolean
+  ready: boolean
+  active?: boolean
+  intent?: 'send' | 'steer' | 'follow_up'
+  plusItems?: ReactNode
+  onPickFiles?: () => void
+  onText: (text: string) => void
+  onCommand: (command: string, fullText?: string) => void
+  onSend: (intent: 'send' | 'steer' | 'follow_up') => void
+  permissionPanel?: { title: string; subtitle?: string; content: ReactNode }
+  modelPanel?: { title: string; subtitle?: string; content: ReactNode }
+  workflowPanel?: ReactNode
+}) {
+  const focusInput = () => {
+    const el = selection.textareaRef.current
+    if (!el) return
+    el.focus()
+    const end = el.value.length
+    el.setSelectionRange(end, end)
+  }
+  const prepareCommand = (command: ChatCommand) => {
+    onText(prepareCommandText(text, command, commands))
+    selection.close({ restoreFocus: 'textarea-end', dismissCommand: true })
+    selection.textareaRef.current?.focus()
+  }
+  const workflow = commands.find(command => command.name === '/workflow' && command.requiresArguments)
+  const incomplete = commands.find(command => command.requiresArguments && !command.disabled && command.name === text.trim())
+  const sendDisabled = pending || !ready || (!text.trim() && !hasAttachments) || !!incomplete
+
+  if (selection.activePanel === 'permission' && permissionPanel) {
+    return (
+      <ComposerSelectionShell
+        selection={selection}
+        title={permissionPanel.title}
+        subtitle={permissionPanel.subtitle}
+        align="left"
+      >
+        {permissionPanel.content}
+      </ComposerSelectionShell>
+    )
+  }
+  if (selection.activePanel === 'model' && modelPanel) {
+    return (
+      <ComposerSelectionShell
+        selection={selection}
+        title={modelPanel.title}
+        subtitle={modelPanel.subtitle}
+        align="right"
+      >
+        {modelPanel.content}
+      </ComposerSelectionShell>
+    )
+  }
+  if (selection.activePanel === 'plus') {
+    return (
+      <ComposerPlusPanel
+        selection={selection}
+        canAttach={canAttach}
+        pending={pending}
+        text={text}
+        shortcuts={<CommandShortcuts commands={commands} selection={selection} onCommand={onCommand} />}
+        workflow={workflow}
+        plusItems={plusItems}
+        onPickFiles={onPickFiles}
+        onText={onText}
+        onPrepareWorkflow={prepareCommand}
+        focusInput={focusInput}
+      />
+    )
+  }
+  if (selection.activePanel === 'command') {
+    return (
+      <ComposerCommandPanel
+        selection={selection}
+        text={text}
+        commands={commands}
+        sendDisabled={sendDisabled}
+        activeIntent={active ? intent : 'send'}
+        onCommand={onCommand}
+        onPrepareCommand={prepareCommand}
+        onSendOrdinary={onSend}
+        focusInput={focusInput}
+      />
+    )
+  }
+  if (selection.activePanel === 'workflow') {
+    return <>{workflowPanel}</>
+  }
+  return null
+}
+
 /**
  * One input container: attachment previews above the text, the textarea, and
- * a single toolbar row — ＋ menu, permission, on-demand mode tags on the left;
- * character hint, model entry, stop and the round send button on the right.
- * Execution-mode choice, attachments, commands and settings all live inside
- * this container or its popovers; permanent explanation rows are gone.
+ * a responsive toolbar — ＋ menu, permission, on-demand mode tags,
+ * character hint, model entry, stop and the round send button.
+ * Selection panels render in the shared selection slot above the composer
+ * (or inline when mounted standalone in tests).
  */
-export function ChatComposer({text, onText, onSend, active, running, stopping, pending, ready, capabilities, commands, onCommand, onStop, primaryControl, hasAttachments=false, onFiles, canAttach=false, onPickFiles, plusItems, tags, permissionControl, modelControl, accessories, placeholder='描述任务，或输入 / 查看命令'}: {
-  /** Rendered above the text: attachment tray, @ search and attachment errors. */
+export function ChatComposer({
+  text,
+  onText,
+  onSend,
+  active,
+  running,
+  stopping,
+  pending,
+  ready,
+  capabilities,
+  commands,
+  onCommand,
+  onStop,
+  stopLabel = '停止运行',
+  stoppingLabel = '正在停止…',
+  stopDisabledReason,
+  primaryControl,
+  hasAttachments = false,
+  onFiles,
+  canAttach = false,
+  onPickFiles,
+  plusItems,
+  tags,
+  permissionControl,
+  modelControl,
+  accessories,
+  textareaRef,
+  selection: externalSelection,
+  intentValue,
+  onIntentChange,
+  placeholder = '描述任务，或输入 / 查看命令',
+}: {
   accessories?: ReactNode
-  /** Toolbar-left quiet controls owned by the settings hook. */
   permissionControl?: ReactNode
-  /** Toolbar-right model · effort entry owned by the settings hook. */
   modelControl?: ReactNode
-  /** On-demand chips: workflow mode tags and per-run Host authorization. */
   tags?: ReactNode
   placeholder?: string
-  /** Workspace-level ＋ menu entries between “引用工作区文件” and “查看命令”. */
   plusItems?: ReactNode
-  /** Attachments feature is advertised; upload/reference entries appear. */
-  canAttach?: boolean; onPickFiles?: () => void
-  hasAttachments?: boolean; onFiles?: (files: File[]) => void
-  text: string; onText: (text: string) => void; onSend: (intent: 'send'|'steer'|'follow_up') => void
-  /** A chat AgentRun is active: supplementary steer/follow-up input is available. */
+  canAttach?: boolean
+  onPickFiles?: () => void
+  hasAttachments?: boolean
+  onFiles?: (files: File[]) => void
+  text: string
+  onText: (text: string) => void
+  onSend: (intent: 'send' | 'steer' | 'follow_up') => void
   active: boolean
-  /** Any execution owns the Session: the routed stop control is available. */
   running?: boolean
-  /** Stop intent recorded but not yet settled; the button waits, not claims. */
   stopping?: boolean
-  pending: boolean; ready: boolean; capabilities: ChatCapabilities
-  commands: ChatCommand[]; onCommand: (command: string, fullText?: string) => void; onStop: () => void
-  /** Primary pause/continue control derived from the execution snapshot. */
+  stopLabel?: string
+  stoppingLabel?: string
+  stopDisabledReason?: string
+  pending: boolean
+  ready: boolean
+  capabilities: ChatCapabilities
+  commands: ChatCommand[]
+  onCommand: (command: string, fullText?: string) => void
+  onStop: () => void
+  textareaRef?: RefObject<HTMLTextAreaElement | null>
+  selection?: ComposerSelectionController
+  intentValue?: 'steer' | 'follow_up'
+  onIntentChange?: (intent: 'steer' | 'follow_up') => void
   primaryControl?: ComposerPrimaryControl
 }) {
-  const composing = useRef(false); const [intent, setIntent] = useState<'steer'|'follow_up'>('follow_up')
-  const [menu, setMenu] = useState(false)
-  const [dismissed, setDismissed] = useState(false)
-  const [plusOpen, setPlusOpen] = useState(false)
+  const composing = useRef(false)
+  const [localIntent, setLocalIntent] = useState<'steer' | 'follow_up'>('follow_up')
+  const intent = intentValue ?? localIntent
+  const setIntent = (next: 'steer' | 'follow_up') => {
+    setLocalIntent(next)
+    onIntentChange?.(next)
+  }
   const [dragging, setDragging] = useState(false)
   const dragDepth = useRef(0)
-  const visible = commandMenuVisible(menu, dismissed, text)
-  const menuRef = useRef<HTMLDivElement | null>(null); const inputRef = useRef<HTMLTextAreaElement | null>(null)
-  const plusRef = useRef<HTMLDivElement | null>(null)
-  // Presses outside a popover collapse it; presses inside keep their handlers.
+  const localSelection = useComposerSelection({ externalTextareaRef: textareaRef })
+  const selection = externalSelection ?? localSelection
+  const hostedExternally = externalSelection !== undefined
+  const inputRef = textareaRef ?? selection.textareaRef
+
+  // Keep slash-triggered command panel synchronized when text clears externally.
   useEffect(() => {
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target
-      if (!(target instanceof Node)) return
-      if (visible && !(menuRef.current?.contains(target))) setMenu(false)
-      if (plusOpen && !(plusRef.current?.contains(target))) setPlusOpen(false)
+    if (!looksLikeSlashCommand(text) && selection.activePanel === 'command' && selection.commandTrigger === 'slash') {
+      selection.close({ restoreFocus: false, dismissCommand: false })
     }
-    document.addEventListener('pointerdown', onPointerDown)
-    return () => document.removeEventListener('pointerdown', onPointerDown)
-  }, [visible, plusOpen])
+  }, [text, selection])
+
   const focusInput = () => {
     const el = inputRef.current
     if (!el) return
-    el.focus(); const end = el.value.length; el.setSelectionRange(end, end)
+    el.focus()
+    const end = el.value.length
+    el.setSelectionRange(end, end)
   }
-  const closePlusAndRefocus = () => { setPlusOpen(false); requestAnimationFrame(focusInput) }
-  const isRunning = running ?? false; const isStopping = stopping ?? false
-  const matching = commands.filter(c => !text.startsWith('/') || c.name.startsWith(text.trim().split(' ')[0]))
+
+  const prepareCommand = (command: ChatCommand) => {
+    onText(prepareCommandText(text, command, commands))
+    selection.close({ restoreFocus: 'textarea-end', dismissCommand: true })
+    inputRef.current?.focus()
+  }
+
+  const isRunning = running ?? false
+  const isStopping = stopping ?? false
+  const workflow = commands.find(command => command.name === '/workflow' && command.requiresArguments)
+  const incomplete = commands.find(command => command.requiresArguments && !command.disabled && command.name === text.trim())
   const limit = capabilities.limits.text_chars
   const remaining = charHintRemaining(limit, text.length)
+  const sendDisabled = pending || (!ready && !resolveCommand(text, commands)?.command.shortcut) || (!text.trim() && !hasAttachments) || !!incomplete
+  const sendLabel = pending ? '发送中…' : active ? '提交补充' : '发送'
+
   const send = () => {
-    if (pending || !ready || (!text.trim()&&!hasAttachments)) return
+    if (sendDisabled) return
     const resolved = resolveCommand(text, commands)
-    if (resolved) { onCommand(resolved.command.name, resolved.fullText); return }
-    if (text.startsWith('/')) { setMenu(true); setDismissed(false); return }
+    if (resolved) {
+      selection.close({ restoreFocus: false, dismissCommand: true })
+      onCommand(resolved.command.name, resolved.fullText)
+      return
+    }
+    if (looksLikeSlashCommand(text)) {
+      selection.open('command', { commandTrigger: 'slash' })
+      return
+    }
     onSend(active ? intent : 'send')
   }
+
   const dragAccepted = !!onFiles && !pending
-  const sendDisabled = pending || !ready || (!text.trim()&&!hasAttachments)
-  const sendLabel = pending ? '发送中…' : active ? '提交补充' : '发送'
-  return <div className="chat-composer"
-    onDragEnter={e=>{if(!dragAccepted)return;e.preventDefault();dragDepth.current++;setDragging(true)}}
-    onDragOver={e=>{if(dragAccepted)e.preventDefault()}}
-    onDragLeave={()=>{if(!dragAccepted)return;dragDepth.current=Math.max(0,dragDepth.current-1);if(!dragDepth.current)setDragging(false)}}
-    onDrop={e=>{if(!dragAccepted)return;e.preventDefault();dragDepth.current=0;setDragging(false);onFiles!(Array.from(e.dataTransfer.files))}}>
-    {visible && <div ref={menuRef} className="chat-command-menu" aria-label="命令菜单">
-      {matching.length ? matching.map(command => <button className="editor-button" key={command.name} disabled={command.disabled} onClick={() => {setMenu(false); focusInput(); onCommand(command.name)}}>{command.name} · {command.label}</button>) : <p className="text-xs">无匹配命令</p>}
-    </div>}
-    {accessories}
-    <textarea ref={inputRef} aria-label="消息输入" placeholder={placeholder} rows={1} maxLength={capabilities.limits.text_chars}
-      onPaste={event=>{const files=Array.from(event.clipboardData.items).filter(item=>item.kind==='file').flatMap(item=>{const file=item.getAsFile();return file?[file]:[]});if(files.length&&onFiles&&!pending){event.preventDefault();onFiles(files)}}}
-      value={text} onChange={event => {setDismissed(false); onText(event.target.value)}}
-      onCompositionStart={() => {composing.current = true}} onCompositionEnd={() => {composing.current = false}}
-      onKeyDown={event => { if (shouldSend({...event, isComposing: event.nativeEvent.isComposing, keyCode: event.nativeEvent.keyCode}, composing.current)) { event.preventDefault(); send() } if (event.key === 'Escape') {setMenu(false); setDismissed(true); setPlusOpen(false)} }}/>
-    {dragging && <div className="composer-drop-hint" aria-hidden="true">松开以添加附件</div>}
-    <div className="composer-toolbar">
-      <div className="composer-plus" ref={plusRef}>
-        <button className="composer-plus-toggle" aria-label="添加内容" aria-expanded={plusOpen} title="附件、文件引用、执行方式与命令" onClick={() => setPlusOpen(v => !v)}><PlusIcon/></button>
-        {plusOpen && <div className="composer-plus-menu" role="menu" aria-label="输入工具"
-          onClickCapture={event => {
-            // Deferred so each item's own onClick fires before the menu unmounts;
-            // closing synchronously in the capture phase would detach the target.
-            if ((event.target as HTMLElement).closest('button')) setTimeout(closePlusAndRefocus, 0)
-          }}>
-          {canAttach && onPickFiles && <button role="menuitem" className="composer-menu-item" disabled={pending} onClick={onPickFiles}><span>上传附件</span><span className="menu-note">拖拽 / 粘贴</span></button>}
-          {canAttach && <button role="menuitem" className="composer-menu-item" disabled={pending} onClick={() => onText(insertFileReference(text))}><span>引用工作区文件</span><span className="menu-note">@</span></button>}
-          {plusItems}
-          <button role="menuitem" className="composer-menu-item" onClick={() => {setDismissed(false); setMenu(true)}}><span>查看命令</span><span className="menu-note">/</span></button>
-        </div>}
-      </div>
-      {permissionControl}
-      {active && <select aria-label="运行中输入方式" className="composer-intent editor-button" value={intent} onChange={e => setIntent(e.target.value as typeof intent)}><option value="follow_up">完成后执行</option><option value="steer">运行中补充 / 纠正</option></select>}
-      {tags}
-      <span className="composer-toolbar-end">
-        {remaining !== null && <span className={`composer-char-hint${text.length >= limit ? ' is-limit' : ''}`} role="status">{text.length >= limit ? '已达字数上限' : `剩余 ${remaining} 字`}</span>}
-        {modelControl}
-        <span className="composer-submit">
-          {primaryControl && (() => {
-            const disabled = primaryControl.settling || primaryControl.disabledReason !== null
-            const reason = primaryControl.settling ? primaryControl.label : primaryControl.disabledReason
-            const hint = primaryControl.kind === 'pause'
-              ? '暂停'
-              : '继续'
-            const label = reason ?? hint
-            return <button type="button" className="composer-pause editor-button" disabled={disabled}
-              onClick={primaryControl.onTrigger}
-              aria-label={primaryControl.label} title={label}>
-              {primaryControl.kind === 'pause' ? <PauseIcon/> : <ResumeIcon/>}
-              <span className="composer-pause-label">{primaryControl.label}</span>
+
+  return (
+    <div className="chat-composer-wrap">
+      {!hostedExternally && selection.activePanel === 'plus' && (
+        <ComposerPlusPanel
+          selection={selection}
+          canAttach={canAttach}
+          pending={pending}
+          text={text}
+          shortcuts={<CommandShortcuts commands={commands} selection={selection} onCommand={onCommand} />}
+          workflow={workflow}
+          plusItems={plusItems}
+          onPickFiles={onPickFiles}
+          onText={onText}
+          onPrepareWorkflow={prepareCommand}
+          focusInput={focusInput}
+        />
+      )}
+      {!hostedExternally && selection.activePanel === 'command' && (
+        <ComposerCommandPanel
+          selection={selection}
+          text={text}
+          commands={commands}
+          sendDisabled={sendDisabled}
+          activeIntent={active ? intent : 'send'}
+          onCommand={onCommand}
+          onPrepareCommand={prepareCommand}
+          onSendOrdinary={onSend}
+          focusInput={focusInput}
+        />
+      )}
+      <div
+        className="chat-composer"
+        onDragEnter={e => {
+          if (!dragAccepted) return
+          e.preventDefault()
+          dragDepth.current++
+          setDragging(true)
+        }}
+        onDragOver={e => {
+          if (dragAccepted) e.preventDefault()
+        }}
+        onDragLeave={() => {
+          if (!dragAccepted) return
+          dragDepth.current = Math.max(0, dragDepth.current - 1)
+          if (!dragDepth.current) setDragging(false)
+        }}
+        onDrop={e => {
+          if (!dragAccepted) return
+          e.preventDefault()
+          dragDepth.current = 0
+          setDragging(false)
+          onFiles!(Array.from(e.dataTransfer.files))
+        }}
+      >
+        {accessories}
+        <textarea
+          ref={inputRef}
+          aria-label="消息输入"
+          placeholder={placeholder}
+          rows={1}
+          maxLength={capabilities.limits.text_chars}
+          onClick={() => selection.handleTextareaClick()}
+          onPaste={event => {
+            const files = Array.from(event.clipboardData.items)
+              .filter(item => item.kind === 'file')
+              .flatMap(item => {
+                const file = item.getAsFile()
+                return file ? [file] : []
+              })
+            if (files.length && onFiles && !pending) {
+              event.preventDefault()
+              onFiles(files)
+            }
+          }}
+          value={text}
+          onChange={event => {
+            const nextValue = event.target.value
+            selection.resetCommandDismissed()
+            onText(nextValue)
+            if (looksLikeSlashCommand(nextValue)) {
+              selection.open('command', { commandTrigger: 'slash' })
+            } else if (selection.activePanel === 'command' && selection.commandTrigger === 'slash') {
+              selection.close({ restoreFocus: false, dismissCommand: false })
+            }
+          }}
+          onCompositionStart={() => {
+            composing.current = true
+          }}
+          onCompositionEnd={() => {
+            composing.current = false
+          }}
+          onKeyDown={event => {
+            if (event.key === 'ArrowDown' && !selection.activePanel) {
+              const firstFileBtn = event.currentTarget.closest('.chat-composer')?.querySelector<HTMLButtonElement>('.attachment-file-menu button:not(:disabled)')
+              if (firstFileBtn) {
+                event.preventDefault()
+                firstFileBtn.focus()
+                return
+              }
+            }
+            if (
+              shouldSend(
+                { ...event, isComposing: event.nativeEvent.isComposing, keyCode: event.nativeEvent.keyCode },
+                composing.current,
+              )
+            ) {
+              event.preventDefault()
+              send()
+            }
+          }}
+        />
+        {dragging && (
+          <div className="composer-drop-hint" aria-hidden="true">
+            松开以添加附件
+          </div>
+        )}
+        <div className="composer-toolbar">
+          <div className="composer-plus">
+            <button
+              ref={selection.plusTriggerRef}
+              type="button"
+              className="composer-plus-toggle"
+              aria-label="添加内容"
+              aria-expanded={selection.activePanel === 'plus'}
+              aria-controls={selection.activePanel === 'plus' ? selection.regionId : undefined}
+              title="附件、文件引用、执行方式与命令"
+              onClick={() => selection.toggle('plus')}
+            >
+              <PlusIcon />
             </button>
-          })()}
-          {isRunning && <button className="composer-stop editor-button" disabled={isStopping} onClick={onStop} aria-label={isStopping ? '正在停止…' : '停止运行'} title={isStopping ? '正在停止…' : '停止运行'}><StopIcon/></button>}
-          <button className="composer-send editor-button" disabled={sendDisabled} onClick={send} aria-label={sendLabel} title={`${sendLabel} · Enter 发送，Shift+Enter 换行`}><SendIcon/></button>
-        </span>
-      </span>
+          </div>
+          {permissionControl}
+          {active && (
+            <select
+              aria-label="运行中输入方式"
+              className="composer-intent editor-button"
+              value={intent}
+              onChange={e => setIntent(e.target.value as typeof intent)}
+            >
+              <option value="follow_up">完成后执行</option>
+              <option value="steer">运行中补充 / 纠正</option>
+            </select>
+          )}
+          {tags}
+          <span className="composer-toolbar-break" aria-hidden="true" />
+          <span className="composer-toolbar-end">
+            {remaining !== null && (
+              <span
+                className={`composer-char-hint${text.length >= limit ? ' is-limit' : ''}`}
+                role="status"
+              >
+                {text.length >= limit ? '已达字数上限' : `剩余 ${remaining} 字`}
+              </span>
+            )}
+            {modelControl}
+            <span className="composer-submit">
+              {primaryControl &&
+                (() => {
+                  const disabled = primaryControl.settling || primaryControl.disabledReason !== null
+                  const reason = primaryControl.settling ? primaryControl.label : primaryControl.disabledReason
+                  const hint = primaryControl.kind === 'pause' ? '暂停' : '继续'
+                  const label = reason ?? hint
+                  return (
+                    <button
+                      type="button"
+                      className="composer-pause editor-button"
+                      disabled={disabled}
+                      onClick={primaryControl.onTrigger}
+                      aria-label={primaryControl.label}
+                      title={label}
+                    >
+                      {primaryControl.kind === 'pause' ? <PauseIcon /> : <ResumeIcon />}
+                      <span className="composer-pause-label">{primaryControl.label}</span>
+                    </button>
+                  )
+                })()}
+              {isRunning && (
+                <button
+                  type="button"
+                  className="composer-stop editor-button"
+                  disabled={isStopping || !!stopDisabledReason}
+                  onClick={onStop}
+                  aria-label={isStopping ? stoppingLabel : stopLabel}
+                  title={stopDisabledReason ?? (isStopping ? stoppingLabel : stopLabel)}
+                >
+                  <StopIcon />
+                </button>
+              )}
+              <button
+                type="button"
+                className="composer-send editor-button"
+                disabled={sendDisabled}
+                onClick={send}
+                aria-label={sendLabel}
+                title={`${sendLabel} · Enter 发送，Shift+Enter 换行`}
+              >
+                <SendIcon />
+              </button>
+            </span>
+          </span>
+        </div>
+      </div>
     </div>
-  </div>
+  )
 }

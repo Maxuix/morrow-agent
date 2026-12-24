@@ -46,10 +46,20 @@ class KnowledgeLifecycleCommandRequest:
     operation: str
 
 
+@dataclass(frozen=True)
+class TaskMutationCommandRequest:
+    task_run_id: str
+    expected_row_version: int
+    operation: str
+    short_id: str
+    summary: str
+
+
 __all__ = [
     "CommandResult",
     "KnowledgeLifecycleCommandRequest",
     "LearningCandidateCommandRequest",
     "LearningPromotionRecoveryRequest",
     "RecoveryCommandRequest",
+    "TaskMutationCommandRequest",
 ]

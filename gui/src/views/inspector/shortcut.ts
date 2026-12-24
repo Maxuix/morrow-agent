@@ -16,6 +16,22 @@ export interface InspectorShortcutEvent {
   shiftKey: boolean
   repeat: boolean
   isComposing: boolean
+  defaultPrevented?: boolean
+  key?: string
+  keyCode?: number
+}
+
+export function hasExclusiveOverlay(): boolean {
+  if (typeof document === 'undefined') return false
+  const overlays = document.querySelectorAll<HTMLElement>(
+    'dialog[open], [aria-modal="true"], .app-content[inert]',
+  )
+  for (const el of overlays) {
+    if (el.hasAttribute('hidden')) continue
+    if (!el.matches('.app-content[inert]') && el.closest('[hidden], [inert]') !== null) continue
+    return true
+  }
+  return false
 }
 
 /**
@@ -25,7 +41,17 @@ export interface InspectorShortcutEvent {
  * 监听挂在 window 上，输入框聚焦时同样可用。
  */
 export function isInspectorToggle(event: InspectorShortcutEvent, platform: InspectorPlatform): boolean {
-  if (event.code !== 'KeyB' || event.repeat || event.isComposing || event.shiftKey) return false
+  if (
+    event.defaultPrevented === true ||
+    event.code !== 'KeyB' ||
+    event.repeat ||
+    event.isComposing ||
+    event.key === 'Process' ||
+    event.keyCode === 229 ||
+    event.shiftKey
+  ) {
+    return false
+  }
   return platform === 'mac'
     ? event.altKey && event.metaKey && !event.ctrlKey
     : event.ctrlKey && event.altKey && !event.metaKey
@@ -38,10 +64,11 @@ export function inspectorShortcutHint(platform: InspectorPlatform = detectPlatfo
 export function installInspectorShortcut(
   store: InspectorStore,
   platform: InspectorPlatform = detectPlatform(),
+  isActive: () => boolean = () => !hasExclusiveOverlay(),
 ): () => void {
   if (typeof window === 'undefined') return () => {}
   const onKeyDown = (event: KeyboardEvent) => {
-    if (!isInspectorToggle(event, platform)) return
+    if (!isActive() || !isInspectorToggle(event, platform)) return
     event.preventDefault()
     store.toggleVisible()
   }

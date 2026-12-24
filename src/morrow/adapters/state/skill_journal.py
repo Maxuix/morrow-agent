@@ -729,6 +729,7 @@ class SqliteSkillJournal:
         *,
         skill_id: str | None = None,
         version_id: str | None = None,
+        version_scope: str | None = None,
         agent_run_id: str | None = None,
         limit: int = 100,
         offset: int = 0,
@@ -745,7 +746,11 @@ class SqliteSkillJournal:
             if value is not None:
                 sql += f" AND {column} = ?"
                 params.append(value)
-        sql += " ORDER BY created_at_unix ASC, usage_id ASC LIMIT ? OFFSET ?"
+        if version_scope is not None:
+            sql += " AND version_id IN (SELECT version_id FROM skill_versions WHERE scope=? AND scope_id=?)"
+            params.extend((version_scope, "" if version_scope == "global" else workspace_id))
+        direction = "DESC" if version_scope else "ASC"
+        sql += f" ORDER BY created_at_unix {direction}, usage_id {direction} LIMIT ? OFFSET ?"
         params.extend((limit, offset))
         return tuple(self._usage_from_row(row) for row in self.backend.read_all(sql, tuple(params)))
 

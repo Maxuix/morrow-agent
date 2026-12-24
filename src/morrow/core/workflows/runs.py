@@ -106,10 +106,40 @@ def validate_run_transition(current: WorkflowStatus, target: WorkflowStatus) -> 
         WorkflowStatus.PAUSED: {
             WorkflowStatus.RUNNING,
             WorkflowStatus.SUPERSEDED,
+            WorkflowStatus.BLOCKED,
+            WorkflowStatus.CANCELLED,
         },
     }
     if target not in legal.get(current, set()):
         raise ValueError("illegal Workflow/Node state transition")
+
+
+# User commands admitted by each nonterminal run state. Recovery-only
+# transitions (including reopening an eligible failed run) have separate guards.
+_WORKFLOW_RUN_ACTIONS = {
+    WorkflowStatus.QUEUED: ("pause", "cancel"),
+    WorkflowStatus.RUNNING: ("pause", "cancel"),
+    WorkflowStatus.DRAINING: ("resume", "cancel"),
+    WorkflowStatus.PAUSED: ("resume", "cancel"),
+    WorkflowStatus.BLOCKED: ("pause", "cancel"),
+}
+
+
+def workflow_run_actions(run: WorkflowRun) -> tuple[str, ...]:
+    if run.pending_terminal_intent:
+        return ()
+    actions = _WORKFLOW_RUN_ACTIONS.get(run.status, ())
+    return tuple(action for action in actions if action != "pause" or not run.pause_requested)
+
+
+def workflow_run_action_reason(run: WorkflowRun, action: str) -> str | None:
+    if action in workflow_run_actions(run):
+        return None
+    if run.pending_terminal_intent:
+        return "Workflow cancellation is already pending"
+    if run.status.terminal:
+        return "Workflow is terminal"
+    return f"Workflow cannot {action} while {run.status.value}"
 
 
 class RunState(ProtocolModel):
@@ -128,7 +158,25 @@ class RunState(ProtocolModel):
         return self
 
 
+class WorkflowCorrection(ProtocolModel):
+    origin_session_id: str
+    task_run_id: str
+    expected_row_version: int = Field(ge=1)
+    instructions: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("instructions")
+    @classmethod
+    def clean_instructions(cls, value):
+        from morrow.core.domain import refuse_secret_material
+
+        if not value.strip():
+            raise ValueError("Correction is empty")
+        refuse_secret_material(value, label="Correction", profile="workflow_value_sensitive")
+        return value.strip()
+
+
 class WorkflowRun(RunState):
+    correction: WorkflowCorrection | None = Field(default=None, exclude_if=lambda x: x is None)
     workflow_run_id: WorkflowRunId
     workflow_revision_id: WorkflowRevisionId
     root_task_run_id: Annotated[str, Field(pattern=r"^task_[A-Za-z0-9_-]+$")]
@@ -137,6 +185,10 @@ class WorkflowRun(RunState):
     input_artifacts: tuple[ArtifactBinding, ...] = Field(min_length=1, max_length=1)
     result_status: Literal["succeeded", "needs_revision"] | None = None
     pending_terminal_intent: Literal["user_cancel"] | None = None
+    origin_session_id: Annotated[str, Field(pattern=r"^ses_[A-Za-z0-9_-]+$")] | None = None
+    origin_command_id: Annotated[str, Field(pattern=r"^cmd_[A-Za-z0-9_-]+$")] | None = None
+    # Position of the first record that can include a launch without a user message.
+    launch_position: int | None = Field(default=None, ge=1, strict=True)
     invoking_client_message_id: str | None = None
     invoking_root_row_version: int | None = Field(default=None, ge=1, strict=True)
     # The one durable orthogonal Pause fact: never a process-local flag, never
@@ -162,6 +214,10 @@ class WorkflowRun(RunState):
 
     @model_validator(mode="after")
     def workflow_facts(self):
+        if (self.origin_session_id is None) != (self.origin_command_id is None):
+            raise ValueError("Workflow origin session and command must be present together")
+        if self.origin_session_id is not None and self.invoking_client_message_id is not None:
+            raise ValueError("An isolated Workflow origin cannot bind an invoking turn")
         if (self.status == WorkflowStatus.COMPLETED) != (self.result_status is not None):
             raise ValueError("only completed Workflows have a result status")
         binding = self.input_artifacts[0]

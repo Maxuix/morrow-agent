@@ -17,6 +17,7 @@ from morrow.core.mcp import (
     McpServerDefinition,
     McpToolCatalogStatus,
     McpWorkspaceVisibility,
+    mcp_server_config_digest,
 )
 from morrow.core.skills.bindings import (
     ExtensionDocument,
@@ -162,6 +163,64 @@ class McpDefinitionService:
         if server is None:
             raise McpDefinitionError("not_found", "MCP Server is missing")
         return server
+
+    def invalidate_reused_catalog(self, journal, change: PreparedMcpChange) -> None:
+        """Retire any prior incarnation before a new disabled server becomes visible."""
+        if change.operation != "add" or change.after_server is None:
+            return
+
+        from morrow.application.mcp.catalog import degraded_catalog_snapshot
+
+        def retire(txn):
+            old = txn.get_mcp_catalog(change.scope, change.server_id, scope_id=change.scope_id)
+            if old is not None:
+                txn.put_mcp_server(
+                    change.after_server,
+                    catalog=degraded_catalog_snapshot(
+                        change.after_server,
+                        revision=old.revision + 1,
+                        reason="configuration_changed",
+                    ),
+                )
+
+        with self.yaml_store.maintenance_lock():
+            current = self.load(change.scope, scope_id=change.scope_id)
+            if current.digest != extension_document_digest(change.before_document):
+                raise ExtensionYamlConflict("Extension YAML changed during the MCP operation")
+            journal.transact(retire)
+
+    def commit_refresh(
+        self,
+        journal,
+        definition: McpServerDefinition,
+        previous: McpCatalogSnapshot | None,
+        catalog: McpCatalogSnapshot,
+        *,
+        document_revision: int,
+    ) -> bool:
+        """Serialize the final comparison with YAML writers and journal publishers."""
+
+        def publish(txn):
+            loaded = self.load(definition.scope, scope_id=definition.scope_id)
+            if loaded.value is None or loaded.revision != document_revision:
+                return False
+            current = _server_for(loaded.value, definition.server_id)
+            if current is None:
+                return False
+            saved = txn.get_mcp_catalog(
+                definition.scope, definition.server_id, scope_id=definition.scope_id
+            )
+            if (
+                mcp_server_config_digest(current) != mcp_server_config_digest(definition)
+                or (saved.revision if saved else 0) != (previous.revision if previous else 0)
+                or catalog.revision != (previous.revision if previous else 0) + 1
+            ):
+                return False
+            txn.put_mcp_server(definition, catalog=catalog)
+            return True
+
+        with self.yaml_store.maintenance_lock():
+            return journal.transact(publish)
 
     def prepare_add(
         self,

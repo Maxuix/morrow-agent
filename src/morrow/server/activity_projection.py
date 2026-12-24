@@ -10,6 +10,8 @@ flows into the item identity so root timelines can group by node.
 
 from __future__ import annotations
 
+from hashlib import sha256
+
 from pydantic import ValidationError
 
 from morrow.application.tool_display import format_tool_display
@@ -431,9 +433,11 @@ class SessionActivityProjector:
                 )
             ]
         if status == "steered":
-            # Real consumption boundary (P6.1): the steering text was admitted
-            # into this turn's next model request by the dispatch loop.
+            # Each successfully answered input owns a distinct activity.
             activity_id = f"act_control_{identity.get('turn_id') or 'turn'}"
+            if command_id := payload.get("client_message_id"):
+                digest = sha256(f"{activity_id}/{command_id}".encode()).hexdigest()
+                activity_id = f"act_control_{digest}"
             return [
                 self._build(
                     activity_id=activity_id,

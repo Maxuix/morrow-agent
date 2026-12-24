@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import type {
   DraftVersionWire,
+  TaskPlanViewWire,
   NodePlanningMetadataWire,
   WorkflowDefinitionSourceWire,
   WorkflowDraftDiagnosticWire,
 } from '../../api/types'
 import {
   buildPlanGraph,
+  reviewVersion,
   buildPlanLayout,
   downstreamOf,
   nodeCompletionCriteria,
@@ -171,4 +173,20 @@ describe('planNodeFromTask', () => {
     const node = planNodeFromTask('任务', 'preset:general', [], ['node_1'])
     expect(node.node_id).toBe('node_2')
   })
+})
+
+it('uses the exact admission preview while keeping saved history immutable', () => {
+  const saved = version()
+  const source = diamondSource()
+  const view = {
+    version: saved, draft: {draft: {source}},
+    execution: {draft_version: saved.version, draft_id: saved.draft_id, frozen_selections: [{
+      node_id: 'b', resolved_model: {provider_id: 'fake', model_id: 'm2'}, model_source: 'agent',
+      resolved_generation: 'high', generation_source: 'node',
+    }]},
+  } as unknown as TaskPlanViewWire
+  const rendered = reviewVersion(view)
+  expect(buildPlanGraph(source, rendered, []).nodes[1]?.model).toBe('fake/m2')
+  expect(rendered?.execution_selections.b?.generation).toBe('high')
+  expect(saved.execution_selections.b?.model.model_id).toBe('gpt-5')
 })

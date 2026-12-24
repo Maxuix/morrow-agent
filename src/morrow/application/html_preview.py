@@ -288,7 +288,7 @@ class HtmlPreviewBuilder:
         self.files = files
         self.workspace_id = workspace_id
 
-    def build(self, entry_path: str) -> PreviewBundle:
+    def build(self, entry_path: str, *, authorize_read=None) -> PreviewBundle:
         entry = self._entry(entry_path)
         files: dict[str, PreviewFile] = {}
         missing: list[str] = []
@@ -304,7 +304,7 @@ class HtmlPreviewBuilder:
                 missing.append(f"{relative}（超过 {MAX_PREVIEW_FILES} 个文件上限）")
                 continue
             try:
-                raw, revision = self._read(relative)
+                raw, revision = self._read(relative, authorize_read=authorize_read)
             except _PreviewReadError as exc:
                 if relative == entry:
                     # 入口本身不可读不是“缺失依赖”，必须硬失败。
@@ -382,10 +382,12 @@ class HtmlPreviewBuilder:
             raise ApplicationError(ApplicationErrorCode.INVALID, "预览入口不是普通文件")
         return resolved.relative_path
 
-    def _read(self, relative: str) -> tuple[bytes, str]:
+    def _read(self, relative: str, *, authorize_read=None) -> tuple[bytes, str]:
         try:
             resolved = self.files.resolver.resolve_file(relative)
-            raw = self.files.filesystem.read_bytes(resolved.target, max_bytes=MAX_SINGLE_FILE_BYTES)
+            if authorize_read is not None:
+                authorize_read(resolved.relative_path)
+            raw = self.files.read_resolved_bytes(resolved.target, max_bytes=MAX_SINGLE_FILE_BYTES)
         except LocalFileError as exc:
             raise _PreviewReadError("读取失败") from exc
         return raw, hashlib.sha256(raw).hexdigest()

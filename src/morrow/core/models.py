@@ -7,8 +7,10 @@ state data becomes typed application data.
 
 from __future__ import annotations
 
+import json
 import math
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any, Literal
@@ -17,6 +19,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     field_validator,
     model_validator,
 )
@@ -32,6 +35,7 @@ WORKSPACE_DOCUMENT_SCHEMA_VERSION = WORKSPACE_PROFILE_SCHEMA_VERSION
 # Vendor-visible reasoning fragment bound (master plan P3.1): adapters clip
 # before emitting; the model contract rejects oversize fragments outright.
 REASONING_DELTA_MAX_CHARS = 2048
+PROVIDER_EXTRA_MAX_JSON_BYTES = 65_536
 
 TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _COST_SOURCE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
@@ -116,10 +120,55 @@ class UserMessage(ProtocolModel):
         return self
 
 
+@dataclass(frozen=True, repr=False, slots=True)
+class ToolReplayMetadata:
+    """Opaque in-process data associated with one Provider tool call."""
+
+    identity: str
+    payload_json: str
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.identity, str)
+            or not 0 < len(self.identity) <= 512
+            or not isinstance(self.payload_json, str)
+        ):
+            raise ValueError("Invalid Provider tool replay metadata")
+        try:
+            valid_payload = len(
+                self.payload_json.encode("utf-8")
+            ) <= PROVIDER_EXTRA_MAX_JSON_BYTES and isinstance(json.loads(self.payload_json), dict)
+        except (ValueError, RecursionError):
+            valid_payload = False
+        if not valid_payload:
+            raise ValueError("Invalid Provider tool replay metadata")
+
+
 class FunctionToolCall(ProtocolModel):
     id: str
     name: str
     arguments: str
+    _replay_metadata: ToolReplayMetadata | None = PrivateAttr(default=None)
+    _replay_redacted: bool = PrivateAttr(default=False)
+
+    @property
+    def replay_metadata(self) -> ToolReplayMetadata | None:
+        return self._replay_metadata
+
+    def with_replay_metadata(self, metadata: ToolReplayMetadata) -> FunctionToolCall:
+        copy = self.model_copy()
+        copy._replay_metadata = metadata
+        return copy
+
+    @property
+    def replay_redacted(self) -> bool:
+        return self._replay_redacted
+
+    def with_redacted_replay(self) -> FunctionToolCall:
+        copy = self.model_copy()
+        copy._replay_metadata = None
+        copy._replay_redacted = True
+        return copy
 
     @field_validator("id")
     @classmethod
@@ -361,6 +410,7 @@ class ModelErrorCode(StrEnum):
     RATE_LIMIT = "rate_limit"
     TIMEOUT = "timeout"
     INVALID_RESPONSE = "invalid_response"
+    TOOL_REPLAY_UNAVAILABLE = "tool_replay_unavailable"
     CONTEXT_OVERFLOW = "context_overflow"
     INTERNAL = "internal"
 
@@ -395,6 +445,45 @@ class UsageAvailability(StrEnum):
     UNAVAILABLE = "unavailable"
 
 
+UsageCount = Annotated[int, Field(strict=True, ge=0)]
+
+
+class ModelBillingRoute(ProtocolModel):
+    """Allowlisted billing facts from a direct API request and its response."""
+
+    requested_model: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+    served_model: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+    service_tier: Literal["default", "flex", "priority", "scale", "auto"] | None = None
+    text_only: bool
+
+    @field_validator("requested_model", "served_model")
+    @classmethod
+    def safe_model_name(cls, value: str) -> str:
+        if any(
+            needle in value.casefold() for needle in SECRET_NEEDLES
+        ) or SECRET_TOKEN_PATTERN.search(value):
+            raise ValueError("billing model identity is unsafe")
+        return value
+
+
+class ModelUsageDetails(ProtocolModel):
+    """One Provider snapshot. Inclusion is unknown unless the adapter can attest it."""
+
+    source: Literal["openai_chat_completions", "openai_compatible"]
+    snapshot: Literal["cumulative", "final"]
+    cache_read_tokens: UsageCount | None = None
+    cache_write_tokens: UsageCount | None = None
+    reasoning_tokens: UsageCount | None = None
+    input_audio_tokens: UsageCount | None = None
+    output_audio_tokens: UsageCount | None = None
+    cache_read_in_input: bool | None = None
+    cache_write_in_input: bool | None = None
+    reasoning_in_output: bool | None = None
+    audio_in_input: bool | None = None
+    audio_in_output: bool | None = None
+    billing_route: ModelBillingRoute | None = None
+
+
 class ModelUsage(ProtocolModel):
     """Normalized token usage; absent values are explicit, never fabricated zeros."""
 
@@ -403,11 +492,13 @@ class ModelUsage(ProtocolModel):
     output_tokens: Annotated[int, Field(strict=True, ge=0)] | None = None
     total_tokens: Annotated[int, Field(strict=True, ge=0)] | None = None
 
+    details: ModelUsageDetails | None = None
+
     @model_validator(mode="after")
     def validate_availability(self) -> ModelUsage:
         values = (self.input_tokens, self.output_tokens, self.total_tokens)
         if self.availability is UsageAvailability.UNAVAILABLE:
-            if any(value is not None for value in values):
+            if self.details is not None or any(value is not None for value in values):
                 raise ValueError("unavailable usage must not contain token counts")
             return self
         if all(value is None for value in values):
@@ -416,6 +507,24 @@ class ModelUsage(ProtocolModel):
             expected = self.input_tokens + self.output_tokens
             if self.total_tokens is not None and self.total_tokens != expected:
                 raise ValueError("usage total_tokens must equal input_tokens + output_tokens")
+        if self.total_tokens is not None and self.total_tokens < (
+            (self.input_tokens or 0) + (self.output_tokens or 0)
+        ):
+            raise ValueError("usage total is below known token counts")
+        if self.details is not None:
+            details = self.details
+            input_parts = (details.cache_read_tokens or 0) * (
+                details.cache_read_in_input is True
+            ) + (details.cache_write_tokens or 0) * (details.cache_write_in_input is True)
+            if self.input_tokens is not None and input_parts > self.input_tokens:
+                raise ValueError("included cache tokens exceed input")
+            if (
+                details.reasoning_in_output is True
+                and details.reasoning_tokens is not None
+                and self.output_tokens is not None
+                and details.reasoning_tokens > self.output_tokens
+            ):
+                raise ValueError("included reasoning tokens exceed output")
         return self
 
     @classmethod
@@ -482,11 +591,13 @@ class ModelProviderError(RuntimeError):
         ]
         | None = None,
         http_status_class: Literal["1xx", "2xx", "3xx", "4xx", "5xx"] | None = None,
+        usage: ModelUsage | None = None,
     ) -> None:
         super().__init__(failure.message)
         self.failure = failure
         self.cause_phase = cause_phase
         self.http_status_class = http_status_class
+        self.usage = usage or ModelUsage.unavailable()
 
     @property
     def code(self) -> ModelErrorCode:
@@ -510,6 +621,10 @@ def provider_error_message(code: ModelErrorCode, *, phase: str | None = None) ->
         ModelErrorCode.RATE_LIMIT: "模型服务限流，请稍后重试",
         ModelErrorCode.TIMEOUT: "等待模型响应超时，请稍后重试",
         ModelErrorCode.INVALID_RESPONSE: "模型响应无效，请检查 Provider 地址和模型配置",
+        ModelErrorCode.TOOL_REPLAY_UNAVAILABLE: (
+            "模型无法续接先前的工具请求。请在执行记录中核对已完成的操作，"
+            "再发送一条新消息说明从哪里继续。"
+        ),
         ModelErrorCode.CONTEXT_OVERFLOW: "模型上下文长度超过限制",
         ModelErrorCode.INTERNAL: "模型服务暂时不可用，请稍后重试",
     }[code]
@@ -549,6 +664,7 @@ class AgentStopCode(StrEnum):
     PROVIDER_RATE_LIMIT = "provider_rate_limit"
     PROVIDER_TIMEOUT = "provider_timeout"
     INVALID_RESPONSE = "invalid_response"
+    PROVIDER_TOOL_REPLAY = "provider_tool_replay"
     MODEL_OUTPUT_LIMIT = "model_output_limit"
     CONTENT_FILTERED = "content_filtered"
     CONTEXT_BUDGET = "context_budget"
@@ -571,6 +687,14 @@ class AgentStopCode(StrEnum):
     PROCESS_INTERRUPTED = "process_interrupted"
 
 
+class OutputLimitCause(StrEnum):
+    """Optional provenance of the existing model output limit stop code."""
+
+    PROVIDER_LENGTH = "provider_length"
+    MESSAGE_STORAGE_LIMIT = "message_storage_limit"
+    TOOL_CYCLE_RESULT_BUDGET = "tool_cycle_result_budget"
+
+
 INTERRUPT_STOP_CODES = frozenset(
     {
         AgentStopCode.USER_PAUSE,
@@ -580,6 +704,7 @@ INTERRUPT_STOP_CODES = frozenset(
         AgentStopCode.PROVIDER_RATE_LIMIT,
         AgentStopCode.PROVIDER_TIMEOUT,
         AgentStopCode.INVALID_RESPONSE,
+        AgentStopCode.PROVIDER_TOOL_REPLAY,
         AgentStopCode.CONTEXT_BUDGET,
         # A length-truncated model response is an uncommitted boundary: the
         # committed facts before it stay valid, so a durable host may park the
@@ -658,6 +783,7 @@ class ChatSettings(ProtocolModel):
 
 
 class LastTestResult(MorrowModel):
+    model_id: str | None = None
     ok: bool
     tested_at: datetime = Field(default_factory=utc_now)
     error_code: ModelErrorCode | None = None

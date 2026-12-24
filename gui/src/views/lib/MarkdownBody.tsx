@@ -1,9 +1,8 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { memo, useEffect, useMemo, useState, type ReactNode } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { FileTarget } from '../../state/inspector'
 import { parseFileHref, resolveDocumentHref } from './inlineLinks'
-import type { CodeSegment } from './markdownHighlight'
 import { CopyButton, FileLink, flattenText, safeLink } from './markdownParts'
 
 /**
@@ -17,6 +16,7 @@ import { CopyButton, FileLink, flattenText, safeLink } from './markdownParts'
  */
 
 const MAX_URL_CHARS = 2048
+const REMARK_PLUGINS = [remarkGfm]
 
 /**
  * Keep only URLs the app can safely classify: validated external links,
@@ -40,23 +40,27 @@ function heading(level: number, children: ReactNode) {
   )
 }
 
-function CodeBlock({ language, code }: { language: string; code: string }) {
-  const [segments, setSegments] = useState<CodeSegment[] | null>(null)
+type Highlighter = typeof import('./markdownHighlight').highlightSegments
+let highlighter: Highlighter | undefined
+let loadingHighlighter: Promise<Highlighter | undefined> | undefined
+
+function loadHighlighter() {
+  return loadingHighlighter ??= import('./markdownHighlight').then(
+    module => highlighter = module.highlightSegments,
+    () => { loadingHighlighter = undefined; return undefined },
+  )
+}
+
+const CodeBlock = memo(function CodeBlock({ language, code }: { language: string; code: string }) {
+  const [, setLoaded] = useState(false)
+  const highlight = highlighter
   useEffect(() => {
-    let cancelled = false
-    setSegments(null)
-    void import('./markdownHighlight').then(
-      module => {
-        if (!cancelled) setSegments(module.highlightSegments(code, language))
-      },
-      () => {
-        if (!cancelled) setSegments(null)
-      },
-    )
-    return () => {
-      cancelled = true
-    }
-  }, [code, language])
+    if (highlight) return
+    let active = true
+    void loadHighlighter().then(loaded => { if (active && loaded) setLoaded(true) })
+    return () => { active = false }
+  }, [highlight])
+  const segments = useMemo(() => highlight?.(code, language) ?? null, [highlight, code, language])
   return (
     <div className="chat-code">
       <div className="flex items-center justify-between gap-2">
@@ -80,7 +84,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
       </pre>
     </div>
   )
-}
+})
 
 function RemoteImage({ source, label }: { source: string; label: string }) {
   return (
@@ -90,12 +94,31 @@ function RemoteImage({ source, label }: { source: string; label: string }) {
   )
 }
 
-export function MarkdownBody({
+const STATIC_COMPONENTS: Components = {
+  h1: ({ children }) => heading(1, children),
+  h2: ({ children }) => heading(2, children),
+  h3: ({ children }) => heading(3, children),
+  h4: ({ children }) => heading(4, children),
+  h5: ({ children }) => heading(5, children),
+  h6: ({ children }) => heading(6, children),
+  pre: ({ children }) => <>{children}</>,
+  code: ({ className: codeClass, children }) => {
+    const language = /language-([\w-]+)/.exec(codeClass ?? '')?.[1] ?? ''
+    const value = flattenText(children)
+    if (language === '' && !value.includes('\n')) {
+      return <code className={codeClass}>{children}</code>
+    }
+    return <CodeBlock language={language} code={value.replace(/\n$/, '')} />
+  },
+}
+
+export const MarkdownBody = memo(function MarkdownBody({
   text,
   onOpenFile,
   className = 'chat-markdown',
   basePath,
   historical = false,
+  markCurrentFile = false,
 }: {
   text: string
   onOpenFile?: (target: FileTarget) => void
@@ -104,23 +127,11 @@ export function MarkdownBody({
   basePath?: string
   /** Historical body: a local link can only open the current workspace version. */
   historical?: boolean
+  /** Mark inline file links as opening the current workspace file. */
+  markCurrentFile?: boolean
 }) {
-  const components: Components = {
-    h1: ({ children }) => heading(1, children),
-    h2: ({ children }) => heading(2, children),
-    h3: ({ children }) => heading(3, children),
-    h4: ({ children }) => heading(4, children),
-    h5: ({ children }) => heading(5, children),
-    h6: ({ children }) => heading(6, children),
-    pre: ({ children }) => <>{children}</>,
-    code: ({ className: codeClass, children }) => {
-      const language = /language-([\w-]+)/.exec(codeClass ?? '')?.[1] ?? ''
-      const value = flattenText(children)
-      if (language === '' && !value.includes('\n')) {
-        return <code className={codeClass}>{children}</code>
-      }
-      return <CodeBlock language={language} code={value.replace(/\n$/, '')} />
-    },
+  const components = useMemo<Components>(() => ({
+    ...STATIC_COMPONENTS,
     a: ({ href, children }) => {
       const label = flattenText(children)
       const external = typeof href === 'string' ? safeLink(href) : null
@@ -138,6 +149,7 @@ export function MarkdownBody({
           href={resolveDocumentHref(basePath, href)}
           onOpenFile={onOpenFile}
           currentVersion={historical}
+          markCurrentFile={markCurrentFile}
         />
       )
     },
@@ -154,16 +166,17 @@ export function MarkdownBody({
             href={resolved}
             onOpenFile={onOpenFile}
             currentVersion={historical}
+            markCurrentFile={markCurrentFile}
           />
         )
       }
       return <span className="chat-image-ref">{alt || source}</span>
     },
-  }
+  }), [basePath, historical, markCurrentFile, onOpenFile])
   return (
     <div className={className}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={REMARK_PLUGINS}
         skipHtml
         urlTransform={safeMarkdownUrl}
         components={components}
@@ -172,4 +185,4 @@ export function MarkdownBody({
       </ReactMarkdown>
     </div>
   )
-}
+})

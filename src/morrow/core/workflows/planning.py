@@ -15,9 +15,12 @@ from morrow.core.models import (
     ProtocolModel,
     ReasoningEffort,
 )
+from morrow.core.observability import ObservationPoint
+from morrow.core.tool_validation import CuratedArgumentError
 from morrow.core.workflows.contracts import SlotName, TaskContract
 from morrow.core.workflows.definitions import WorkflowDefinitionSource, WorkflowRevisionId
 from morrow.core.workflows.drafts import WorkflowDraftId
+from morrow.core.workflows.runs import WorkflowRunId
 
 BindingId = Annotated[str, Field(pattern=r"^wplan_[A-Za-z0-9_-]+$")]
 OperationId = Annotated[str, Field(pattern=r"^wop_[A-Za-z0-9_-]+$")]
@@ -67,15 +70,39 @@ class PlanSpec(PlanningValue):
     @model_validator(mode="after")
     def graph(self):
         ids = {n.node_id for n in self.nodes}
-        if len(ids) != len(self.nodes) or not set(self.deliverables) <= ids:
-            raise ValueError("duplicate node or missing delivery")
+        if len(ids) != len(self.nodes):
+            raise CuratedArgumentError(
+                "duplicate_node_id", "Use a unique node_id for each node.", path=("nodes",)
+            )
+        if not set(self.deliverables) <= ids:
+            raise CuratedArgumentError(
+                "unknown_deliverable_node",
+                "Use the node_id of an entry in nodes for each deliverable.",
+                path=("deliverables",),
+            )
+        for index, node in enumerate(self.nodes):
+            if node.agent == "preset:explore" and node.responsibility not in {
+                "research",
+                "synthesis",
+            }:
+                raise CuratedArgumentError(
+                    "agent_responsibility_mismatch",
+                    "Use research or synthesis for preset:explore.",
+                    path=("nodes", index, "responsibility"),
+                )
+            if not set(node.depends_on) <= ids:
+                raise CuratedArgumentError(
+                    "unknown_dependency_node",
+                    "Use an existing node_id for every dependency.",
+                    path=("nodes", index, "depends_on"),
+                )
         pending = {n.node_id: set(n.depends_on) for n in self.nodes}
-        if any(not parents <= ids for parents in pending.values()):
-            raise ValueError("dependency is missing")
         while pending:
             ready = {identity for identity, parents in pending.items() if not parents}
             if not ready:
-                raise ValueError("dependency cycle")
+                raise CuratedArgumentError(
+                    "dependency_cycle", "Remove the cycle in depends_on.", path=("nodes",)
+                )
             pending = {k: v - ready for k, v in pending.items() if k not in ready}
         return self
 
@@ -88,6 +115,8 @@ class PlanningContextRef(PlanningValue):
     model: ModelRef
     generation: GenerationOptions = Field(default_factory=GenerationOptions)
     settings_digest: Digest
+    task_access_mode: Literal["read", "write"] | None = None
+    task_contract: TaskContract | None = None
 
 
 class PlanningBinding(PlanningValue):
@@ -137,6 +166,7 @@ class DraftVersion(PlanningValue):
     command_id: CommandId
     summary: str = Field(default="", max_length=2048)
     validation_digest: Digest
+    write_access_confirmed: bool = False
     created_at: datetime
 
     @model_validator(mode="after")
@@ -144,6 +174,13 @@ class DraftVersion(PlanningValue):
         if self.source_hash != self.source.content_hash:
             raise ValueError("draft version source hash mismatch")
         return self
+
+
+class ReplanPreparation(PlanningValue):
+    parent_row_version: int | None = Field(ge=1, strict=True)
+    signal_ids: tuple[str, ...]
+    past_node_ids: tuple[SlotName, ...]
+    facts: dict
 
 
 class PlanningOperation(PlanningValue):
@@ -155,6 +192,7 @@ class PlanningOperation(PlanningValue):
     command_id: CommandId
     request_digest: Digest
     accepted_request_json: str | None = Field(default=None, max_length=65536)
+    replan_preparation: ReplanPreparation | None = None
     base_draft_id: WorkflowDraftId | None = None
     base_draft_version: int = Field(default=0, ge=0, strict=True)
     status: Literal["queued", "running", "succeeded", "failed", "cancelled", "expired"] = "queued"
@@ -168,6 +206,7 @@ class PlanningOperation(PlanningValue):
     row_version: int = Field(ge=1, strict=True)
     created_at: datetime
     updated_at: datetime
+    observation_start: ObservationPoint | None = None
 
     @model_validator(mode="after")
     def result(self):
@@ -254,6 +293,7 @@ class PlanDecision(PlanningValue):
     parent_run_id: str | None = None
     visible_version_binding: Digest
     execution_digest: Digest
+    frozen_selections: tuple[FrozenNodeSelection, ...] = Field(default=(), max_length=16)
     result_id: str | None = None
     created_at: datetime
 
@@ -276,6 +316,7 @@ class TaskPlanProvenance(PlanningValue):
     draft_id: WorkflowDraftId
     draft_version: int = Field(ge=1, strict=True)
     plan_decision_id: DecisionId
+    planning_operation_ids: tuple[OperationId, ...]
     root_task_run_id: str = Field(pattern=r"^task_[A-Za-z0-9_-]+$")
     context_digest: Digest
     settings_digest: Digest
@@ -290,6 +331,8 @@ class TaskPlanProvenance(PlanningValue):
         ids = tuple(item.node_id for item in self.frozen_selections)
         if len(ids) != len(set(ids)):
             raise ValueError("frozen selections must be unique per node")
+        if len(self.planning_operation_ids) != len(set(self.planning_operation_ids)):
+            raise ValueError("planning operation ids must be unique")
         repairing = self.repair_of_run_id is not None or self.repair_of_revision_id is not None
         if self.origin == "initial" and repairing:
             raise ValueError("initial provenance cannot name a repair source")
@@ -310,36 +353,16 @@ class StartWorkflowPlanRequest(PlanningValue):
     expected_root_row_version: int | None = Field(default=None, ge=0, strict=True)
 
 
-class PauseWorkflowPlanRequest(PlanningValue):
+class WorkflowPlanRunRequest(PlanningValue):
     command_id: CommandId
     session_id: SessionId
-    expected_run_row_version: int | None = Field(default=None, ge=1, strict=True)
+    workflow_run_id: WorkflowRunId = Field(max_length=128)
+    expected_row_version: int = Field(ge=1, strict=True)
 
 
-class PausePlanningGenerationRequest(PlanningValue):
-    """Pause a non-terminal planning generation at a durable safe point."""
-
-    command_id: CommandId
-    session_id: SessionId
-    planning_operation_id: OperationId
-    expected_row_version: int | None = Field(default=None, ge=1, strict=True)
-
-
-class ResumePlanningGenerationRequest(PlanningValue):
-    """Resume one paused planning generation; never revives a terminal operation."""
-
-    command_id: CommandId
-    session_id: SessionId
-    planning_operation_id: OperationId
-    expected_row_version: int | None = Field(default=None, ge=1, strict=True)
-
-
-class PrepareWorkflowChangeRequest(PlanningValue):
-    command_id: CommandId
-    session_id: SessionId
+class PrepareWorkflowChangeRequest(WorkflowPlanRunRequest):
     origin_interaction_id: str = Field(min_length=1, max_length=128)
     action_source: Literal["button", "chat_command"]
-    expected_run_row_version: int | None = Field(default=None, ge=1, strict=True)
 
 
 class ApplyWorkflowChangeRequest(PlanningValue):
@@ -352,15 +375,7 @@ class ApplyWorkflowChangeRequest(PlanningValue):
     expected_parent_row_version: int = Field(ge=1, strict=True)
 
 
-class ResumeWorkflowPlanRequest(PlanningValue):
-    command_id: CommandId
-    session_id: SessionId
-    expected_run_row_version: int | None = Field(default=None, ge=1, strict=True)
-
-
-class PrepareWorkflowRepairRequest(PlanningValue):
-    command_id: CommandId
-    session_id: SessionId
+class PrepareWorkflowRepairRequest(WorkflowPlanRunRequest):
     origin_interaction_id: str = Field(min_length=1, max_length=128)
     action_source: Literal["button", "chat_command"]
 
@@ -375,14 +390,26 @@ def change_candidate_digest(
     past_node_ids: tuple[str, ...],
     parent_revision_id: str,
     parent_row_version: int,
+    node_models: dict[str, ModelRef],
+    draft_version: int,
+    execution_selections: dict[str, dict],
 ) -> str:
     return sha256_digest(
         canonical_json_bytes(
             {
                 "source_hash": source_hash,
                 "past_node_ids": list(past_node_ids),
+                "draft_version": draft_version,
+                "future_selections": {
+                    key: value
+                    for key, value in execution_selections.items()
+                    if key not in past_node_ids
+                },
                 "parent_revision_id": parent_revision_id,
                 "parent_row_version": parent_row_version,
+                "node_models": {
+                    key: model.model_dump(mode="json") for key, model in node_models.items()
+                },
             }
         )
     )

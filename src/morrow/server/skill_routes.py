@@ -16,6 +16,8 @@ from morrow.core.domain import sha256_digest
 from morrow.core.models import ProtocolModel
 from morrow.core.skills.trust import SourceKind
 from morrow.server.commands import ServerCommands
+from morrow.server.host import CommandBackpressureError, CoreHostUnavailableError
+from morrow.server.workspaces import WorkspacePreparation
 
 
 class SkillQuery(ProtocolModel):
@@ -40,7 +42,7 @@ class SkillAction(CommandRequest):
 
 
 def _safe_error(exc):
-    if isinstance(exc, ApplicationError):
+    if isinstance(exc, (ApplicationError, CommandBackpressureError, CoreHostUnavailableError)):
         return exc
     code = str(getattr(exc, "code", "invalid"))
     selected = (
@@ -87,34 +89,41 @@ def skill_routes(host, parse):
 
     async def action(request):
         body = await parse(request, SkillAction)
+        scope = WorkspacePreparation(host, request.path_params.get("workspace_id"))
         prepared = None
         try:
             if body.action in {"validate", "install"}:
-                existing, scope_id = await host.execute_query(
-                    lambda: (
-                        host.context.journal.get_application_command_receipt(
-                            host.context.workspace_id, body.command_id
+
+                def preview_scope():
+                    context = scope.context()
+                    return (
+                        context.journal.get_application_command_receipt(
+                            context.workspace_id, body.command_id
                         ),
-                        host.context.context_management.skill_queries.scope_id(body.scope),
+                        context.context_management.skill_queries.scope_id(body.scope),
                     )
-                )
+
+                existing, scope_id = await host.execute_query(preview_scope)
                 if existing is None or body.action == "validate":
                     if not body.path or not Path(body.path).is_absolute():
                         raise ApplicationError(
                             ApplicationErrorCode.INVALID, "Choose an absolute local Skill directory"
                         )
+
                     # Parsing is a pure, bounded file capture; journal/catalog writes remain on Core.
-                    prepared = await host.execute_preparation(
-                        lambda: asyncio.to_thread(
+                    def prepare():
+                        scope.context()
+                        return asyncio.to_thread(
                             prepare_local_skill,
                             Path(body.path),
                             source_kind=SourceKind(body.source),
                             scope_id=scope_id,
                         )
-                    )
+
+                    prepared = await host.execute_preparation(prepare)
 
             def run():
-                c = host.context
+                c = scope.context()
                 service = c.context_management
                 lifecycle = service.skills.lifecycle
                 scope_id = service.skill_queries.scope_id(body.scope)
@@ -175,4 +184,5 @@ def skill_routes(host, parse):
     return [
         Route("/v1/skill-management/{kind}", query),
         Route("/v1/skill-actions", action, methods=["POST"]),
+        Route("/v1/workspaces/{workspace_id}/skill-actions", action, methods=["POST"]),
     ]

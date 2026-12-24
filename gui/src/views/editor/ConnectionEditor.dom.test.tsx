@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { WorkflowDefinitionSourceWire } from '../../api/types'
 import { ConnectionEditor } from './ConnectionEditor'
-import { fixtureSource, THREE_STEP_SOURCE } from './fixtures'
+import { fixtureSource, THREE_STEP_SOURCE } from '../../test/fixtures/workflowEditor'
 
 afterEach(cleanup)
 

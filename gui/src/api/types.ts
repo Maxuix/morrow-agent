@@ -44,9 +44,16 @@ export interface ArtifactBindingWire {
   contract: ContractRefWire
 }
 
-/** `session_wire` */
+export interface SessionMetadata {
+  title: string
+  pinned: boolean
+  revision: number
+}
+
+/** Base Session projection; the scoped directory includes both display fields. */
 export interface SessionWire {
-  metadata?: { title: string; pinned: boolean; revision: number }
+  metadata?: SessionMetadata
+  execution_status?: 'idle' | 'running' | 'awaiting_approval' | 'awaiting_acceptance' | 'waiting_for_provider' | 'blocked'
   session_id: string
   lifecycle: SessionLifecycle
   health: SessionHealth
@@ -54,6 +61,93 @@ export interface SessionWire {
   updated_at: string
   current_task_run_id: string | null
   parent_session_id: string | null
+}
+
+export interface BoundaryPreview {
+  record_id: string | null
+  conversation_position: number | null
+  turn_number: number | null
+  summary: string | null
+  summary_role?: 'assistant' | 'user' | null
+  boundary_at: string | null
+}
+
+export interface CheckpointPreviewWire {
+  checkpoint_id: string
+  source_end_position: number
+  source_end_record_id?: string | null
+  turn_number?: number | null
+  summary?: string | null
+  summary_role?: 'assistant' | 'user' | null
+  created_at?: string | null
+  boundary_at?: string | null
+  valid?: boolean
+  invalid_reason?: string | null
+}
+
+export interface CheckpointsPreviewResponse {
+  forkable?: boolean
+  blocked_reason?: string | null
+  current_end?: BoundaryPreview | null
+  checkpoints: CheckpointPreviewWire[]
+}
+
+export interface SessionLineageWire {
+  parent_session_id: string
+  parent_title: string | null
+  parent_available: boolean
+  parent_archived: boolean
+  cut_record_id: string | null
+  cut_position: number | null
+  checkpoint_id: string | null
+  turn_number: number | null
+}
+
+export interface SessionActionAvailability {
+  allowed: boolean
+  mode: string
+  reasons: Array<string | Record<string, unknown>>
+  health_warning?: string | null
+}
+
+export interface SessionActionsResponse {
+  session: SessionWire & { last_record_id?: string | null }
+  metadata: SessionMetadata
+  current_task: (TaskRunWire & { cancellable?: boolean }) | null
+  driving: boolean
+  queued_input_count: number
+  is_user_session: boolean
+  active_workflow_runs: unknown[]
+  actions: {
+    archive: SessionActionAvailability
+    unarchive: SessionActionAvailability
+    fork: SessionActionAvailability
+  }
+}
+
+export interface CommandReceiptLookup {
+  found: boolean
+  receipt: {
+    command_id: string
+    operation: string
+    result_kind: string | null
+    result_id: string | null
+    session_id: string | null
+    row_version: number | null
+    created_at: string
+  } | null
+}
+
+export interface ArchiveGuardInput {
+  session_id: string
+  expected_updated_at: string
+  expected_end_record_id: string | null
+}
+
+export interface ArchivePreconditionWire {
+  session_id: string
+  updated_at: string
+  end_record_id: string | null
 }
 
 /** `task_wire` */
@@ -83,7 +177,11 @@ export interface WorkflowRunWire {
   workflow_run_id: string
   workflow_revision_id: string
   root_task_run_id: string
+  origin_session_id?: string | null
+  root_session_id?: string | null
   status: WorkflowStatus
+  allowed_actions?: string[]
+  unavailable_actions?: Record<string, string>
   row_version: number
   started_at: string | null
   completed_at: string | null
@@ -137,7 +235,7 @@ export interface ArtifactWire {
 
 /** `node_execution_wire` — per-node execution projection (BUG-GUI-002, P02). */
 export interface NodeExecutionWire {
-  state: 'running' | 'pausing' | 'paused' | 'needs_recovery'
+  state: 'running' | 'pausing' | 'paused' | 'resuming' | 'needs_recovery'
   segment_id: string | null
   control_generation: number | null
   reason: string | null
@@ -288,6 +386,7 @@ export interface CommandOutputWire {
 }
 
 export interface TaskArtifactsWire {
+  accounting?: TaskAccountingSummaryWire | null
   validation_historical?: boolean
   schema_version: 1
   session_id: string
@@ -318,6 +417,27 @@ export interface TaskArtifactsWire {
   message: string | null
 }
 
+export interface TaskAccountingSummaryWire {
+  schema_version: 1
+  root_task_run_id: string
+  inventory_complete: boolean
+  observed_requests: number
+  complete_usage_requests: number
+  usage_complete: boolean
+  known_total_tokens_lower_bound: number | null
+  requests_by_purpose: Record<string, number>
+  task_wall_seconds: number | null
+  cost_scope: 'product_model'
+  excluded_cost_scopes: string[]
+  reported_cost: {
+    schema_version: 1
+    availability: 'complete' | 'partial' | 'unavailable'
+    observed_requests: number
+    expected_requests: number | null
+    amounts: { currency: string; source: string; amount_minor: number; observed_requests: number }[]
+  }
+}
+
 export type TaskArtifactPreview = "text" | "image" | "pdf" | "html" | "binary"
 
 export interface TaskArtifactContentWire {
@@ -337,6 +457,7 @@ export interface TaskArtifactContentWire {
 /** `run_view_wire` */
 export interface RunViewWire {
   run: WorkflowRunWire
+  root_task?: TaskRunWire | null
   /** Full WorkflowRevision model dump; the GUI treats it as opaque detail data. */
   revision: Record<string, unknown>
   nodes: NodeViewWire[]
@@ -348,6 +469,8 @@ export interface RunViewWire {
   usage_availability: string
   terminal_outcome: TaskOutcomeWire | null
   actionable_status: string | null
+  continuation_input_undelivered?: boolean
+  pending_replan_count?: number
   pre_run_summary: PreRunSummaryWire
 }
 
@@ -357,6 +480,7 @@ export interface ApprovalWire {
   tool_execution_id: string
   tool_name: string
   session_id: string
+  origin_session_id?: string | null
   task_run_id: string
   agent_run_id: string
   workflow_run_id: string | null
@@ -416,6 +540,7 @@ export interface AgentRunObservationWire {
   agent_run_id: string
   session_id: string
   task_run_id: string
+  settlement_incomplete?: boolean
   terminal_metrics: AgentRunTerminalWire | null
 }
 
@@ -445,6 +570,7 @@ export interface AgentDefinitionSourceWire {
   access_mode_ceiling: 'read' | 'write'
   max_agent_generation_requests: number | null
   model_selection: ModelRefWire | 'invoking_active'
+  generation_selection?: SelectionChoiceWire | null
   derived_from_version_id: string | null
   derived_from_definition_id: string | null
   derived_from_source_hash: string | null
@@ -603,6 +729,8 @@ export interface TaskFeaturesWire {
   expected_duration_class: 'short' | 'medium' | 'long'
   user_requested_roles: string[]
   user_excluded_roles: string[]
+  suggested_roles?: string[]
+  preferred_role_exclusions?: string[]
   workspace_constraints: string[]
 }
 export interface PlannerExplanationWire {
@@ -676,9 +804,21 @@ export interface WorkflowDraftViewWire {
   stale_reasons: string[]
 }
 
+export type CredentialStatus = 'available' | 'unchecked' | 'missing'
+
+export function isCredentialConfigured(status: CredentialStatus | undefined): boolean {
+  return status === 'available' || status === 'unchecked'
+}
+
+export function credentialStatusLabel(status: CredentialStatus): string {
+  if (status === 'available') return '凭据已可用'
+  if (status === 'unchecked') return '已配置，未检查'
+  return '待配置凭据'
+}
+
 export interface ProviderCatalogWire {
   provider_id: string
-  credential_configured: boolean
+  credential_status: CredentialStatus
   models: { model_id: string; active: boolean }[]
 }
 
@@ -724,6 +864,7 @@ export interface FutureGraphPatchWire {
   source: WorkflowDefinitionSourceWire
   requested_by: string
   request_kind?: 'user_exact' | 'approved_proposal'
+  node_models?: Record<string, ModelRefWire>
 }
 
 /** `_patch_diff_wire` */
@@ -769,19 +910,6 @@ export interface RerunResultWire {
   driving: boolean
 }
 
-/**
- * `ServerCommands.workflow_recovery_eligibility` result: whether one failed
- * run may take the restricted "从中断处继续" historical recovery, with the
- * concrete blocking reasons when it may not.
- */
-export interface RecoveryEligibilityWire {
-  workflow_run_id: string
-  eligible: boolean
-  reasons: string[]
-  failed_node_run_id: string | null
-  stop_code: string | null
-}
-
 /** `ServerCommands.patch_apply` result */
 export interface PatchApplyResultWire {
   workflow_patch_id: string
@@ -810,6 +938,7 @@ export interface MetaWire {
   protocol_version: number
   workspace_id: string
   latest_cursor: number
+  instance_id?: string
 }
 
 /** `ServerCommands.snapshot` */
@@ -824,6 +953,18 @@ export interface SnapshotWire {
 export interface SessionsPageWire {
   sessions: SessionWire[]
   next_cursor: string | null
+  order_digest?: string | null
+}
+
+export interface LocateSessionResponse {
+  found: boolean
+  matches_filter: boolean
+  conflicting_filters: string[]
+  index: number
+  window_offset: number
+  window_index: number
+  order_digest?: string | null
+  session: SessionWire
 }
 
 export interface TasksPageWire {
@@ -1091,6 +1232,7 @@ export interface DraftVersionWire {
   summary: string
   validation_digest: string
   created_at: string
+  write_access_confirmed?: boolean
 }
 
 export type PlanningOperationStatus =
@@ -1104,9 +1246,19 @@ export type PlanningOperationStatus =
 export interface PlanningUsageWire {
   attempts: number
   total_tokens: number | null
-  cost_amount_minor: number | null
-  cost_currency: string | null
   availability: 'available' | 'unavailable'
+  reported_cost?: {
+    schema_version: 1
+    availability: 'complete' | 'partial' | 'unavailable'
+    observed_requests: number
+    expected_requests: number | null
+    amounts: Array<{
+      currency: string
+      source: string
+      amount_minor: number
+      observed_requests: number
+    }>
+  }
 }
 
 export interface PlanningOperationWire {
@@ -1142,12 +1294,20 @@ export interface FrozenNodeSelectionWire {
 }
 
 export interface TaskPlanExecutionWire {
+  binding_started?: boolean
   allowed: boolean
   digest: string | null
   draft_id: string | null
   draft_version: number | null
   blockers: string[]
   frozen_selections: FrozenNodeSelectionWire[]
+}
+
+export interface TaskPlanRunCommandWire {
+  command_id: string
+  session_id: string
+  workflow_run_id: string
+  expected_row_version: number
 }
 
 export interface TaskPlanRunWire {
@@ -1181,21 +1341,44 @@ export interface TaskPlanCandidateWire {
   added_node_ids?: string[]
   removed_node_ids?: string[]
   changed_node_ids?: string[]
+  added_edges?: Array<[string, string]>
+  removed_edges?: Array<[string, string]>
   origin?: 'replan' | 'user'
   reason?: string | null
   review_blocking?: boolean
   source_hash: string | null
   settings_digest: string
   stable: boolean
+  handoff_wait?: 'draining' | 'suspended_node' | null
   digest: string | null
+}
+
+export interface TaskPlanDraftOptionWire {
+  binding_id: string
+  draft_id: string | null
+  mode: 'initial' | 'change' | 'repair'
+  parent_run_id: string | null
+}
+
+export interface TaskPlanDraftDetailWire {
+  draft: WorkflowDraftViewWire
+  version: DraftVersionWire | null
 }
 
 /** `GET .../task-plan` — admission view; the single server-owned planning truth. */
 export interface TaskPlanViewWire {
+  summary_revision?: string
+  draft_options?: TaskPlanDraftOptionWire[]
   binding: PlanningBindingWire | null
   draft: WorkflowDraftViewWire | null
   version: DraftVersionWire | null
   operations: PlanningOperationWire[]
+  operations_before?: number | null
+  generation?: {
+    planning_operation_id: string
+    status: string
+  } | null
+  generation_recovery_id?: string | null
   execution: TaskPlanExecutionWire
   run: TaskPlanRunWire | null
   candidate: TaskPlanCandidateWire | null
@@ -1206,30 +1389,20 @@ export interface TaskPlanViewWire {
    * instead of re-deriving their own state machine.
    */
   control: TaskPlanControlWire
+  control_targets?: ControlTargetWire[]
   /** Durable ownership chain of the viewed session. */
   ownership: SessionOwnershipWire | null
   /** Frozen plan identity for execution-node sessions; `mode: 'direct'` runs never had a draft. */
   plan: TaskPlanFrozenPlanWire | null
 }
 
-/** One durable control acceptance receipt. */
-export interface ControlReceiptWire {
-  command_id: string
-  client_message_id: string | null
-  session_id: string
-  text: string
-  state: string | null
-  intent: string | null
-  status: 'accepted' | 'executed' | 'acknowledged' | 'answered' | 'unresolved' | 'needs_choice' | 'steer' | 'failed'
-  disposition: string | null
-  message: string | null
-  result_kind: string | null
-  result_id: string | null
-  error_code: string | null
-  outcome: Record<string, unknown>
-  revision: number
-  created_at: string
-  updated_at: string
+export interface ControlTargetWire {
+  kind: 'run' | 'draft' | 'generation' | 'queue'
+  id: string
+  version: number
+  status: string
+  binding_id?: string | null
+  digest?: string | null
 }
 
 export type TaskPlanControlState =
@@ -1267,16 +1440,6 @@ export interface TaskPlanControlWire {
   allowed_actions: string[]
 }
 
-/** `POST .../task-plan/control` — raw text control; the optional expected
- * run id lets the server refuse a command composed against a stale target. */
-export interface TaskPlanControlRequestWire {
-  command_id: string
-  session_id: string
-  text: string
-  client_message_id?: string | null
-  expected_workflow_run_id?: string
-}
-
 /**
  * Server-resolved ownership of the viewed session: an isolated workflow-node
  * conversation (`node`), the conversation that roots runs (`root`), or an
@@ -1284,6 +1447,7 @@ export interface TaskPlanControlRequestWire {
  * server never guesses a nearest workflow.
  */
 export interface SessionOwnershipWire {
+  session_id?: string
   role: 'root' | 'node' | 'plain'
   issues: string[]
   node_run_id: string | null
@@ -1293,6 +1457,7 @@ export interface SessionOwnershipWire {
   workflow_run_id: string | null
   workflow_status: WorkflowStatus | null
   root_task_run_id: string | null
+  origin_session_id?: string | null
   root_session_id: string | null
   plan: {
     mode: 'frozen' | 'direct'
@@ -1368,6 +1533,7 @@ export interface EditPlanRequestWire {
   source: WorkflowDefinitionSourceWire
   metadata?: Record<string, NodePlanningMetadataWire>
   confirm_impact?: boolean
+  confirm_write_access?: boolean
 }
 
 export interface AgentPresetRowWire {

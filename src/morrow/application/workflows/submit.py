@@ -31,7 +31,6 @@ from morrow.core.models import ToolEffect
 from morrow.core.workflows.contracts import (
     DELIVERY_MAX_ITEMS,
     SUBMIT_NODE_RESULT_NAME,
-    SUBMIT_SCHEMA_V1,
     SUBMIT_SCHEMA_VERSION,
     DeliverableRequest,
     EvidenceBundle,
@@ -57,67 +56,6 @@ _PAYLOADS = {
     "ReviewReport": ReviewReport,
     "SynthesisReport": SynthesisReport,
 }
-
-
-class SubmitNodeResultArguments(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
-
-    schema_version: Literal[1] = 1
-    outputs: dict[str, dict[str, Any]] = Field(default_factory=dict, max_length=64)
-    replan: ReplanRequest | None = None
-
-    @model_validator(mode="after")
-    def nonempty_submission(self):
-        if not self.outputs and self.replan is None:
-            raise CuratedArgumentError(
-                "empty_submission",
-                "提交被拒绝：本节点声明了结构化输出槽位，请按工具说明提交全部必需槽位；"
-                "空 outputs 永远无法结束节点。",
-            )
-        return self
-
-    summary: str = Field(default="", max_length=1024)
-    evidence_refs: tuple[str, ...] = Field(default=(), max_length=32)
-
-
-class ReplanOnlySubmitNodeResultArguments(BaseModel):
-    """Completion protocol for nodes that declare no structured output slots.
-
-    Such nodes complete through the final assistant reply, which the runtime
-    captures as the TextResult; this tool exists only for replan requests.
-    The declared-but-empty ``outputs`` slot keeps the curated rejection on the
-    pydantic pass: a JSON ``required`` entry for ``replan`` would answer the
-    incident's empty submission with a generic missing-field error instead of
-    the reviewed completion-protocol correction.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid", frozen=True, strict=True, title="SubmitNodeResultArguments"
-    )
-
-    schema_version: Literal[1] = 1
-    outputs: dict[str, dict[str, Any]] = Field(default_factory=dict, max_length=64)
-    replan: ReplanRequest | None = None
-
-    @model_validator(mode="after")
-    def replan_only_submission(self):
-        if self.outputs:
-            raise CuratedArgumentError(
-                "undeclared_slot_submission",
-                "提交被拒绝：本节点没有声明的结构化输出槽位，outputs 必须留空。"
-                "本节点通过最终答复完成；本工具只用于提交重规划请求。",
-            )
-        if self.replan is None:
-            raise CuratedArgumentError(
-                "empty_submission",
-                "提交被拒绝：本节点通过最终答复完成。请直接把最终报告作为普通回复发送，"
-                "运行时会自动生成节点结果；本工具只用于提交重规划请求，"
-                "调用时必须携带有效的 replan 字段。",
-            )
-        return self
-
-    summary: str = Field(default="", max_length=1024)
-    evidence_refs: tuple[str, ...] = Field(default=(), max_length=32)
 
 
 def _bounded_deliverables(value: dict) -> dict:
@@ -237,12 +175,11 @@ def submit_node_result_provider_schema(
 ) -> dict[str, Any]:
     """Project one node's exact structured output contract onto the Provider wire."""
 
-    if protocol_version not in (SUBMIT_SCHEMA_V1, SUBMIT_SCHEMA_VERSION):
+    if protocol_version != SUBMIT_SCHEMA_VERSION:
         raise ValueError("unsupported submission protocol version")
-    v2 = protocol_version != SUBMIT_SCHEMA_V1
     structured = tuple(contract for contract in output_contracts if contract.kind in _PAYLOADS)
     if not structured:
-        model = ReplanOnlySubmitNodeResultArgumentsV2 if v2 else ReplanOnlySubmitNodeResultArguments
+        model = ReplanOnlySubmitNodeResultArgumentsV2
         schema = model.model_json_schema()
         schema["properties"]["outputs"] = {
             "type": "object",
@@ -250,10 +187,9 @@ def submit_node_result_provider_schema(
             "additionalProperties": False,
             "minProperties": 0,
         }
-        if v2:
-            schema["properties"]["deliverables"] = _deliverables_schema()
+        schema["properties"]["deliverables"] = _deliverables_schema()
         return schema
-    model = SubmitNodeResultArgumentsV2 if v2 else SubmitNodeResultArguments
+    model = SubmitNodeResultArgumentsV2
     schema = model.model_json_schema()
     output_properties = {
         contract.slot: _PAYLOADS[contract.kind].model_json_schema() for contract in structured
@@ -270,20 +206,9 @@ def submit_node_result_provider_schema(
     if required:
         output_schema["required"] = required
     schema["properties"]["outputs"] = output_schema
-    if v2:
-        schema["properties"]["deliverables"] = _deliverables_schema()
+    schema["properties"]["deliverables"] = _deliverables_schema()
     return schema
 
-
-_REPLAN_ONLY_DESCRIPTION = (
-    "Completion protocol for this node: it declares NO structured output slots. "
-    "Finish the node by sending your final report as an ordinary assistant reply; "
-    "the runtime captures that reply as the node result automatically. This tool "
-    "can never complete the node: an empty submission is always rejected. Call it "
-    "only to request replanning, and always with a filled 'replan' object (reason, "
-    "evidence refs, affected remaining work; never a graph, permissions, risk, or "
-    "a start/apply decision)."
-)
 
 _REPLAN_ONLY_DESCRIPTION_V2 = (
     "Completion protocol for this node: it declares NO structured output slots. "
@@ -312,19 +237,16 @@ def make_submit_node_result_tool(
     *,
     protocol_version: int = SUBMIT_SCHEMA_VERSION,
 ) -> RegisteredTool:
-    if protocol_version not in (SUBMIT_SCHEMA_V1, SUBMIT_SCHEMA_VERSION):
+    if protocol_version != SUBMIT_SCHEMA_VERSION:
         raise ValueError("unsupported submission protocol version")
-    v2 = protocol_version != SUBMIT_SCHEMA_V1
     contracts = tuple(output_contracts)
     structured = tuple(contract for contract in contracts if contract.kind in _PAYLOADS)
     replan_only = not structured
     if replan_only:
-        description = _REPLAN_ONLY_DESCRIPTION_V2 if v2 else _REPLAN_ONLY_DESCRIPTION
-        arguments_model: type[BaseModel] = (
-            ReplanOnlySubmitNodeResultArgumentsV2 if v2 else ReplanOnlySubmitNodeResultArguments
-        )
+        description = _REPLAN_ONLY_DESCRIPTION_V2
+        arguments_model: type[BaseModel] = ReplanOnlySubmitNodeResultArgumentsV2
     else:
-        arguments_model = SubmitNodeResultArgumentsV2 if v2 else SubmitNodeResultArguments
+        arguments_model = SubmitNodeResultArgumentsV2
         description = (
             "Submit this node's declared structured outputs. Call once with every required "
             "structured slot. The final message is transcript only and is never parsed. "
@@ -341,8 +263,7 @@ def make_submit_node_result_tool(
                 " TextResult outputs are never submitted here: they are generated from"
                 " your final reply when the node completes."
             )
-        if v2:
-            description += _DELIVERY_INSTRUCTIONS_V2
+        description += _DELIVERY_INSTRUCTIONS_V2
         description += (
             " Optional replan requests are bounded facts (reason, evidence refs, "
             "affected remaining work). Never include a graph, permissions, risk, "
@@ -352,15 +273,9 @@ def make_submit_node_result_tool(
 
     async def handler(arguments: BaseModel, context) -> dict[str, object] | ToolHandlerOutcome:
         call_id = getattr(context, "call_id", None)
-        if isinstance(arguments, ReplanOnlySubmitNodeResultArguments):
-            arguments = SubmitNodeResultArguments(
-                schema_version=1,
-                outputs={},
-                replan=arguments.replan,
-                summary=arguments.summary,
-                evidence_refs=arguments.evidence_refs,
-            )
-        elif isinstance(arguments, ReplanOnlySubmitNodeResultArgumentsV2):
+        run_ctx = getattr(context, "run", None)
+        agent_run_id = getattr(run_ctx, "run_id", None)
+        if isinstance(arguments, ReplanOnlySubmitNodeResultArgumentsV2):
             arguments = SubmitNodeResultArgumentsV2(
                 schema_version=2,
                 outputs={},
@@ -369,17 +284,15 @@ def make_submit_node_result_tool(
                 summary=arguments.summary,
                 evidence_refs=arguments.evidence_refs,
             )
-        receipt = hooks.submit_node_result(arguments, call_id=call_id)
-        # The submitting ToolExecution owns the delivered bytes: its durable
-        # references are what Doctor/Cleanup see, never a JSON id alone.
-        refs = tuple(getattr(hooks, "submission_artifact_refs", ()) or ())
+        receipt, refs = hooks.submit_node_result(
+            arguments, call_id=call_id, agent_run_id=agent_run_id
+        )
+        # The submitting ToolExecution owns durable references to the delivered bytes.
         if refs:
             return ToolHandlerOutcome(payload=receipt, artifact_refs=refs)
         return receipt
 
-    def resolve(
-        _arguments: SubmitNodeResultArguments, _context: ToolCallContext
-    ) -> OperationIntent:
+    def resolve(_arguments: BaseModel, _context: ToolCallContext) -> OperationIntent:
         return OperationIntent(kind=OperationKind.INTERNAL_READ, effect=ToolEffect.NONE)
 
     return make_tool(
@@ -413,10 +326,9 @@ def submission_digest(
     outputs: dict[str, object],
     summary: str,
     evidence_refs: tuple[str, ...],
-    replan=None,
-    deliverables: dict[str, object] | None = None,
+    replan,
+    deliverables: dict[str, object],
 ) -> str:
-    """One request digest; v1 callers keep their exact frozen input shape."""
 
     body: dict[str, object] = {
         **({"replan": replan.model_dump(mode="json")} if replan else {}),
@@ -424,8 +336,7 @@ def submission_digest(
         "summary": summary,
         "evidence_refs": list(evidence_refs),
     }
-    if deliverables is not None:
-        body["deliverables"] = deliverables
+    body["deliverables"] = deliverables
     return sha256_digest(canonical_json_bytes(body))
 
 

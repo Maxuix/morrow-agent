@@ -1,3 +1,4 @@
+import '../styles/preferences.css'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ApiClient } from '../api/client'
 import type { DirtyGuard, KnowledgeFocus } from '../state/navigation'
@@ -49,7 +50,9 @@ export function PreferenceProfilePage({
     if (landed.current === focus) return
     // The target column may still be loading; land once it exists.
     const target = document.querySelector<HTMLElement>(
-      focus === 'preferences' ? '[aria-label="搜索规则"]' : '[aria-label="项目名称"]',
+      focus === 'preferences'
+        ? '[aria-label="搜索规则"], [aria-label="添加偏好"]'
+        : '[aria-label="先补一句项目目标"], [aria-label="编辑项目画像"], [aria-label="项目名称"]',
     )
     if (target === null) return
     landed.current = focus
@@ -74,7 +77,15 @@ export function PreferenceProfilePage({
           {collapsed ? '展开项目画像' : '收起项目画像'}{dirty ? '（有未保存修改）' : ''}
         </button>
       )}
-      {(embedded || !collapsed || dirty) && <ProfileEditor model={profile} workspaceName={workspaceName} connected={connected} expandReset={anchor === 'reset'} />}
+      {(embedded || !collapsed || dirty) && (
+        <ProfileEditor
+          model={profile}
+          workspaceName={workspaceName}
+          connected={connected}
+          expandReset={anchor === 'reset'}
+          startEditing={anchor === 'edit'}
+        />
+      )}
     </section>
   )
   const preferenceColumn = (
@@ -114,8 +125,7 @@ export function PreferenceProfilePage({
 
       <div className="pp-content">
         {embedded && (
-          <div className="pp-header-side" style={{ marginBottom: 8 }}>
-            <span className="pp-hint">当前工作区：{workspaceName}</span>
+          <div className="pp-header-side" style={{ marginBottom: 8, justifyContent: 'flex-end' }}>
             <button type="button" className={buttonClass} onClick={() => { profile.refresh(); preferences.refresh() }}>
               刷新
             </button>

@@ -386,22 +386,21 @@ def _accept(
     if not as_json:
         _emit(preview, as_json=as_json)
     _confirm_or_exit("确认接受这项 Preference proposal？", yes=yes)
+    # Terminal previews contain post-decision revisions. Only caller-supplied
+    # tokens still identify the original write during command replay.
+    if preview.proposal.status == "proposed":
+        if expected_row_version is None:
+            expected_row_version = preview.expected_row_version
+        if expected_document_revision is None:
+            expected_document_revision = preview.expected_document_revision
+        if expected_target_revision is None:
+            expected_target_revision = preview.expected_target_revision
     result = api.accept_preference_proposal(
         proposal_id,
         command_id=_command_id(api, command_id),
-        expected_row_version=(
-            preview.expected_row_version if expected_row_version is None else expected_row_version
-        ),
-        expected_document_revision=(
-            preview.expected_document_revision
-            if expected_document_revision is None
-            else expected_document_revision
-        ),
-        expected_target_revision=(
-            preview.expected_target_revision
-            if expected_target_revision is None
-            else expected_target_revision
-        ),
+        expected_row_version=expected_row_version,
+        expected_document_revision=expected_document_revision,
+        expected_target_revision=expected_target_revision,
         edit=edit,
     )
     _emit(result, as_json=as_json)
@@ -503,7 +502,9 @@ def preference_inbox_accept_many(
             proposal_ids,
             command_id=_command_id(api, command_id),
             expected_row_versions={
-                preview.proposal.proposal_id: preview.expected_row_version for preview in previews
+                preview.proposal.proposal_id: preview.expected_row_version
+                for preview in previews
+                if preview.proposal.status == "proposed"
             },
             expected_document_revision=expected_document_revision,
         )

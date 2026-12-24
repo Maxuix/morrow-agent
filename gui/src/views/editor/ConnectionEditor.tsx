@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { WorkflowDefinitionSourceWire, WorkflowStatus } from '../../api/types'
 import { nodeIsLocked } from '../lib/editor'
 import {
@@ -11,6 +11,7 @@ import {
 } from './relations'
 
 interface BindingDraft {
+  id: number
   inputName: string
   outputSlot: string
 }
@@ -38,11 +39,12 @@ export function ConnectionEditor({
     initialFromNodeId === null || initialToNodeId === null || hasControlEdge(source, initialFromNodeId, initialToNodeId),
   )
   const [bindings, setBindings] = useState<BindingDraft[]>(() => existingBindings(source, initialFromNodeId, initialToNodeId))
+  const nextBindingId = useRef(bindings.length)
   const [error, setError] = useState<string | null>(null)
 
   const outputs = useMemo(() => completionOutputs(source, fromNodeId || undefined), [fromNodeId, source])
   const target = source.nodes.find(node => node.node_id === toNodeId)
-  const locked = disabled || nodeIsLocked(nodeStatuses[fromNodeId]) || nodeIsLocked(nodeStatuses[toNodeId])
+  const locked = disabled || nodeIsLocked(nodeStatuses[toNodeId])
   const isExistingEdge = fromNodeId !== '' && toNodeId !== '' && hasControlEdge(source, fromNodeId, toNodeId)
   const fromOptions = useMemo(() => source.nodes.filter(node => (
     node.node_id === fromNodeId ||
@@ -51,9 +53,10 @@ export function ConnectionEditor({
   )), [fromNodeId, source, toNodeId])
   const toOptions = useMemo(() => source.nodes.filter(node => (
     node.node_id === toNodeId ||
-    fromNodeId === '' ||
-    !wouldCreateCycle(source, fromNodeId, node.node_id)
-  )), [fromNodeId, source, toNodeId])
+    (!nodeIsLocked(nodeStatuses[node.node_id]) && (
+      fromNodeId === '' || !wouldCreateCycle(source, fromNodeId, node.node_id)
+    ))
+  )), [fromNodeId, nodeStatuses, source, toNodeId])
 
   useEffect(() => {
     setFromNodeId(initialFromNodeId ?? '')
@@ -82,7 +85,8 @@ export function ConnectionEditor({
       index += 1
       inputName = `input_${index}`
     }
-    setBindings(current => [...current, { inputName, outputSlot: '' }])
+    const id = nextBindingId.current++
+    setBindings(current => [...current, { id, inputName, outputSlot: '' }])
   }
 
   function commit() {
@@ -134,7 +138,7 @@ export function ConnectionEditor({
         {bindings.map((binding, index) => {
           const current = outputContract(source, { node_id: fromNodeId, output_slot: binding.outputSlot })
           const selectedKnown = outputs.some(output => output.output_slot === binding.outputSlot)
-          return <div key={`${binding.inputName}:${index}`} className="workflow-connection-binding-row">
+          return <div key={binding.id} className="workflow-connection-binding-row">
             <label className="workflow-field"><span>目标输入名称</span><input aria-label={`目标输入名称 ${index + 1}`} className="editor-input" value={binding.inputName} disabled={locked} onChange={event => setBindings(currentBindings => currentBindings.map((item, itemIndex) => itemIndex === index ? { ...item, inputName: event.target.value } : item))} /></label>
             <label className="workflow-field"><span>来源结果</span><select aria-label={`来源结果 ${index + 1}`} className="editor-input" value={binding.outputSlot} disabled={locked || fromNodeId === ''} onChange={event => setBindings(currentBindings => currentBindings.map((item, itemIndex) => itemIndex === index ? { ...item, outputSlot: event.target.value } : item))}>
               <option value="">选择结果（不自动选择）</option>
@@ -158,9 +162,9 @@ function existingBindings(
   toNodeId: string | null,
 ): BindingDraft[] {
   if (fromNodeId === null || toNodeId === null) return []
-  return source.nodes.find(node => node.node_id === toNodeId)?.input_bindings.flatMap(binding =>
+  return source.nodes.find(node => node.node_id === toNodeId)?.input_bindings.flatMap((binding, index) =>
     binding.source === 'node_output' && binding.node_output.node_id === fromNodeId
-      ? [{ inputName: binding.input_name, outputSlot: binding.node_output.output_slot }]
+      ? [{ id: -index - 1, inputName: binding.input_name, outputSlot: binding.node_output.output_slot }]
       : [],
   ) ?? []
 }

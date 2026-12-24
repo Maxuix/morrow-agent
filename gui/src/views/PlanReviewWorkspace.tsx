@@ -1,525 +1,826 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
-import type { TaskPlanState, TaskPlanStore } from '../state/taskPlan'
-import type { WorkflowDraftDiagnosticWire } from '../api/types'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { ApiError, type ApiClient } from '../api/client'
 import {
-  blockerText,
-  canStartPlan,
-  modelSourceLabel,
-  type TaskPlanPhase,
-} from './lib/taskPlan'
+  isCredentialConfigured,
+  type AgentDefinitionViewWire,
+  type ArtifactContractCatalogWire,
+  type FutureGraphPatchWire,
+  type ModelRefWire,
+  type PatchApplyResultWire,
+  type PatchValidationWire,
+  type RunViewWire,
+  type WorkflowDefinitionSourceWire,
+  type WorkflowDraftDiagnosticWire,
+  type WorkflowRunWire,
+  type WorkflowStatus,
+} from '../api/types'
+import { WorkflowEditor } from './WorkflowEditor'
+import { RunPlanRevisions } from './workflow/RunPlanRevisions'
+import { WorkflowDiagnostics } from './editor/WorkflowDiagnostics'
+import { buildStepDisplayModels } from './editor/display'
 import {
-  buildPlanGraph,
-  buildPlanLayout,
-  downstreamOf,
-  nodeCompletionCriteria,
-  planNodeFromTask,
-  validateDependencyEdge,
-  type DependencyValidation,
-  type PlanGraph,
-  type PlanNodeInfo,
-} from './lib/planGraph'
-import { WorkflowGraphCanvas } from './WorkflowGraphCanvas'
-import {
-  bufferDiffersFromServer,
-  EXECUTOR_OPTIONS,
-  PlanNodeInspector,
-  type NodeEditBuffer,
-  type NodeServerValues,
-} from './PlanNodeInspector'
+  buildPatchDraft,
+  canApplyPatch,
+  commandId,
+  commandWasRejected,
+  diffSummaryLines,
+  nodeIsLocked,
+  patchApplyErrorMessage,
+  patchId,
+  patchResultMessage,
+  sourceFromRevision,
+  structuralDiff,
+} from './lib/editor'
+import { RISK_REASON_LABELS } from './lib/labels'
+import { safeErrorMessage } from './editor/diagnostics'
 
-const VALIDATION_MESSAGES: Record<DependencyValidation, string> = {
-  ok: '',
-  self: '节点不能依赖自己。',
-  duplicate: '这条依赖连线已存在。',
-  cycle: '这条依赖会形成环路；已阻止。',
-  missing_source: '连线的起点节点不存在。',
-  missing_target: '连线的终点节点不存在。',
+import type { DirtyGuard } from '../state/navigation'
+import type { TaskPlanStore } from '../state/taskPlan'
+import { LeaveGuardDialog, useLeavePrompt } from './management/LeaveGuard'
+import { runHasChangeDraft } from './lib/taskPlan'
+import { DraftPlanReview } from './DraftPlanReview'
+
+import { RunPlanReadError, classifyRunPlanError, type RunPlanErrorInfo } from './RunPlanReadError'
+
+export { RunPlanReadError, classifyRunPlanError, type RunPlanErrorInfo }
+
+const STEP_STATUS_LABELS: Readonly<Record<WorkflowStatus, string>> = {
+  queued: '待执行',
+  running: '执行中',
+  completed: '已完成',
+  failed: '已失败',
+  cancelled: '已取消',
+  blocked: '已阻塞',
+  draining: '收尾中',
+  paused: '已暂停',
+  superseded: '已接管',
 }
 
-const DRAFT_STATUS_CHIP: Record<string, { label: string; failed: boolean }> = {
-  draft: { label: '待校验', failed: false },
-  validating: { label: '校验中', failed: false },
-  valid: { label: '校验通过', failed: false },
-  invalid: { label: '校验错误', failed: true },
-  rejected: { label: '已拒绝', failed: true },
-  frozen: { label: '已冻结', failed: false },
+interface GroupedRunStep {
+  nodeId: string
+  title: string
+  agentName: string
+  status: WorkflowStatus
+  locked: boolean
+  suspended: boolean
 }
 
-/**
- * The planning-phase review surface: the current draft plan as a default-open
- * graph plus one shared editor for the selected node. Graph and inspector read
- * the same server projection and share one plan-level edit-buffer state, so a
- * save anywhere refreshes both together. The same instance renders inline in
- * the side panel and fullscreen (portal) — state survives the switch.
- */
-export function PlanReviewWorkspace({
-  store, state, connection, phase, fullscreen, onToggleFullscreen,
-}: {
-  store: TaskPlanStore
-  state: TaskPlanState
-  connection: string
-  phase: TaskPlanPhase
-  fullscreen: boolean
-  onToggleFullscreen: () => void
-}) {
-  const view = state.view
-  const draft = view?.draft?.draft ?? null
-  const source = draft?.source ?? null
-  const version = view?.version ?? null
-  const diagnostics: WorkflowDraftDiagnosticWire[] = draft?.diagnostics ?? []
-
-  const planGraph = useMemo<PlanGraph | null>(
-    () => (source === null ? null : buildPlanGraph(source, version, diagnostics)),
-    [source, version, diagnostics],
-  )
-  const layout = useMemo(
-    () => (planGraph === null ? null : buildPlanLayout(planGraph)),
-    [planGraph],
-  )
-
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
-  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null)
-  const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(new Set())
-  const [buffers, setBuffers] = useState<Record<string, NodeEditBuffer>>({})
-  const [removeArmedId, setRemoveArmedId] = useState<string | null>(null)
-  const [localNotice, setLocalNotice] = useState<string | null>(null)
-  const [adding, setAdding] = useState(false)
-  const [newTask, setNewTask] = useState('')
-  const [newAgent, setNewAgent] = useState('preset:general')
-  const [newDepends, setNewDepends] = useState<string[]>([])
-  // React Flow re-emits the current selection after unrelated store updates
-  // (poll refreshes recreate node identities); only a genuine node CHANGE may
-  // reset the armed-delete / edge-selection state.
-  const selectedRef = useRef<string | null>(null)
-  const handleSelectNode = (nodeId: string) => {
-    if (selectedRef.current === nodeId) return
-    selectedRef.current = nodeId
-    setSelectedNodeId(nodeId)
-    setSelectedEdgeId(null)
-    setRemoveArmedId(null)
-    setExpandedIds((current) => (current.has(nodeId) ? current : new Set(current).add(nodeId)))
-  }
-
-  // A selected node that no longer exists (deleted / regenerated away) must
-  // not keep a dangling editor open.
-  useEffect(() => {
-    if (selectedNodeId !== null && planGraph !== null && !planGraph.nodes.some((node) => node.node_id === selectedNodeId)) {
-      setSelectedNodeId(null)
-      setExpandedIds((current) => {
-        const next = new Set(current)
-        next.delete(selectedNodeId)
-        return next
-      })
+function groupRunPlanSteps(
+  source: WorkflowDefinitionSourceWire,
+  view: RunViewWire,
+  agents: AgentDefinitionViewWire[],
+): {
+  completed: GroupedRunStep[]
+  next: GroupedRunStep[]
+  adjustable: GroupedRunStep[]
+} {
+  const displayById = new Map(buildStepDisplayModels(source, agents).map(model => [model.nodeId, model]))
+  const nodeViewById = new Map(view.nodes.map(item => [item.node.node_id, item]))
+  const steps: GroupedRunStep[] = source.nodes.map(node => {
+    const nodeView = nodeViewById.get(node.node_id)
+    const inherited = view.inherited_artifacts?.some(item => item.source_node_id === node.node_id)
+    const status = nodeView?.node.status ?? (inherited ? 'completed' : 'queued')
+    const display = displayById.get(node.node_id)
+    return {
+      nodeId: node.node_id,
+      title: display?.cardTitle ?? node.node_id,
+      agentName: display?.agentName ?? node.agent_definition_ref.definition_id,
+      status,
+      locked: nodeIsLocked(status),
+      suspended: nodeView?.execution?.state === 'paused',
     }
-  }, [selectedNodeId, planGraph])
-
-  const serverValuesOf = (info: PlanNodeInfo): NodeServerValues => ({
-    task: info.objective,
-    agent: info.agent,
-    parents: info.parents,
-    completion: source === null ? '' : nodeCompletionCriteria(source, info.node_id).join('\n'),
   })
-  const bufferFor = (info: PlanNodeInfo): NodeEditBuffer => {
-    const stored = buffers[info.node_id]
-    if (stored !== undefined) return stored
-    const server = serverValuesOf(info)
-    return { task: server.task, agent: server.agent, depends: server.parents, completion: server.completion, baseVersion: draft?.row_version ?? 1 }
+
+  const completed = steps.filter(step => step.locked)
+  const futureIds = new Set(steps.filter(step => !step.locked).map(step => step.nodeId))
+  const next: GroupedRunStep[] = []
+  const adjustable: GroupedRunStep[] = []
+  for (const step of steps) {
+    if (step.locked) continue
+    const hasFutureParent = source.edges.some(
+      edge => edge.to_node_id === step.nodeId && futureIds.has(edge.from_node_id),
+    )
+    if (!hasFutureParent) next.push(step)
+    else adjustable.push(step)
   }
-  const unsavedIds = useMemo(
-    () =>
-      Object.entries(buffers)
-        .filter(([nodeId, buffer]) => {
-          const info = planGraph?.nodes.find((node) => node.node_id === nodeId)
-          return info !== undefined && bufferDiffersFromServer(buffer, serverValuesOf(info))
-        })
-        .map(([nodeId]) => nodeId),
-    [buffers, planGraph], // eslint-disable-line react-hooks/exhaustive-deps
+  return { completed, next, adjustable }
+}
+
+interface RunReviewProps {
+  client: ApiClient
+  run: WorkflowRunWire
+  view: RunViewWire
+  workspaceId: string
+  planStore?: TaskPlanStore | null
+  connection?: string
+  registerGuard?: (guard: DirtyGuard) => () => void
+  onClose: () => void | boolean | Promise<boolean | void>
+}
+
+const subscribeEmpty = () => () => {}
+const readEmptyPlan = () => null
+
+export function PlanReviewWorkspace(props: RunReviewProps) {
+  const { planStore, run, onClose, registerGuard, connection = 'live' } = props
+  const state = useSyncExternalStore(planStore?.subscribe ?? subscribeEmpty, planStore?.getState ?? readEmptyPlan)
+  const plan = state?.view ?? null
+  const runId = run.workflow_run_id
+  const hasDraft = runHasChangeDraft(plan, runId)
+  const [preferDraft, setPreferDraft] = useState<boolean | null>(null)
+  const showOriginal = useCallback(() => setPreferDraft(false), [])
+  const currentRun = plan?.run?.workflow_run_id === runId ? plan.run : null
+  const runStatus = currentRun && (currentRun.row_version ?? run.row_version) >= run.row_version
+    ? currentRun.status : run.status
+  const showDraft = preferDraft ?? (hasDraft && runStatus === 'paused')
+  const canPrepare = currentRun !== null && plan?.allowed_actions.includes('change') &&
+    runStatus === 'paused' && connection === 'live'
+
+  if (showDraft && planStore && state) return (
+    <main className="run-plan-review flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto p-4">
+      <header className="mb-3 flex items-center gap-3">
+        <button type="button" className="editor-button" onClick={() => void onClose()}>返回</button>
+        <h1 className="text-sm font-medium">运行计划审阅</h1>
+      </header>
+      {hasDraft && plan?.draft ? <DraftPlanReview
+        key={plan.draft.draft.draft_id}
+        store={planStore}
+        state={state}
+        phase={state.phase}
+        connection={connection}
+        fullscreen={false}
+        registerGuard={registerGuard}
+        onStarted={() => void onClose()}
+        onShowRun={showOriginal}
+      /> : <p role="status" className="text-xs text-secondary">
+        {hasDraft ? '返回对话即可描述修改。草稿就绪后可在这里审阅。' : '这份运行计划已处理。'}
+      </p>}
+      {(!hasDraft || !plan?.draft) && <button type="button" className="editor-button mt-3 self-start"
+        onClick={showOriginal}>查看原计划</button>}
+      {state.phase === 'generating' && <button type="button" className="editor-button mt-3 self-start"
+        disabled={connection !== 'live' || planStore.generationControlsBlocked}
+        onClick={() => void planStore.cancelGeneration()}>取消生成</button>}
+      {state.error && <p className="text-xs text-failed" role="alert">{state.error}</p>}
+      {state.notice && <p className="text-xs text-secondary" role="status">{state.notice}</p>}
+    </main>
   )
-  // Plan-level unsaved registry: the chat start guard reads the same truth.
+
+  return <ManualRunReview {...props}
+    hasChangeDraft={hasDraft}
+    onManualEdit={showOriginal}
+    changePending={Boolean(canPrepare && state?.busy)}
+    changeError={canPrepare ? state?.error : null}
+    onOpenChange={planStore && (hasDraft || canPrepare) ? async () => {
+      if (!hasDraft) await planStore.prepareChange(currentRun)
+      if (runHasChangeDraft(planStore.getState().view, runId)) setPreferDraft(true)
+    } : undefined}
+  />
+}
+
+function ManualRunReview({
+  client,
+  run,
+  view,
+  workspaceId,
+  registerGuard,
+  onClose,
+  onOpenChange,
+  onManualEdit,
+  changePending = false,
+  changeError,
+  hasChangeDraft = false,
+}: RunReviewProps & {
+  onOpenChange?: () => Promise<void>
+  onManualEdit: () => void
+  changePending?: boolean
+  changeError?: string | null
+  hasChangeDraft?: boolean
+}) {
+  const [reloadedBaseline, setReloadedBaseline] = useState<{
+    run: WorkflowRunWire
+    view: RunViewWire
+  } | null>(null)
+  const effectiveRun =
+    reloadedBaseline !== null &&
+    reloadedBaseline.run.workflow_run_id === run.workflow_run_id &&
+    reloadedBaseline.run.row_version >= run.row_version
+      ? reloadedBaseline.run
+      : run
+  const effectiveView =
+    reloadedBaseline !== null &&
+    reloadedBaseline.run.workflow_run_id === run.workflow_run_id &&
+    reloadedBaseline.run.row_version >= run.row_version
+      ? reloadedBaseline.view
+      : view
+  const revisionSource = useMemo(
+    () => sourceFromRevision(effectiveView.revision),
+    [effectiveView.revision],
+  )
+  const [localSource, setLocalSource] = useState<WorkflowDefinitionSourceWire | null>(
+    revisionSource,
+  )
+  const [proposalApplied, setProposalApplied] = useState(false)
+  const [showRevisions, setShowRevisions] = useState(false)
+  const canEdit = !hasChangeDraft && !changePending && !proposalApplied && effectiveRun.status === 'paused' && !effectiveRun.pending_terminal_intent
+  const hasSuspendedStep = effectiveView.nodes.some(item => item.execution?.state === 'paused')
+  const [modelOverrides, setModelOverrides] = useState<Record<string, ModelRefWire>>({})
+  const [modelChoices, setModelChoices] = useState<{ model: ModelRefWire; configured: boolean }[]>([])
+  const [agents, setAgents] = useState<AgentDefinitionViewWire[]>([])
+  const [contracts, setContracts] = useState<ArtifactContractCatalogWire[]>([])
+  const [catalogsLoading, setCatalogsLoading] = useState(true)
+  const [catalogsError, setCatalogsError] = useState<string | null>(null)
+
+  // Bind each preview response to the exact patch snapshot (patch identity,
+  // parent row_version, and source) so an older preview can never arm apply
+  // after either edits or a parent version move.
+  const [previewState, setPreviewState] = useState<{
+    patch: FutureGraphPatchWire
+    result: PatchValidationWire
+  } | null>(null)
+  const [previewing, setPreviewing] = useState(false)
+  const [previewError, setPreviewError] = useState<string | null>(null)
+  const [applying, setApplying] = useState(false)
+  const applyIntent = useRef<{ key: string; commandId: string } | null>(null)
+  const [applyError, setApplyError] = useState<string | null>(null)
+  const [applyDiagnostics, setApplyDiagnostics] = useState<WorkflowDraftDiagnosticWire[]>([])
+  const [applied, setApplied] = useState<PatchApplyResultWire | null>(null)
+  const [riskAcknowledged, setRiskAcknowledged] = useState(false)
+  const [versionConflict, setVersionConflict] = useState(false)
+  const [reloadingBaseline, setReloadingBaseline] = useState(false)
+  const [baselineError, setBaselineError] = useState<unknown>(null)
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(revisionSource?.nodes[0]?.node_id ?? null)
+  const [focusIssueSignal, setFocusIssueSignal] = useState(0)
+
+  // One patch id per editor session — preview and apply must share it so the
+  // server can treat them as the same logical patch.
+  const workflowPatchIdRef = useRef<string | null>(null)
+  if (workflowPatchIdRef.current === null) workflowPatchIdRef.current = patchId()
+  const workflowPatchId = workflowPatchIdRef.current
+
+  // Past/Future boundary: any node that was admitted/started (anything but
+  // queued) is immutable history; WorkflowEditor renders those locked.
+  const nodeStatuses = useMemo(() => {
+    const map: Record<string, WorkflowStatus> = {}
+    for (const item of effectiveView.inherited_artifacts ?? []) map[item.source_node_id] = 'completed'
+    for (const item of effectiveView.nodes) map[item.node.node_id] = item.node.status
+    return map
+  }, [effectiveView.nodes, effectiveView.inherited_artifacts])
+
+  const dirty = useMemo(
+    () =>
+      applied === null &&
+      revisionSource !== null &&
+      localSource !== null &&
+      (structuralDiff(revisionSource, localSource).length > 0 || Object.keys(modelOverrides).length > 0),
+    [applied, localSource, revisionSource, modelOverrides],
+  )
+  const { open: guardOpen, confirmLeave: promptLeave, settle: settleLeave } = useLeavePrompt()
+  const dirtyRef = useRef(dirty)
+  dirtyRef.current = dirty
+  const confirmRef = useRef(promptLeave)
+  confirmRef.current = promptLeave
+  const skipGuardRef = useRef(false)
   useEffect(() => {
-    store.setUnsavedNodes(unsavedIds)
-    return () => store.setUnsavedNodes([])
-  }, [store, unsavedIds])
-  // Clean buffers carry no information; prune them whenever the server
-  // advances the draft so conflicts only appear for real divergence.
+    if (dirty) onManualEdit()
+  }, [dirty, onManualEdit])
   useEffect(() => {
-    setBuffers((current) => {
-      let changed = false
-      const next: Record<string, NodeEditBuffer> = {}
-      for (const [nodeId, buffer] of Object.entries(current)) {
-        const info = planGraph?.nodes.find((node) => node.node_id === nodeId)
-        const keep = info !== undefined && bufferDiffersFromServer(buffer, serverValuesOf(info))
-        if (keep) next[nodeId] = buffer
-        else changed = true
-      }
-      return changed ? next : current
+    if (!registerGuard) return
+    return registerGuard({
+      isDirty: () => dirtyRef.current && !skipGuardRef.current,
+      confirmLeave: () =>
+        dirtyRef.current && !skipGuardRef.current
+          ? confirmRef.current()
+          : Promise.resolve(true),
     })
-  }, [draft?.row_version, planGraph]) // eslint-disable-line react-hooks/exhaustive-deps
-  // Esc leaves the fullscreen review; the inline instance keeps all state.
+  }, [registerGuard])
+
   useEffect(() => {
-    if (!fullscreen) return
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onToggleFullscreen()
+    let cancelled = false
+    setCatalogsLoading(true)
+    setCatalogsError(null)
+    if (typeof client.providerSettings === 'function') {
+      void client.providerSettings().then(value => {
+        if (!cancelled) setModelChoices(value.providers.flatMap(provider =>
+          provider.models.map(model => ({
+            model: {provider_id: provider.provider_id, model_id: model.model_id},
+            configured: isCredentialConfigured(provider.credential_status),
+          }))))
+      }, () => {})
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [fullscreen, onToggleFullscreen])
-
-  if (view === null || draft === null || source === null || planGraph === null || layout === null) return null
-
-  const draftVersion = draft.row_version
-  const changing = view.binding?.mode === 'change' || view.binding?.mode === 'repair'
-  const locked = phase === 'generating' || state.busy || (view.run !== null && !changing)
-  const past = new Set(view.candidate?.past_node_ids ?? [])
-  const nodeIds = new Set(planGraph.nodes.map((node) => node.node_id))
-  const metadata = version?.node_metadata ?? {}
-  const selections = version?.execution_selections ?? {}
-
-  const patchBuffer = (nodeId: string, patch: Partial<NodeEditBuffer>, server: NodeServerValues) => {
-    setBuffers((current) => {
-      const base = current[nodeId] ?? {
-        task: server.task,
-        agent: server.agent,
-        depends: server.parents,
-        completion: server.completion,
-        baseVersion: draftVersion,
-      }
-      return { ...current, [nodeId]: { ...base, ...patch } }
-    })
-    setLocalNotice(null)
-  }
-  const discardBuffer = (nodeId: string) => {
-    setBuffers((current) => {
-      const next = { ...current }
-      delete next[nodeId]
-      return next
-    })
-  }
-
-  const saveNode = async (info: PlanNodeInfo) => {
-    const server = serverValuesOf(info)
-    const value = bufferFor(info)
-    const completions = value.completion.split('\n').map((line) => line.trim()).filter(Boolean)
-    if (!value.task.trim() || completions.length === 0) return
-    const depsOnly =
-      value.task === server.task &&
-      value.agent === server.agent &&
-      value.completion === server.completion
-    if (depsOnly) {
-      // Dependency-only edits use the dedicated action: the node is never
-      // re-lowered server-side, so model choice and constraints survive.
-      await store.editNode('dependencies', { nodeId: info.node_id, dependsOn: value.depends })
-    } else {
-      const option = EXECUTOR_OPTIONS.find((item) => item.value === value.agent)
-      const responsibility = option?.responsibility ?? (metadata[info.node_id]?.responsibility === 'synthesis' ? 'synthesis' : 'implementation')
-      await store.editNode('replace', {
-        nodeId: info.node_id,
-        node: {
-          node_id: info.node_id,
-          title: info.title || info.node_id,
-          task: value.task.trim(),
-          agent: value.agent,
-          responsibility,
-          depends_on: value.depends,
-          completion: completions,
-        },
-        confirmImpact: false,
+    Promise.all([client.listAgentDefinitions(), client.editorCatalogs()])
+      .then(([nextAgents, catalogs]) => {
+        if (cancelled) return
+        setAgents(nextAgents)
+        setContracts(catalogs.contracts)
       })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setCatalogsError(safeErrorMessage(error, '助手目录加载失败'))
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setCatalogsLoading(false)
+      })
+    return () => {
+      cancelled = true
     }
-    if (store.getState().error === null) discardBuffer(info.node_id)
+  }, [client])
+
+  const patch = useMemo<FutureGraphPatchWire | null>(
+    () =>
+      localSource === null
+        ? null
+        : {
+            ...buildPatchDraft({
+              workflow_patch_id: workflowPatchId,
+              workspace_id: workspaceId,
+              run: effectiveRun,
+              source: localSource,
+            }),
+            node_models: Object.fromEntries(
+              Object.entries(modelOverrides).filter(([id]) => localSource.nodes.some(node => node.node_id === id)),
+            ),
+          },
+    [effectiveRun, localSource, modelOverrides, workflowPatchId, workspaceId],
+  )
+  const futureNodes = localSource?.nodes.filter(node => !nodeStatuses[node.node_id] || nodeStatuses[node.node_id] === 'queued') ?? []
+  const preview =
+    previewState !== null && previewState.patch === patch ? previewState.result : null
+
+  // Latest patch snapshot: a validate response that resolves after the user
+  // edited the graph must not re-arm apply against a different source.
+  const patchRef = useRef<FutureGraphPatchWire | null>(null)
+  patchRef.current = patch
+
+  function handleSourceChange(source: WorkflowDefinitionSourceWire) {
+    setLocalSource(source)
+    applyIntent.current = null
+    // A preview belongs to one source snapshot; editing invalidates it so the
+    // apply button can never run against a stale validation.
+    setPreviewState(null)
+    setRiskAcknowledged(false)
+    setPreviewError(null)
+    setApplyError(null)
+    setApplyDiagnostics([])
   }
 
-  /** Graph-driven dependency edits go through the same typed command chain.
-   *  The handler itself guards `locked`: the canvas keeps a constant
-   *  connectable flag so React Flow measures handles once and edges never
-   *  disappear when the panel mounts during generation. */
-  const connectEdge = (from: string, to: string) => {
-    if (locked) return
-    const validation = validateDependencyEdge(planGraph.edges, nodeIds, from, to)
-    if (validation !== 'ok') {
-      setLocalNotice(VALIDATION_MESSAGES[validation])
+  async function handlePreview() {
+    if (patch === null || !canEdit) return
+    const snapshot = patch
+    setPreviewing(true)
+    setPreviewError(null)
+    setApplyError(null)
+    setApplyDiagnostics([])
+    try {
+      const result = await client.validatePatch(snapshot)
+      // Discard a result for a graph the user has since edited; they must
+      // preview again before apply is armed.
+      if (patchRef.current === snapshot) {
+        setPreviewState({ patch: snapshot, result })
+        setVersionConflict(false)
+      }
+    } catch (error) {
+      if (patchRef.current === snapshot) {
+        setPreviewState(null)
+        setRiskAcknowledged(false)
+        if (error instanceof ApiError && error.status === 409) {
+          setVersionConflict(true)
+        }
+        setPreviewError(safeErrorMessage(patchApplyErrorMessage(error), '补丁预览失败'))
+      }
+    } finally {
+      setPreviewing(false)
+    }
+  }
+
+  async function handleApply() {
+    if (!canEdit || hasSuspendedStep || applying || patch === null || preview === null || !canApplyPatch(preview, riskAcknowledged)) return
+    const key = JSON.stringify(patch)
+    const command = applyIntent.current?.key === key ? applyIntent.current.commandId : commandId('patch_apply')
+    applyIntent.current = { key, commandId: command }
+    setApplying(true)
+    setApplyError(null)
+    setApplyDiagnostics([])
+    try {
+      setApplied(await client.applyPatch(patch, command))
+      applyIntent.current = null
+      setVersionConflict(false)
+    } catch (error) {
+      if (commandWasRejected(error)) applyIntent.current = null
+      if (error instanceof ApiError && error.status === 409) {
+        setPreviewState(null)
+        setRiskAcknowledged(false)
+        setVersionConflict(true)
+      }
+      setApplyError(safeErrorMessage(patchApplyErrorMessage(error), '应用补丁失败'))
+      if (error instanceof ApiError) setApplyDiagnostics(error.diagnostics)
+    } finally {
+      setApplying(false)
+    }
+  }
+
+  async function handleReloadBaseline({ expectNonPaused = false } = {}) {
+    if (typeof client.getRunView !== 'function') return
+    setReloadingBaseline(true)
+    setBaselineError(null)
+    setPreviewError(null)
+    setApplyError(null)
+    setApplyDiagnostics([])
+    try {
+      const latestView = await client.getRunView(effectiveRun.workflow_run_id)
+      setReloadedBaseline({ run: latestView.run, view: latestView })
+      setPreviewState(null)
+      setRiskAcknowledged(false)
+      setVersionConflict(false)
+      setModelOverrides({})
+      if (!expectNonPaused && latestView.run.status !== 'paused') {
+        setPreviewError('运行状态已变化，请查看最新状态。')
+      }
+    } catch (error) {
+      setBaselineError(error)
+      setPreviewError(safeErrorMessage(error, '重新读取基线失败'))
+    } finally {
+      setReloadingBaseline(false)
+    }
+  }
+
+  async function handleRequestClose() {
+    if (dirtyRef.current) {
+      const confirmed = await promptLeave()
+      if (!confirmed) return
+      skipGuardRef.current = true
+      const left = await onClose()
+      if (left === false) skipGuardRef.current = false
       return
     }
-    const target = planGraph.nodes.find((node) => node.node_id === to)
-    if (target === undefined) return
-    void store.editNode('dependencies', {
-      nodeId: to,
-      dependsOn: [...new Set([...target.parents, from])],
-    })
-  }
-  const removeEdge = (edgeId: string) => {
-    const [from, to] = edgeId.split('->')
-    const target = planGraph.nodes.find((node) => node.node_id === to)
-    if (from === undefined || target === undefined || !target.parents.includes(from)) return
-    void store.editNode('dependencies', {
-      nodeId: to,
-      dependsOn: target.parents.filter((parent) => parent !== from),
-    })
-    setSelectedEdgeId(null)
+    await onClose()
   }
 
-  const removeNode = (info: PlanNodeInfo) => {
-    void store.editNode('remove', { nodeId: info.node_id, confirmImpact: true })
-    discardBuffer(info.node_id)
-    setRemoveArmedId(null)
-    if (selectedNodeId === info.node_id) setSelectedNodeId(null)
+  async function openChange() {
+    if (dirtyRef.current && !await promptLeave()) return
+    await onOpenChange?.()
   }
 
-  const submitAdd = async () => {
-    if (!newTask.trim()) return
-    await store.editNode('add', {
-      node: planNodeFromTask(newTask, newAgent, newDepends, [...nodeIds]),
-    })
-    if (store.getState().error === null) {
-      setNewTask(''); setNewAgent('preset:general'); setNewDepends([]); setAdding(false)
-    }
-  }
-
-  const resultDelivery = source.required_outputs.find((output) => output.output_slot === 'result')
-  const reviewDeliveries = source.required_outputs.filter((output) => output.output_slot !== 'result')
-  const deliveryOptions = source.nodes.flatMap((node) =>
-    node.output_contracts.filter((output) => output.required_for_node_completion).map((output) => `${node.node_id}.${output.slot}`),
-  )
-  const deliveryValue = resultDelivery ? `${resultDelivery.node_id}.${resultDelivery.output_slot}` : ''
-  const setDelivery = (value: string) => {
-    const [node_id, output_slot] = value.split('.')
-    if (!node_id || !output_slot) return
-    void store.editDeliveries([...reviewDeliveries, { node_id, output_slot }])
-  }
-
-  const selectedInfo = selectedNodeId === null ? null : planGraph.nodes.find((node) => node.node_id === selectedNodeId) ?? null
-  const selectedEdge = selectedEdgeId === null ? null : planGraph.edges.find((edge) => `${edge.from_node_id}->${edge.to_node_id}` === selectedEdgeId) ?? null
-  const statusChip = DRAFT_STATUS_CHIP[draft.status] ?? { label: draft.status, failed: false }
-
-  const content = (
-    <section className={fullscreen ? 'flex h-full flex-col gap-3 p-4 text-sm' : 'flex flex-col gap-3 text-sm'} aria-label="当前计划审阅" data-testid="plan-review-workspace">
-      <div className={fullscreen ? 'flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto' : 'flex flex-col gap-3'}>
-        <header className="rounded-[10px] border border-subtle bg-raised p-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-serif text-base font-medium text-primary">{planGraph.name || '未命名计划'}</span>
-            <span className="rounded-[8px] border border-subtle px-1.5 py-0.5 text-xs text-secondary">版本 v{draftVersion}</span>
-            <span className={`rounded-[8px] border px-1.5 py-0.5 text-xs ${statusChip.failed ? 'border-failed text-failed' : 'border-subtle text-secondary'}`}>
-              {statusChip.label}
-            </span>
-            {planGraph.nodes.length > 0 && (
-              <span className="text-xs text-secondary">{planGraph.nodes.length} 节点</span>
-            )}
-            <button type="button" className="ml-auto editor-button" aria-pressed={fullscreen} onClick={onToggleFullscreen}>
-              {fullscreen ? '退出全屏（Esc）' : '全屏审阅'}
-            </button>
-          </div>
-          {planGraph.danglingEdgeCount > 0 && (
-            <p role="note" className="mt-1 text-xs text-failed">
-              有 {planGraph.danglingEdgeCount} 条连线引用了缺失的节点，无法绘制；详见校验结果。
-            </p>
-          )}
-          {phase === 'generating' && (
-            <p role="status" className="mt-1 text-xs text-blocked">正在更新计划；已暂停提交编辑，当前显示的是上一份图。</p>
-          )}
-        </header>
-
-        <WorkflowGraphCanvas
-          nodes={layout.nodes}
-          edges={layout.edges}
-          onSelectNode={handleSelectNode}
-          selectedEdgeId={selectedEdgeId}
-          onSelectEdge={(edgeId) => { setSelectedEdgeId(edgeId); setSelectedNodeId(null) }}
-          onConnectEdge={connectEdge}
-          fullscreen={fullscreen}
-          ariaLabel="当前计划流程图"
-        />
-
-        {selectedEdge !== null && !locked && (
-          <div className="flex flex-wrap items-center gap-2 rounded-[10px] border border-subtle bg-raised p-2 text-xs" aria-label="依赖连线操作">
-            <span>依赖连线 {selectedEdge.from_node_id} → {selectedEdge.to_node_id}（后者依赖前者）</span>
-            <button type="button" className="editor-button border-failed text-failed" onClick={() => removeEdge(selectedEdgeId!)}>移除该依赖</button>
-            <button type="button" className="editor-button" onClick={() => setSelectedEdgeId(null)}>取消选择</button>
-          </div>
-        )}
-
-        {localNotice !== null && (
-          <p role="alert" className="text-xs text-failed">{localNotice} <button type="button" onClick={() => setLocalNotice(null)}>关闭提示</button></p>
-        )}
-
-        {selectedInfo !== null ? (
-          <>
-            <PlanNodeInspector
-              info={selectedInfo}
-              responsibility={metadata[selectedInfo.node_id]?.responsibility}
-              modelLine={
-                selections[selectedInfo.node_id]
-                  ? `${selections[selectedInfo.node_id]!.model.provider_id}/${selections[selectedInfo.node_id]!.model.model_id}（${modelSourceLabel(selections[selectedInfo.node_id]!.model_source)}）`
-                  : '继承会话设置'
-              }
-              errors={diagnostics.filter((item) => item.node_id === selectedInfo.node_id && item.severity === 'error')}
-              otherNodes={planGraph.nodes.filter((node) => node.node_id !== selectedInfo.node_id).map((node) => node.node_id)}
-              value={bufferFor(selectedInfo)}
-              server={serverValuesOf(selectedInfo)}
-              serverVersion={draftVersion}
-              locked={locked || past.has(selectedInfo.node_id)}
-              past={past.has(selectedInfo.node_id)}
-              removable={planGraph.nodes.length > 1 && !past.has(selectedInfo.node_id)}
-              removeArmed={removeArmedId === selectedInfo.node_id}
-              conflict={bufferFor(selectedInfo).baseVersion !== draftVersion}
-              expanded={expandedIds.has(selectedInfo.node_id)}
-              onChange={(patch) => patchBuffer(selectedInfo.node_id, patch, serverValuesOf(selectedInfo))}
-              onExpandedChange={(expanded) =>
-                setExpandedIds((current) => {
-                  const next = new Set(current)
-                  if (expanded) next.add(selectedInfo.node_id)
-                  else next.delete(selectedInfo.node_id)
-                  return next
-                })
-              }
-              onSave={() => void saveNode(selectedInfo)}
-              onDiscard={() => discardBuffer(selectedInfo.node_id)}
-              onArmRemove={() => setRemoveArmedId(selectedInfo.node_id)}
-              onRemove={() => {
-                removeNode(selectedInfo)
-                selectedRef.current = null
-              }}
-            />
-            {removeArmedId === selectedInfo.node_id && (
-              <DeleteImpactPreview info={selectedInfo} planGraph={planGraph} />
-            )}
-          </>
-        ) : null}
-
-        <div className="grid grid-cols-2 gap-2 text-xs">
-          <label className="flex flex-col gap-1 text-secondary">最终交付
-            <select aria-label="最终交付" className="editor-input" value={deliveryValue} disabled={locked || deliveryOptions.length === 0}
-              onChange={(event) => setDelivery(event.target.value)}>
-              {!deliveryOptions.includes(deliveryValue) && <option value={deliveryValue} disabled>无效输出：{deliveryValue || '未设置'}，请重新选择</option>}
-              {deliveryOptions.map((value) => <option key={value} value={value}>{value}</option>)}
-            </select>
-          </label>
-          <div className="flex items-end gap-2">
-            <button type="button" className="editor-button" disabled={locked} onClick={() => setAdding((value) => !value)}>
-              {adding ? '收起新增' : '＋ 新增节点'}
-            </button>
-            {store.undoVersion !== null && (
-              <button type="button" className="editor-button" disabled={locked} onClick={() => void store.undoEdit()}>
-                撤回上次编辑
-              </button>
-            )}
-          </div>
-        </div>
-        {reviewDeliveries.length > 0 && (
-          <p className="text-xs text-secondary">审查交付：{reviewDeliveries.map((output) => `${output.node_id}.${output.output_slot}`).join(', ')}</p>
-        )}
-        {adding && (
-          <div className="rounded-[10px] border border-subtle bg-raised p-3 text-xs">
-            <label className="flex flex-col gap-1 text-secondary">任务描述
-              <textarea aria-label="新节点任务描述" className="editor-input mt-1 min-h-16" value={newTask} onChange={(event) => setNewTask(event.target.value)} maxLength={4096} />
-            </label>
-            <label className="mt-2 flex items-center gap-2 text-secondary">执行者（自动选择）
-              <select aria-label="新节点执行者" className="editor-input" value={newAgent} onChange={(event) => setNewAgent(event.target.value)}>
-                {EXECUTOR_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-              </select>
-            </label>
-            <fieldset className="mt-2 text-secondary">
-              <legend>前置依赖</legend>
-              <div className="mt-1 flex flex-wrap gap-2">
-                {planGraph.nodes.length === 0 && <span>暂无其他节点。</span>}
-                {planGraph.nodes.map((node) => (
-                  <label key={node.node_id} className="flex items-center gap-1">
-                    <input
-                      type="checkbox"
-                      aria-label={`新节点依赖 ${node.node_id}`}
-                      checked={newDepends.includes(node.node_id)}
-                      onChange={(event) =>
-                        setNewDepends((current) =>
-                          event.target.checked ? [...current, node.node_id] : current.filter((item) => item !== node.node_id),
-                        )
-                      }
-                    />
-                    {node.node_id}
-                  </label>
-                ))}
-              </div>
-            </fieldset>
-            <div className="mt-2 flex gap-2">
-              <button type="button" className="editor-button border-accent text-accent" disabled={state.busy || !newTask.trim()} onClick={() => void submitAdd()}>添加节点</button>
-              <button type="button" className="editor-button" onClick={() => setAdding(false)}>取消</button>
-            </div>
-          </div>
-        )}
-      </div>
-
-      <PlanReviewFooter
-        phase={phase}
-        busy={state.busy}
-        refreshing={state.refreshing}
-        unsavedCount={unsavedIds.length}
-        connected={connection === 'live'}
-        blockers={view.execution.blockers}
-        onStart={() => void store.startExecution()}
-      />
-    </section>
+  const activeSource = localSource ?? revisionSource
+  const groupedSteps = useMemo(
+    () => activeSource ? groupRunPlanSteps(activeSource, effectiveView, agents) : null,
+    [activeSource, agents, effectiveView],
   )
 
-  if (fullscreen) {
-    return createPortal(
-      <div className="plan-review-overlay" role="dialog" aria-modal="true" aria-label="当前计划全屏审阅">{content}</div>,
-      document.body,
-    )
-  }
-  return content
-}
-
-/** What the server will actually do on delete: reconnect through a single
- *  parent, drop multi-fan-out edges, and flag delivery damage. */
-export function DeleteImpactPreview({ info, planGraph }: { info: PlanNodeInfo; planGraph: PlanGraph }) {
-  const outgoing = planGraph.edges.filter((edge) => edge.from_node_id === info.node_id)
-  const downstream = downstreamOf(planGraph.edges, info.node_id)
-  const reconnected = outgoing.length === 1 ? outgoing[0]!.to_node_id : null
-  const noImpact = reconnected === null && outgoing.length <= 1 && downstream.length === 0 && !info.finalDelivery
   return (
-    <div className="rounded-[10px] border border-failed p-3 text-xs" role="alert" aria-label="删除影响">
-      <p className="font-medium">删除 {info.node_id} 的影响（再次点击“确认删除”后生效）：</p>
-      <ul className="mt-1 list-disc pl-4">
-        {reconnected !== null && <li>唯一下游 {reconnected} 将改由 {info.parents.join('、') || '无前置'} 直接提供输入。</li>}
-        {outgoing.length > 1 && <li>指向 {outgoing.map((edge) => edge.to_node_id).join('、')} 的连线将被移除，这些节点需要手动补依赖。</li>}
-        {downstream.length > 0 && <li>受影响的下游节点：{downstream.join('、')}（同一层的节点仍可并行）。</li>}
-        {info.finalDelivery && <li className="text-failed">该节点的输出是最终交付；删除后计划失效，需要重新选择最终交付才能开始。</li>}
-        {noImpact && <li>该节点没有下游依赖，也不影响最终交付。</li>}
-      </ul>
-    </div>
-  )
-}
-
-/** Fixed bottom action area: save state, blocking reasons, explicit start. */
-export function PlanReviewFooter({
-  phase, busy, refreshing, unsavedCount, connected, blockers, onStart,
-}: {
-  phase: TaskPlanPhase
-  busy: boolean
-  refreshing: boolean
-  unsavedCount: number
-  connected: boolean
-  blockers: string[]
-  onStart: () => void
-}) {
-  const canStart = canStartPlan({ phase, busy: busy || refreshing, unsaved: unsavedCount > 0, connected })
-  const blockerLine = blockerText(blockers)
-  return (
-    <div className="sticky bottom-0 mt-1 flex flex-wrap items-center gap-2 border-t border-subtle bg-base p-3 text-xs" aria-label="计划操作">
-      {phase === 'ready' && (
-        <button type="button" className="editor-button border-accent text-accent" disabled={!canStart} onClick={onStart}>
-          开始执行
+    <main className="run-plan-review flex min-h-0 min-w-0 flex-1 flex-col">
+      <header className="flex flex-wrap items-center gap-3 border-b border-subtle px-4 py-2">
+        <button type="button" className="editor-button" onClick={() => void handleRequestClose()}>
+          返回
         </button>
-      )}
-      {phase === 'ready' && unsavedCount > 0 && (
-        <span className="text-xs text-blocked">有 {unsavedCount} 个节点的未保存修改；请先保存后再开始。</span>
-      )}
-      {busy && <span role="status" className="text-xs text-secondary">正在保存…</span>}
-      {refreshing && <span role="status" className="text-xs text-secondary">正在刷新计划状态…</span>}
-      {(phase === 'invalid' || phase === 'needs_input') && blockerLine !== '' && (
-        <span className="text-xs text-failed">{blockerLine}</span>
-      )}
-      {!connected && <span className="text-xs text-blocked">连接中断，暂不能开始或保存。</span>}
-
-    </div>
+        <h1 className="text-sm font-medium">运行计划审阅</h1>
+        {onOpenChange && (hasChangeDraft || effectiveRun.status === 'paused') &&
+          <button type="button" className="editor-button" disabled={changePending || applying}
+          onClick={() => void openChange()}>
+          {hasChangeDraft ? '打开已起草的修改' : '在对话中起草修改'}
+        </button>}
+        {changeError && <p role="alert" className="text-xs text-failed">{changeError}</p>}
+        <span className="rounded-[8px] border border-paused px-2 py-0.5 text-xs text-paused">
+          {canEdit ? "已暂停，可编辑后续步骤" : "查看运行计划"}
+        </span>
+        <details className="break-all text-xs text-secondary"><summary>技术诊断信息</summary>
+          <p>{effectiveRun.workflow_run_id}</p>
+          {applied && <p>{applied.workflow_revision_id} · {applied.child_run?.workflow_run_id}</p>}
+        </details>
+        <span className="text-xs text-secondary">
+          {proposalApplied ? '计划调整已应用，后续步骤将按新计划执行。' : hasSuspendedStep ? "可以编辑计划，继续并完成挂起步骤后才能应用。" : canEdit ? "预览不会续跑；确认应用后继续执行剩余步骤" : "查看此运行使用的计划。"}
+        </span>
+        {catalogsLoading && (
+          <span className="text-xs text-secondary">正在加载助手和交付类型…</span>
+        )}
+        {catalogsError !== null && (
+          <span role="status" className="text-xs text-failed">
+            {catalogsError}
+          </span>
+        )}
+      </header>
+      {proposalApplied && previewError && <p role="alert" className="px-4 text-xs text-failed">{previewError}</p>}
+      <RunPlanRevisions client={client} run={effectiveRun} onToggle={setShowRevisions} applyAvailable={canEdit && !hasSuspendedStep && !dirty && !applying}
+        onProposalApplied={() => {
+          setProposalApplied(true)
+          setPreviewState(null)
+          void handleReloadBaseline({ expectNonPaused: true })
+        }}
+        onEditProposal={canEdit && !dirty ? proposal => {
+          setShowRevisions(false)
+          handleSourceChange(proposal.after)
+          setModelOverrides(proposal.proposal.patch.node_models ?? {})
+        } : undefined}/>
+      {!showRevisions && (revisionSource === null ? (
+        <RunPlanReadError
+          error={baselineError}
+          retrying={reloadingBaseline}
+          onRetry={typeof client.getRunView === 'function' ? () => void handleReloadBaseline() : undefined}
+          onBack={() => void handleRequestClose()}
+        />
+      ) : (
+        <>
+          {groupedSteps && (
+            <section className="border-b border-subtle bg-raised px-4 py-2 text-xs" aria-label="运行步骤概览">
+              <div className="u2-grid">
+                <div>
+                  <h2 className="font-medium text-secondary">已完成（只读 · {groupedSteps.completed.length}）</h2>
+                  {groupedSteps.completed.length === 0 ? (
+                    <p className="mt-1 text-secondary">暂无已执行步骤</p>
+                  ) : (
+                    <ul className="mt-1 space-y-1">
+                      {groupedSteps.completed.map(step => (
+                        <li key={step.nodeId}>
+                          <button
+                            type="button"
+                            className={`workflow-library-item w-full rounded-[8px] border border-subtle px-2 py-1 ${selectedNodeId === step.nodeId ? 'is-selected' : ''}`}
+                            onClick={() => setSelectedNodeId(step.nodeId)}
+                          >
+                            <span className="workflow-library-item-name whitespace-normal break-words">{step.title}</span>
+                            <span className="workflow-library-item-meta">
+                              {STEP_STATUS_LABELS[step.status]} · 只读{step.suspended ? ' · 当前挂起' : ''}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+                <div>
+                  <h2 className="font-medium text-secondary">下一步（{groupedSteps.next.length}）</h2>
+                  {groupedSteps.next.length === 0 ? (
+                    <p className="mt-1 text-secondary">无待启动的下一步</p>
+                  ) : (
+                    <ul className="mt-1 space-y-1">
+                      {groupedSteps.next.map(step => (
+                        <li key={step.nodeId}>
+                          <button
+                            type="button"
+                            className={`workflow-library-item w-full rounded-[8px] border border-subtle px-2 py-1 ${selectedNodeId === step.nodeId ? 'is-selected' : ''}`}
+                            onClick={() => setSelectedNodeId(step.nodeId)}
+                          >
+                            <span className="workflow-library-item-name whitespace-normal break-words">{step.title}</span>
+                            <span className="workflow-library-item-meta">{step.agentName} · 可调整</span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+                <div>
+                  <h2 className="font-medium text-secondary">可调整（后续 · {groupedSteps.adjustable.length}）</h2>
+                  {groupedSteps.adjustable.length === 0 ? (
+                    <p className="mt-1 text-secondary">无更多后续步骤</p>
+                  ) : (
+                    <ul className="mt-1 space-y-1">
+                      {groupedSteps.adjustable.map(step => (
+                        <li key={step.nodeId}>
+                          <button
+                            type="button"
+                            className={`workflow-library-item w-full rounded-[8px] border border-subtle px-2 py-1 ${selectedNodeId === step.nodeId ? 'is-selected' : ''}`}
+                            onClick={() => setSelectedNodeId(step.nodeId)}
+                          >
+                            <span className="workflow-library-item-name whitespace-normal break-words">{step.title}</span>
+                            <span className="workflow-library-item-meta">{step.agentName} · 可调整</span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+            <WorkflowEditor
+              mode="run-review"
+              source={activeSource ?? revisionSource}
+              diagnostics={preview?.diagnostics ?? []}
+              agents={agents}
+              contracts={contracts}
+              disabled={!canEdit || applied !== null || applying}
+              onChange={handleSourceChange}
+              nodeStatuses={nodeStatuses}
+              scope={{workspaceId, draftId: workflowPatchId}}
+              selectedNodeId={selectedNodeId}
+              onSelectNodeChange={setSelectedNodeId}
+              focusIssueSignal={focusIssueSignal}
+            />
+          </div>
+          {canEdit && <section className="relative z-10 max-h-[45vh] shrink-0 overflow-y-auto border-t border-subtle bg-raised px-4 py-3">
+            {applied !== null ? (
+              <div className="rounded-[10px] border border-completed bg-base p-3">
+                <p className="text-xs text-completed">{patchResultMessage(applied)}</p>
+                <button
+                  type="button"
+                  className="editor-button mt-2 border-accent text-accent"
+                  onClick={() => void onClose()}
+                >
+                  返回观察
+                </button>
+              </div>
+            ) : (
+              <>
+                {futureNodes.length > 0 && modelChoices.length > 0 && (
+                  <details className="mb-2 text-xs">
+                    <summary className="cursor-pointer">选择后续步骤的模型</summary>
+                    <div className="flex flex-wrap gap-2 py-2">
+                      {futureNodes.map(node => (
+                        <label key={node.node_id} className="flex flex-col gap-1">
+                          {node.node_id} · {node.task_contract.objective.length > 60
+                            ? `${node.task_contract.objective.slice(0, 59)}…` : node.task_contract.objective}
+                          <select className="editor-input" disabled={applying} value={modelOverrides[node.node_id] ? JSON.stringify(modelOverrides[node.node_id]) : ''}
+                            onChange={event => {
+                              const value = event.target.value
+                              applyIntent.current = null
+                              setModelOverrides(previous => {
+                                const next = {...previous}
+                                if (value) next[node.node_id] = JSON.parse(value)
+                                else delete next[node.node_id]
+                                return next
+                              })
+                              setPreviewState(null)
+                              setRiskAcknowledged(false)
+                            }}>
+                            <option value="">沿用原配置</option>
+                            {modelChoices.map(({model, configured}) => <option key={JSON.stringify(model)} value={JSON.stringify(model)} disabled={!configured}>
+                              {model.provider_id}/{model.model_id}{configured ? '' : '（未配置凭证）'}
+                            </option>)}
+                          </select>
+                        </label>
+                      ))}
+                    </div>
+                  </details>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    className="editor-button border-accent text-accent"
+                    disabled={previewing || applying || reloadingBaseline}
+                    onClick={() => void handlePreview()}
+                  >
+                    {previewing ? '正在校验…' : '预览后续步骤调整'}
+                  </button>
+                  {versionConflict && typeof client.getRunView === 'function' && (
+                    <button
+                      type="button"
+                      className="editor-button border-blocked text-blocked"
+                      disabled={reloadingBaseline || previewing || applying}
+                      onClick={() => void handleReloadBaseline()}
+                    >
+                      {reloadingBaseline ? '正在读取基线…' : '重新读取基线'}
+                    </button>
+                  )}
+                  {preview !== null && preview.valid && (
+                    <>
+                      {preview.risk?.level === 'elevated' && (
+                        <label className="flex items-center gap-1.5 text-xs text-blocked">
+                          <input
+                            type="checkbox"
+                            checked={riskAcknowledged}
+                            onChange={(event) => setRiskAcknowledged(event.target.checked)}
+                          />
+                          我已知晓上述风险
+                        </label>
+                      )}
+                      <button
+                        type="button"
+                        className={`editor-button ${
+                          preview.risk?.level === 'elevated'
+                            ? 'border-blocked text-blocked'
+                            : 'border-accent text-accent'
+                        }`}
+                        disabled={hasSuspendedStep || !canApplyPatch(preview, riskAcknowledged) || applying}
+                        onClick={() => void handleApply()}
+                      >
+                        {applying
+                          ? '正在应用…'
+                          : preview.execution_node_ids.length > 0
+                            ? '应用调整并继续执行'
+                            : '应用调整并结束运行'}
+                      </button>
+                      <button
+                        type="button"
+                        className="editor-button"
+                        disabled={applying}
+                        onClick={() => {
+                          setPreviewState(null)
+                          setRiskAcknowledged(false)
+                        }}
+                      >
+                        暂不续跑，继续调整
+                      </button>
+                    </>
+                  )}
+                </div>
+                {previewError !== null && (
+                  <p
+                    role="alert"
+                    className="mt-2 rounded-[8px] border border-blocked px-2 py-1 text-xs text-failed"
+                  >
+                    {previewError}
+                  </p>
+                )}
+                {preview !== null && !preview.valid && (
+                  <div className="mt-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-xs text-secondary">后续步骤校验未通过：</p>
+                      {preview.diagnostics.length > 0 && (
+                        <button
+                          type="button"
+                          className="workflow-link-button"
+                          onClick={() => setFocusIssueSignal(signal => signal + 1)}
+                        >
+                          查看并定位问题
+                        </button>
+                      )}
+                    </div>
+                    {preview.diagnostics.length === 0 ? (
+                      <p className="mt-1 text-xs text-failed">未提供具体诊断。</p>
+                    ) : <WorkflowDiagnostics diagnostics={preview.diagnostics} />}
+                  </div>
+                )}
+                {preview !== null && preview.valid && (
+                  <div className="mt-2 rounded-[10px] border border-subtle bg-base p-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded-[8px] border border-completed px-2 py-0.5 text-xs text-completed">
+                        校验通过
+                      </span>
+                      {preview.risk !== null && (
+                        <span
+                          className={`rounded-[8px] border px-2 py-0.5 text-xs ${
+                            preview.risk.level === 'elevated'
+                              ? 'border-blocked text-blocked'
+                              : 'border-completed text-completed'
+                          }`}
+                        >
+                          {preview.risk.level === 'elevated' ? '需确认的风险' : '低风险'}
+                        </span>
+                      )}
+                      <span className="text-xs text-secondary">
+                        {preview.execution_node_ids.length > 0
+                          ? '仅预览，当前仍保持暂停；确认后将保留已执行步骤并继续运行剩余步骤。'
+                          : '仅预览，当前仍保持暂停；无剩余步骤，确认后本次运行将收尾结束。'}
+                      </span>
+                    </div>
+                    <ul className="mt-2 flex flex-col gap-1">
+                      {diffSummaryLines(preview.diff).map((line) => (
+                        <li key={line.label} className="text-xs">
+                          <span className="text-secondary">{line.label}</span>
+                          {line.value !== null && (
+                            <span className="ml-1 font-mono">{line.value}</span>
+                          )}
+                        </li>
+                      ))}
+                      <li className="text-xs">
+                        <span className="text-secondary">执行节点</span>
+                        <span className="ml-1 font-mono">
+                          {preview.execution_node_ids.length > 0
+                            ? preview.execution_node_ids.join(', ')
+                            : '（空）'}
+                        </span>
+                      </li>
+                      <li className="text-xs">
+                        <span className="text-secondary">保留已执行步骤</span>
+                        <span className="ml-1 font-mono">
+                          {preview.past_node_ids.length > 0
+                            ? preview.past_node_ids.join(', ')
+                            : '（空）'}
+                        </span>
+                      </li>
+                    </ul>
+                    {preview.risk?.level === 'elevated' && preview.risk.reasons.length > 0 && (
+                      <ul className="mt-2 flex flex-col gap-0.5">
+                        {preview.risk.reasons.map((reason) => (
+                          <li key={reason} className="text-xs text-blocked">
+                            {RISK_REASON_LABELS[reason] ?? <span className="font-mono">{reason}</span>}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+                {applyError !== null && (
+                  <div role="alert" className="mt-2 rounded-[8px] border border-blocked px-2 py-1">
+                    <p className="text-xs text-failed">{applyError}</p>
+                    {applyDiagnostics.length > 0 && (
+                      <WorkflowDiagnostics diagnostics={applyDiagnostics} />
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </section>}
+        </>
+      ))}
+      <LeaveGuardDialog
+        open={guardOpen}
+        title="放弃未应用的补丁编辑？"
+        description="当前对工作流待定节点的修改尚未应用；离开后这些修改与预览都会丢失。"
+        discardLabel="放弃修改"
+        stayLabel="留在此页"
+        onDiscard={() => settleLeave(true)}
+        onStay={() => settleLeave(false)}
+      />
+    </main>
   )
 }

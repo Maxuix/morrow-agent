@@ -10,17 +10,53 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime
+from uuid import uuid4
 
+from morrow.application.execution_pause import ExecutionPauseService, NodePauseControl
 from morrow.core.application import (
     WORKFLOW_NODE_STATUS_EVENT,
     WORKFLOW_RUN_STATUS_EVENT,
     ApplicationError,
     ApplicationErrorCode,
 )
-from morrow.core.models import utc_now
-from morrow.core.workflows.runs import NodeRun, WorkflowRun, WorkflowStatus
+from morrow.core.execution_pause import PauseIntentRequest
+from morrow.core.models import AgentStopCode, utc_now
+from morrow.core.workflows.replan import ReplanSignalDisposition
+from morrow.core.workflows.runs import (
+    NodeRun,
+    WorkflowRun,
+    WorkflowStatus,
+    workflow_run_action_reason,
+    workflow_run_actions,
+)
+
+RECOVERABLE_STOP_CODES = frozenset(
+    {
+        AgentStopCode.PROVIDER_AUTH,
+        AgentStopCode.PROVIDER_NETWORK,
+        AgentStopCode.PROVIDER_RATE_LIMIT,
+        AgentStopCode.PROVIDER_TIMEOUT,
+    }
+)
 
 EventSink = Callable[[str, str, str, dict], None]
+
+
+def run_can_be_repaired(run: WorkflowRun) -> bool:
+    return run.status in {WorkflowStatus.FAILED, WorkflowStatus.CANCELLED} or (
+        run.result_status == "needs_revision"
+    )
+
+
+def available_run_actions(journal, run: WorkflowRun) -> tuple[str, ...]:
+    actions = workflow_run_actions(run)
+    if run.status is WorkflowStatus.DRAINING and "resume" in actions:
+        point = journal.workflows.execution_pause.latest_pause_point(
+            run.workspace_id, owner="workflow_run", owner_id=run.workflow_run_id
+        )
+        if point is None or point.continuation_command_id or point.cancel_command_id:
+            return tuple(action for action in actions if action != "resume")
+    return actions
 
 
 class WorkflowTransitionService:
@@ -38,12 +74,15 @@ class WorkflowTransitionService:
         # Optional projection seam with bounded id/status facts. If a caller is
         # already in a larger transaction, the event row joins that transaction
         # and its subscriber hint is deferred until the outer commit.
+        self.access_guard = None
         self.event_sink = event_sink
-        # Optional in-process pause wake (P04): the scheduler injects its
-        # NodePauseControl so every pause acceptance path — plan-change, run
-        # commands, replan review — wakes live leaf drivers immediately. The
-        # durable pause fact stays the authority; the hint is best-effort.
-        self.pause_control = None
+        # Shared wake bus for all durable pause acceptance paths in this runtime.
+        self.pause_service = ExecutionPauseService(journal, workspace_id=workspace_id, clock=clock)
+        self.pause_control = NodePauseControl(journal, workspace_id)
+        self.activity_observer = None
+
+    def bind_activity_observer(self, observer) -> None:
+        self.activity_observer = observer
 
     def _emit_run(self, run: WorkflowRun) -> None:
         if self.event_sink is None:
@@ -123,14 +162,11 @@ class WorkflowTransitionService:
         self._emit_node(updated)
         return updated
 
-    def complete_node(self, node_run_id: str) -> NodeRun:
-        return self._node_terminal(node_run_id, WorkflowStatus.COMPLETED)
-
     def fail_node(self, node_run_id: str) -> NodeRun:
-        return self._node_terminal(node_run_id, WorkflowStatus.FAILED)
+        return self._node_to(node_run_id, WorkflowStatus.FAILED, terminal=True)
 
     def cancel_node(self, node_run_id: str) -> NodeRun:
-        return self._node_terminal(node_run_id, WorkflowStatus.CANCELLED)
+        return self._node_to(node_run_id, WorkflowStatus.CANCELLED, terminal=True)
 
     def block_node(self, node_run_id: str) -> NodeRun:
         return self._node_to(node_run_id, WorkflowStatus.BLOCKED)
@@ -138,12 +174,7 @@ class WorkflowTransitionService:
     def resume_blocked_node(self, node_run_id: str) -> NodeRun:
         return self._node_to(node_run_id, WorkflowStatus.RUNNING)
 
-    def _node_terminal(self, node_run_id: str, target: WorkflowStatus) -> NodeRun:
-        if target is WorkflowStatus.COMPLETED:
-            return self._complete_node_settling_segment(node_run_id)
-        return self._node_to(node_run_id, target, terminal=True)
-
-    def _complete_node_settling_segment(self, node_run_id: str) -> NodeRun:
+    def complete_node(self, node_run_id: str, *, preserve_terminal: bool = False) -> NodeRun:
         """Complete the node and settle its active segment in one transaction.
 
         No other code path closes a segment as ``completed``: without this
@@ -157,7 +188,9 @@ class WorkflowTransitionService:
             current = txn.workflows.get_node(self.workspace_id, node_run_id)
             if current is None:
                 raise ValueError("Workflow NodeRun is missing")
-            if current.status is WorkflowStatus.COMPLETED:
+            if current.status is WorkflowStatus.COMPLETED or (
+                preserve_terminal and current.status.terminal
+            ):
                 return current, False
             updated = txn.workflows.save_node(
                 current.model_copy(
@@ -177,6 +210,7 @@ class WorkflowTransitionService:
                     status="completed",
                     expected_row_version=segment.row_version,
                 )
+            self._expire_node_steers_in_txn(txn, updated)
             return updated, True
 
         updated, changed = self.journal.transact(work)
@@ -189,17 +223,93 @@ class WorkflowTransitionService:
     def _node_to(
         self, node_run_id: str, target: WorkflowStatus, *, terminal: bool = False
     ) -> NodeRun:
-        current = self._require_node(node_run_id)
-        if current.status is target:
-            return current
-        update = {"status": target, "row_version": current.row_version + 1}
-        if terminal:
-            update["completed_at"] = self.clock()
-        updated = self.journal.workflows.save_node(
-            current.model_copy(update=update), expected_row_version=current.row_version
-        )
-        self._emit_node(updated)
+        def work(txn) -> tuple[NodeRun, bool]:
+            current = txn.workflows.get_node(self.workspace_id, node_run_id)
+            if current is None:
+                raise ValueError("Workflow NodeRun is missing")
+            if current.status is target:
+                return current, False
+            update = {"status": target, "row_version": current.row_version + 1}
+            if terminal:
+                update["completed_at"] = self.clock()
+            updated = txn.workflows.save_node(
+                current.model_copy(update=update), expected_row_version=current.row_version
+            )
+            if terminal:
+                segment = txn.workflows.current_segment(node_run_id)
+                if segment is not None:
+                    reason = None
+                    status = target.value
+                    if target is WorkflowStatus.FAILED and segment.agent_run_id:
+                        metrics = txn.get_agent_run_terminal_metrics(
+                            self.workspace_id, segment.agent_run_id
+                        )
+                        if (
+                            metrics is not None
+                            and metrics.finish_reason == "error"
+                            and metrics.stop_code in RECOVERABLE_STOP_CODES
+                        ):
+                            status, reason = "interrupted", "provider_failure"
+                    txn.workflows.close_segment(
+                        self.workspace_id,
+                        segment.segment_id,
+                        status=status,
+                        pause_reason=reason,
+                        expected_row_version=segment.row_version,
+                    )
+                self._expire_node_steers_in_txn(txn, updated)
+            return updated, True
+
+        updated, changed = self.journal.transact(work)
+        if changed:
+            self._emit_node(updated)
         return updated
+
+    def _expire_node_steers_in_txn(self, txn, node: NodeRun) -> None:
+        session_id = node.conversation_session_id
+        if not session_id:
+            return
+        run = txn.workflows.get_run(self.workspace_id, node.workflow_run_id)
+        graph_revision_id = run.workflow_revision_id if run is not None else None
+        expired = txn.expire_node_steers(
+            self.workspace_id,
+            session_id,
+            workflow_run_id=node.workflow_run_id,
+            node_run_id=node.node_run_id,
+            graph_revision_id=graph_revision_id,
+        )
+        if not expired:
+            return
+        root_session_id = None
+        if run is not None:
+            root_session_id = run.origin_session_id
+            if root_session_id is None:
+                root_task = txn.get_task_run(self.workspace_id, run.root_task_run_id)
+                root_session_id = root_task.session_id if root_task is not None else None
+        segments = txn.workflows.segments_for_node(self.workspace_id, node.node_run_id)
+        latest_agent_run_id = (
+            segments[-1].agent_run_id
+            if segments and segments[-1].agent_run_id is not None
+            else node.agent_run_id
+        )
+        identity = {
+            "workflow_run_id": node.workflow_run_id,
+            "node_run_id": node.node_run_id,
+            "node_id": node.node_id,
+            "session_id": session_id,
+            "root_session_id": root_session_id or session_id,
+            "agent_run_id": latest_agent_run_id,
+        }
+        txn.after_commit(lambda: self._notify_steer_expired(identity, session_id, expired))
+
+    def _notify_steer_expired(self, identity: dict, session_id: str, count: int) -> None:
+        observer = self.activity_observer
+        if observer is None or not hasattr(observer, "steer_expired"):
+            return
+        try:
+            observer.steer_expired(identity, session_id, count)
+        except Exception:
+            return
 
     def _require_node(self, node_run_id: str) -> NodeRun:
         current = self.journal.workflows.get_node(self.workspace_id, node_run_id)
@@ -284,45 +394,37 @@ class WorkflowTransitionService:
         """Record the durable pause fact; a running run starts draining.
 
         A user pause also durably accepts one ``PauseIntentFact`` cycle in the
-        same transaction, keyed by ``command_id`` when the caller has one.
+        same transaction, keyed by the command ID.
         Internal boundaries pass ``reason="node_boundary"`` and never wake
         drivers. The blocked form records only the fact and leaves unknown
         evidence untouched; a pending user-cancel intent owns its blocked run
         instead.
         """
 
+        command_id = command_id or f"cmd_{uuid4().hex}"
+        request = PauseIntentRequest(
+            command_id=command_id,
+            owner="workflow_run",
+            owner_id=workflow_run_id,
+            reason=reason,
+        )
+
         def work(txn) -> WorkflowRun:
             current = txn.workflows.get_run(self.workspace_id, workflow_run_id)
             if current is None:
                 raise ValueError("WorkflowRun is missing")
-            if current.pause_requested:
-                if current.status is not WorkflowStatus.DRAINING:
-                    return current
-                nodes = txn.workflows.list_nodes(self.workspace_id, workflow_run_id)
-                if any(
-                    node.status in (WorkflowStatus.RUNNING, WorkflowStatus.BLOCKED)
-                    for node in nodes
-                ):
-                    return current
-                update = {
-                    "status": WorkflowStatus.PAUSED,
-                    "row_version": current.row_version + 1,
-                }
-                return txn.workflows.save_run(
-                    current.model_copy(update=update), expected_row_version=current.row_version
-                )
-            if current.status.terminal:
-                raise ApplicationError(
-                    ApplicationErrorCode.INVALID, "a terminal Workflow cannot be paused"
-                )
-            if (
-                current.status is WorkflowStatus.BLOCKED
-                and current.pending_terminal_intent == "user_cancel"
-            ):
+            repo = txn.workflows.execution_pause
+            if repo.find_pause_point_by_command(self.workspace_id, request) is not None:
+                return current
+            if current.pending_terminal_intent:
                 raise ApplicationError(
                     ApplicationErrorCode.INVALID,
                     "a Workflow with a pending user cancellation cannot be paused",
                 )
+            if current.pause_requested:
+                return current
+            if unavailable := workflow_run_action_reason(current, "pause"):
+                raise ApplicationError(ApplicationErrorCode.INVALID, unavailable)
             update: dict = {"pause_requested": True, "row_version": current.row_version + 1}
             if current.status is WorkflowStatus.RUNNING:
                 nodes = txn.workflows.list_nodes(self.workspace_id, workflow_run_id)
@@ -341,42 +443,13 @@ class WorkflowTransitionService:
             updated = txn.workflows.save_run(
                 current.model_copy(update=update), expected_row_version=current.row_version
             )
-            if command_id is not None:
-                from morrow.core.contracts import PauseIntentFact
-                from morrow.core.execution_pause import PauseIntentRequest, WorkflowPausePoint
-
-                request = PauseIntentRequest(
-                    command_id=command_id,
-                    owner="workflow_run",
-                    owner_id=workflow_run_id,
-                    reason=reason,
-                )
-                existing = txn.workflows.execution_pause.find_pause_point_by_command(
-                    self.workspace_id, request
-                )
-                if existing is None:
-                    generation = txn.workflows.execution_pause.next_control_generation(
-                        self.workspace_id, owner="workflow_run", owner_id=workflow_run_id
-                    )
-                    now = self.clock()
-                    txn.workflows.execution_pause.insert_pause_point(
-                        WorkflowPausePoint(
-                            pause_point_id=f"pause_{workflow_run_id}_{generation}",
-                            workspace_id=self.workspace_id,
-                            fact=PauseIntentFact(
-                                control_generation=generation,
-                                command_id=command_id,
-                                owner="workflow_run",
-                                owner_id=workflow_run_id,
-                                reason=reason,
-                                lifecycle="requested",
-                                requested_at=now,
-                            ),
-                            node_run_id=None,
-                            created_at=now,
-                            updated_at=now,
-                        )
-                    )
+            self.pause_service.insert_workflow_pause_point(
+                txn,
+                workflow_run_id=workflow_run_id,
+                command_id=command_id,
+                reason=reason,
+                suspended=updated.status is WorkflowStatus.PAUSED,
+            )
             return updated
 
         before = self._require_run(workflow_run_id)
@@ -384,7 +457,7 @@ class WorkflowTransitionService:
         if updated.row_version != before.row_version:
             self._emit_run(updated)
             if reason in {"user_interrupt", "provider_failure", "process_interrupt"}:
-                self._wake_drivers(workflow_run_id)
+                self.journal.after_commit(lambda: self._wake_drivers(workflow_run_id))
         return updated
 
     def _wake_drivers(self, workflow_run_id: str) -> None:
@@ -399,6 +472,145 @@ class WorkflowTransitionService:
             # the driver's next control check stay authoritative.
             return
 
+    def _check_blocked_steering(self, txn, run, discard):
+        # Parallel siblings share a pause point. Inspect each parked segment's
+        # own terminal so an unrelated user pause never discards instructions.
+        blocked = []
+        for node in txn.workflows.list_nodes(self.workspace_id, run.workflow_run_id):
+            session_id = node.conversation_session_id
+            if not session_id or node.status is not WorkflowStatus.RUNNING:
+                continue
+            pending = txn.pending_node_steers(
+                self.workspace_id,
+                session_id,
+                workflow_run_id=run.workflow_run_id,
+                node_run_id=node.node_run_id,
+                graph_revision_id=run.workflow_revision_id,
+            )
+            if not pending:
+                continue
+            segment = self._parked_segment(txn, node)
+            if (
+                segment
+                and segment.turn_id
+                and txn.turn_stopped_for_budget(self.workspace_id, session_id, segment.turn_id)
+            ):
+                blocked.append((node, len(pending)))
+        if not blocked:
+            if discard:
+                raise ApplicationError(ApplicationErrorCode.STALE, "超限纠偏已变化，请刷新")
+            return
+        count = sum(n for _, n in blocked)
+        if not discard:
+            raise ApplicationError(
+                ApplicationErrorCode.CONFLICT,
+                f"上下文预算不足，仍有 {count} 条待处理纠偏。请确认是否撤回超限节点的纠偏后继续。",
+                details={"blocked_steering_count": count},
+            )
+        for node, _ in blocked:
+            self._expire_node_steers_in_txn(txn, node)
+
+    def request_resume(
+        self,
+        workflow_run_id: str,
+        *,
+        command_id: str,
+        text: str | None = None,
+        discard_blocked_steering: bool = False,
+    ) -> WorkflowRun:
+        from morrow.application.execution_pause import store_continuation_input_in_txn
+
+        def work(txn):
+            current = self._require_run(workflow_run_id)
+            if discard_blocked_steering and current.status is not WorkflowStatus.PAUSED:
+                raise ApplicationError(ApplicationErrorCode.STALE, "工作流未处于暂停状态")
+            if not current.pause_requested and not current.pending_terminal_intent:
+                if not current.status.terminal:
+                    if text:
+                        raise ApplicationError(
+                            ApplicationErrorCode.INVALID,
+                            "No paused Workflow segment can receive continuation text",
+                        )
+                    return current
+            if current.status is not WorkflowStatus.BLOCKED or current.pending_terminal_intent:
+                if unavailable := workflow_run_action_reason(current, "resume"):
+                    raise ApplicationError(ApplicationErrorCode.INVALID, unavailable)
+            if self.access_guard is not None:
+                revision = txn.workflows.get_revision(
+                    self.workspace_id, current.workflow_revision_id
+                )
+                if revision is None:
+                    raise ApplicationError(
+                        ApplicationErrorCode.NEEDS_RECOVERY, "Workflow revision missing"
+                    )
+                pending = {
+                    n.node_id
+                    for n in txn.workflows.list_nodes(self.workspace_id, workflow_run_id)
+                    if n.status
+                    in {WorkflowStatus.QUEUED, WorkflowStatus.RUNNING, WorkflowStatus.BLOCKED}
+                }
+                self.access_guard(current, tuple(n for n in revision.nodes if n.node_id in pending))
+            draining = current.status is WorkflowStatus.DRAINING
+            repo = txn.workflows.execution_pause
+            previous = repo.latest_pause_point(
+                self.workspace_id, owner="workflow_run", owner_id=workflow_run_id
+            )
+            if draining and previous and previous.continuation_command_id == command_id:
+                return current
+            parked = not draining and any(
+                self._parked_segment(txn, node) is not None
+                for node in txn.workflows.list_nodes(self.workspace_id, workflow_run_id)
+            )
+            if (
+                text
+                and not draining
+                and (not parked or previous is None or previous.fact.lifecycle != "suspended")
+            ):
+                raise ApplicationError(
+                    ApplicationErrorCode.INVALID,
+                    "No paused Workflow segment can receive continuation text",
+                )
+            if parked or discard_blocked_steering:
+                self._check_blocked_steering(txn, current, discard_blocked_steering)
+            point = store_continuation_input_in_txn(
+                txn,
+                workspace_id=self.workspace_id,
+                workflow_run_id=workflow_run_id,
+                command_id=command_id,
+                text=text,
+                clock=self.clock,
+                defer_until_drained=draining,
+            )
+            if not draining:
+                self.dismiss_replan_on_resume(txn, workflow_run_id, command_id)
+                if point and point.fact.lifecycle == "suspended" and not parked:
+                    self.pause_service.settle_workflow_pause(txn, point, None, resumed=True)
+                return self.resume_run(workflow_run_id)
+            # The old driver owns the run until its segments settle. The
+            # pause-point write is the durable acknowledgement of this request.
+            self._emit_run(current)
+            return current
+
+        return self.journal.transact(work)
+
+    def dismiss_replan_on_resume(self, txn, workflow_run_id: str, command_id: str) -> None:
+        pending = txn.workflows.list_replan_signals(
+            self.workspace_id, workflow_run_id, pending_only=True
+        )
+        if pending:
+            txn.workflows.dispose_replan_signals(
+                self.workspace_id,
+                workflow_run_id,
+                tuple(signal.signal_id for signal in pending),
+                disposition=ReplanSignalDisposition(
+                    status="dismissed",
+                    reason="resumed_without_replan",
+                    decided_by="user",
+                    command_id=command_id,
+                    decided_at=self.clock(),
+                ),
+            )
+
     def resume_run(self, workflow_run_id: str) -> WorkflowRun:
         """Atomically clear the pause fact; a paused/draining run runs again.
 
@@ -407,6 +619,10 @@ class WorkflowTransitionService:
         """
 
         current = self._require_run(workflow_run_id)
+        if current.pending_terminal_intent:
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID, "Workflow cancellation is already pending"
+            )
         if not current.pause_requested:
             return current
         if current.status.terminal:
@@ -427,6 +643,14 @@ class WorkflowTransitionService:
         self._emit_run(updated)
         return updated
 
+    def _parked_segment(self, txn, node):
+        if node.status is not WorkflowStatus.RUNNING:
+            return None
+        segments = txn.workflows.segments_for_node(self.workspace_id, node.node_run_id)
+        if segments and segments[-1].status == "interrupted":
+            return segments[-1]
+        return None
+
     def complete_drain(self, workflow_run_id: str) -> WorkflowRun:
         """A draining run with no Active nodes becomes paused.
 
@@ -436,25 +660,51 @@ class WorkflowTransitionService:
         segment still does.
         """
 
-        current = self._require_run(workflow_run_id)
-        if current.status is not WorkflowStatus.DRAINING:
-            return current
-        nodes = self.journal.workflows.list_nodes(self.workspace_id, workflow_run_id)
-        for node in nodes:
-            if node.status not in (WorkflowStatus.RUNNING, WorkflowStatus.BLOCKED):
-                continue
-            if node.status is WorkflowStatus.BLOCKED:
+        def work(txn):
+            current = self._require_run(workflow_run_id)
+            if current.status is not WorkflowStatus.DRAINING or current.pending_terminal_intent:
                 return current
-            segments = self.journal.workflows.segments_for_node(self.workspace_id, node.node_run_id)
-            latest = segments[-1] if segments else None
-            if latest is None or latest.status == "active":
-                return current
-        updated = current.model_copy(
-            update={"status": WorkflowStatus.PAUSED, "row_version": current.row_version + 1}
-        )
-        updated = self.journal.workflows.save_run(updated, expected_row_version=current.row_version)
-        self._emit_run(updated)
-        return updated
+            interrupted = []
+            for node in txn.workflows.list_nodes(self.workspace_id, workflow_run_id):
+                if node.status is WorkflowStatus.BLOCKED:
+                    return current
+                if node.status is not WorkflowStatus.RUNNING:
+                    continue
+                segments = txn.workflows.segments_for_node(self.workspace_id, node.node_run_id)
+                latest = segments[-1] if segments else None
+                if latest is None or latest.status == "active":
+                    return current
+                if latest.status == "interrupted":
+                    interrupted.append(latest)
+            repo = txn.workflows.execution_pause
+            point = repo.latest_pause_point(
+                self.workspace_id, owner="workflow_run", owner_id=workflow_run_id
+            )
+            open_point = point and point.fact.lifecycle in {"requested", "quiescing", "suspended"}
+            resume = bool(
+                open_point and point.continuation_command_id and not point.cancel_command_id
+            )
+            if resume:
+                self.dismiss_replan_on_resume(txn, workflow_run_id, point.continuation_command_id)
+            if open_point:
+                self.pause_service.settle_workflow_pause(
+                    txn,
+                    point,
+                    interrupted[0] if interrupted else None,
+                    resumed=resume and not interrupted,
+                )
+            update = {
+                "status": WorkflowStatus.RUNNING if resume else WorkflowStatus.PAUSED,
+                "pause_requested": not resume,
+                "row_version": current.row_version + 1,
+            }
+            updated = txn.workflows.save_run(
+                current.model_copy(update=update), expected_row_version=current.row_version
+            )
+            self._emit_run(updated)
+            return updated
+
+        return self.journal.transact(work)
 
     def resume_blocked_run_to_draining(self, workflow_run_id: str) -> WorkflowRun:
         """Recovery resolve-success on a paused blocked run drains instead of running."""
@@ -469,21 +719,37 @@ class WorkflowTransitionService:
         self._emit_run(updated)
         return updated
 
-    def set_pending_user_cancel(self, workflow_run_id: str) -> WorkflowRun:
-        """Record the one narrow pending terminal intent; it can never be cleared."""
+    def set_pending_user_cancel(
+        self, workflow_run_id: str, *, command_id: str | None = None
+    ) -> WorkflowRun:
+        """Record a terminal intent and the cancel fact of any open pause cycle."""
 
-        current = self._require_run(workflow_run_id)
-        if current.pending_terminal_intent == "user_cancel":
-            return current
-        updated = current.model_copy(
-            update={
-                "pending_terminal_intent": "user_cancel",
-                "row_version": current.row_version + 1,
-            }
-        )
-        updated = self.journal.workflows.save_run(updated, expected_row_version=current.row_version)
-        self._emit_run(updated)
-        return updated
+        def work(txn):
+            current = self._require_run(workflow_run_id)
+            if current.pending_terminal_intent == "user_cancel" and not current.status.terminal:
+                return current
+            if unavailable := workflow_run_action_reason(current, "cancel"):
+                raise ApplicationError(ApplicationErrorCode.INVALID, unavailable)
+            point = txn.workflows.execution_pause.latest_pause_point(
+                self.workspace_id, owner="workflow_run", owner_id=workflow_run_id
+            )
+            if point and current.pause_requested and point.fact.lifecycle != "resumed":
+                self.pause_service.record_cancel(
+                    workflow_run_id=workflow_run_id,
+                    control_generation=point.fact.control_generation,
+                    cancel_command_id=command_id or f"cmd_{uuid4().hex}",
+                )
+            updated = current.model_copy(
+                update={
+                    "pending_terminal_intent": "user_cancel",
+                    "row_version": current.row_version + 1,
+                }
+            )
+            updated = txn.workflows.save_run(updated, expected_row_version=current.row_version)
+            self._emit_run(updated)
+            return updated
+
+        return self.journal.transact(work)
 
     def _run_terminal(self, workflow_run_id: str, target: WorkflowStatus) -> WorkflowRun:
         current = self._require_run(workflow_run_id)

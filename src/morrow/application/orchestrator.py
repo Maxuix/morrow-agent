@@ -6,7 +6,7 @@ import inspect
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from morrow.application.agent_runs.preparation import AgentRunPreparationError
+from morrow.application.agent_runs.preparation import AgentRunPreparationError, prepare_owned
 from morrow.application.context import ContextBudgetError
 from morrow.core.application import ApplicationError
 from morrow.core.domain import SessionLifecycle, session_can_start_work
@@ -53,6 +53,7 @@ class SessionOrchestrator:
         self.preparation = preparation
         self.runtime_control = runtime_control
         self._run_active = False
+        self._manual_compaction = False
         self.prepare_options = None
         self.execution_lock = None
         self.pre_admission_check = None
@@ -62,7 +63,7 @@ class SessionOrchestrator:
 
     @property
     def run_active(self) -> bool:
-        return self._run_active
+        return self._run_active or self._manual_compaction
 
     async def steer(self, text: str) -> RuntimeControlEntry:
         if not self._run_active or self.runtime_control is None:
@@ -72,7 +73,7 @@ class SessionOrchestrator:
             )
         return self.runtime_control.enqueue_steering(self.session.session_id, text)
 
-    async def follow_up(self, text: str):
+    async def follow_up(self, text: str, *, require_active: bool = False):
         if self._run_active:
             if self.runtime_control is None:
                 raise RuntimeControlError(
@@ -80,9 +81,16 @@ class SessionOrchestrator:
                     "follow-up queue is unavailable",
                 )
             return self.runtime_control.enqueue_follow_up(self.session.session_id, text)
+        if require_active:
+            raise RuntimeControlError(
+                RuntimeControlErrorCode.IDLE,
+                "follow-up requires an active foreground run",
+            )
         return await self.dispatch(text)
 
     def reset_session(self) -> None:
+        if self.run_active or self.session.compaction_in_progress:
+            raise RuntimeError("运行或压缩期间不能重置会话")
         if self.id_source is None:
             raise RuntimeError("session ID source is unavailable")
         new_id = self.id_source.new_id("ses")
@@ -96,7 +104,10 @@ class SessionOrchestrator:
         self, text: str, *, client_message_id: str | None = None, interpret_commands: bool = True
     ):
         """Yield model events as they arrive, then a terminal dispatch result."""
-        if interpret_commands and text.startswith("/"):
+        if self._manual_compaction or self.session.compaction_in_progress:
+            yield DispatchResult(lines=["上下文压缩正在进行中，请稍后重试。"], degraded=True)
+            return
+        if interpret_commands and text.lstrip().startswith("/"):
             result = self.command_service.execute(text)
             if result.action == "compact":
                 instructions = result.value if isinstance(result.value, str) else ""
@@ -104,8 +115,28 @@ class SessionOrchestrator:
                     compact_idle = getattr(self.runtime, "compact_idle", None)
                     if not callable(compact_idle):
                         raise ContextBudgetError("上下文压缩接口不可用")
-                    compacted = await compact_idle(self.session, instructions=instructions)
-                except ContextBudgetError:
+                    if self._run_active:
+                        raise ContextBudgetError("当前运行尚未结束")
+                    self._manual_compaction = True
+                    try:
+                        if self.preparation is None:
+                            compacted = await compact_idle(self.session, instructions=instructions)
+                        else:
+                            prepared = await prepare_owned(
+                                self.preparation.prepare_new,
+                                preparation=self.preparation,
+                                summary_only=True,
+                            )
+                            try:
+                                compacted = await compact_idle(
+                                    self.session, instructions=instructions, prepared=prepared
+                                )
+                            finally:
+                                if prepared.owns_provider:
+                                    await prepared.aclose()
+                    finally:
+                        self._manual_compaction = False
+                except (ContextBudgetError, AgentRunPreparationError, ValueError, ApplicationError):
                     result = type(result)(
                         ["当前无法安全执行上下文压缩，请先确保 Session 空闲且上下文可用。"],
                         action="compact",
@@ -239,17 +270,22 @@ class SessionOrchestrator:
                                     rehydrate_options["computer_request"] = options[
                                         "computer_request"
                                     ]
-                                prepared = self.preparation.rehydrate(
+                                prepared = await prepare_owned(
+                                    self.preparation.rehydrate,
                                     resume_snapshot,
+                                    preparation=self.preparation,
                                     agent_run_id=prepared_agent_run_id,
                                     **rehydrate_options,
                                 )
                             elif "agent_run_id" in inspect.signature(prepare_new).parameters:
-                                prepared = prepare_new(
-                                    agent_run_id=prepared_agent_run_id, **options
+                                prepared = await prepare_owned(
+                                    prepare_new,
+                                    preparation=self.preparation,
+                                    agent_run_id=prepared_agent_run_id,
+                                    **options,
                                 )
                             else:
-                                prepared = prepare_new(**options)
+                                prepared = await prepare_owned(prepare_new, **options)
                         except (ApplicationError, AgentRunPreparationError, ValueError) as exc:
                             startup_error = _preparation_error(exc)
             async for event in self.runtime.run_turn(
@@ -281,11 +317,21 @@ class SessionOrchestrator:
                     if inspect.isawaitable(result):
                         await result
 
-    async def dispatch(self, text: str, *, client_message_id: str | None = None) -> DispatchResult:
+    async def dispatch(
+        self,
+        text: str,
+        *,
+        client_message_id: str | None = None,
+        interpret_commands: bool = True,
+    ) -> DispatchResult:
         """Collect one streaming dispatch for non-streaming callers."""
         events: list[AgentEvent] = []
         result = DispatchResult()
-        async for item in self.stream(text, client_message_id=client_message_id):
+        async for item in self.stream(
+            text,
+            client_message_id=client_message_id,
+            interpret_commands=interpret_commands,
+        ):
             if isinstance(item, AgentEvent):
                 events.append(item)
             else:
@@ -298,7 +344,7 @@ class SessionOrchestrator:
 
         if not session_can_start_work(self.session.lifecycle, self.session.health):
             raise RuntimeError("only an active healthy Session can resume a Turn")
-        if self._run_active:
+        if self.run_active or self.session.compaction_in_progress:
             raise RuntimeError("a foreground AgentRun is already active")
         self._run_active = True
         terminal_reason: FinishReason | None = None
@@ -313,9 +359,14 @@ class SessionOrchestrator:
                         rehydrate = self.preparation.rehydrate
                         agent_run_id = self.session.durable_runtime.current_agent_run_id
                         if "agent_run_id" in inspect.signature(rehydrate).parameters:
-                            prepared = rehydrate(snapshot, agent_run_id=agent_run_id)
+                            prepared = await prepare_owned(
+                                rehydrate,
+                                snapshot,
+                                preparation=self.preparation,
+                                agent_run_id=agent_run_id,
+                            )
                         else:
-                            prepared = rehydrate(snapshot)
+                            prepared = await prepare_owned(rehydrate, snapshot)
                     except (ApplicationError, AgentRunPreparationError, ValueError) as exc:
                         startup_error = _preparation_error(exc)
             async for event in self.runtime.loop.run_task(

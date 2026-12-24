@@ -1,4 +1,4 @@
-import type { WorkflowStatus } from '../api/types'
+import type { NodeDisplayStatus } from '../views/lib/graph'
 import { displayStatusLabel, statusDotClass } from '../views/lib/labels'
 
 /**
@@ -8,9 +8,11 @@ import { displayStatusLabel, statusDotClass } from '../views/lib/labels'
  */
 export function StatusDot({
   status,
+  label,
   className = '',
 }: {
-  status: WorkflowStatus | 'planned'
+  status: NodeDisplayStatus
+  label?: string
   className?: string
 }) {
   return (
@@ -19,7 +21,7 @@ export function StatusDot({
         aria-hidden="true"
         className={`inline-block size-2.5 shrink-0 rounded-full ${statusDotClass(status)}`}
       />
-      <span>{displayStatusLabel(status)}</span>
+      <span>{label ?? displayStatusLabel(status)}</span>
     </span>
   )
 }

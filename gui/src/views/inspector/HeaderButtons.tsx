@@ -1,6 +1,5 @@
 import { useMemo, useSyncExternalStore, type RefObject } from 'react'
 import type { InspectorStore } from '../../state/inspector'
-import type { InspectorLayout } from './layout'
 import { IconPanelRight } from './meta'
 import { inspectorShortcutHint } from './shortcut'
 
@@ -12,7 +11,6 @@ import { inspectorShortcutHint } from './shortcut'
 export function InspectorHeaderButtons({ store, toggleRef }: {
   store: InspectorStore
   toggleRef?: RefObject<HTMLButtonElement | null>
-  layout?: InspectorLayout | null
 }) {
   const state = useSyncExternalStore(store.subscribe, store.getState)
   const hint = useMemo(() => inspectorShortcutHint(), [])

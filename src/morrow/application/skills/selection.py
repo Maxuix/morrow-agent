@@ -82,9 +82,15 @@ class SkillSelectionService:
         explicit_skill_ids: Iterable[str] = (),
         exact_version_ids: tuple[str, ...] | None = None,
         available_tools: Iterable[str] | None = None,
+        available_mcp_servers: Iterable[str] | None = None,
         now: datetime | None = None,
     ) -> SkillSelectionPlan:
         workspace_id = workspace_id if workspace_id is not None else self.workspace_id
+        servers = (
+            self.available_mcp_servers
+            if available_mcp_servers is None
+            else frozenset(available_mcp_servers)
+        )
         explicit = set(_EXPLICIT_SKILL_PATTERN.findall(user_input))
         explicit.update(str(item).strip() for item in explicit_skill_ids if str(item).strip())
         omissions: list[SkillOmission] = []
@@ -159,7 +165,7 @@ class SkillSelectionService:
                         update={"pinned_version_id": matches[0].version_id}
                     )
                     resolved = self._resolve(
-                        binding, entry, scope_id, available_tools=available_tools
+                        binding, entry, scope_id, servers=servers, available_tools=available_tools
                     )
                     if isinstance(resolved, SkillOmission):
                         omissions.append(resolved)
@@ -176,7 +182,9 @@ class SkillSelectionService:
                         continue
                     description_candidates.append((score, binding, entry))
                     continue
-                resolved = self._resolve(binding, entry, scope_id, available_tools=available_tools)
+                resolved = self._resolve(
+                    binding, entry, scope_id, servers=servers, available_tools=available_tools
+                )
                 if isinstance(resolved, SkillOmission):
                     omissions.append(resolved)
                 else:
@@ -191,7 +199,7 @@ class SkillSelectionService:
         )
         for _, binding, entry in description_candidates[: self.max_description_matches]:
             resolved = self._resolve(
-                binding, entry, binding.scope_id, available_tools=available_tools
+                binding, entry, binding.scope_id, servers=servers, available_tools=available_tools
             )
             if isinstance(resolved, SkillOmission):
                 omissions.append(resolved)
@@ -310,7 +318,9 @@ class SkillSelectionService:
             return
         views = {}
         for selection in selected:
-            view = views.setdefault(selection.scope_id, self.catalog.scan_scope(selection.scope_id))
+            view = views.get(selection.scope_id)
+            if view is None:
+                view = views[selection.scope_id] = self.catalog.scan_scope(selection.scope_id)
             entry = view.entry(selection.skill_id, scope_id=selection.scope_id)
             if entry is None:
                 raise SkillSelectionError("selected Skill is unavailable")
@@ -330,6 +340,7 @@ class SkillSelectionService:
         scope_id: str | None,
         *,
         available_tools: Iterable[str] | None = None,
+        servers: frozenset[str] | None,
     ) -> tuple[SkillBinding, SkillCatalogEntry, SkillVersion] | SkillOmission:
         if entry.definition.availability is not SkillAvailability.AVAILABLE:
             return self._omission(binding, f"catalog_{entry.definition.availability.value}")
@@ -375,11 +386,9 @@ class SkillSelectionService:
             missing.extend(
                 f"tool:{item}" for item in manifest.required_tools if item not in effective_tools
             )
-        if self.available_mcp_servers is not None:
+        if servers is not None:
             missing.extend(
-                f"mcp:{item}"
-                for item in manifest.required_mcp_servers
-                if item not in self.available_mcp_servers
+                f"mcp:{item}" for item in manifest.required_mcp_servers if item not in servers
             )
         if self.available_capabilities is not None:
             missing.extend(

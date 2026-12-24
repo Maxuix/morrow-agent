@@ -10,6 +10,7 @@ import type {
 import { LeaveGuardDialog, useLeaveGuard, useLeavePrompt } from '../management/LeaveGuard'
 import { AgentInspector } from '../AgentInspector'
 import { AgentPresetsPanel } from '../AgentPresetsPanel'
+import { formatAgentPresetDisplay } from '../lib/presets'
 
 const EMPTY_CATALOGS = {
   providers: [] as ProviderCatalogWire[],
@@ -41,11 +42,21 @@ export function AgentSettingsSection({
   const [definitions, setDefinitions] = useState<AgentDefinitionViewWire[]>([])
   const [catalogs, setCatalogs] = useState(EMPTY_CATALOGS)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [pendingSwitchId, setPendingSwitchId] = useState<string | null>(null)
   const [inspectorDirty, setInspectorDirty] = useState(false)
   const [presetsDirty, setPresetsDirty] = useState(false)
   const [message, setMessage] = useState('')
   const dirty = inspectorDirty || presetsDirty
   const { open: guardOpen, confirmLeave, settle } = useLeavePrompt()
+
+  const requestSelect = (nextId: string | null) => {
+    if (nextId === selectedId) return
+    if (inspectorDirty && nextId !== null) {
+      setPendingSwitchId(nextId)
+      return
+    }
+    setSelectedId(nextId)
+  }
 
   const load = useCallback(async (preferredId?: string) => {
     const [nextDefinitions, nextCatalogs] = await Promise.all([
@@ -78,11 +89,8 @@ export function AgentSettingsSection({
     <section className="settings-page" aria-label="Agent 预设">
       <div className="settings-content">
         <header className="settings-heading">
-          <span className="settings-eyebrow">设置 / Agent 预设</span>
           <h2>Agent 预设与定义</h2>
-          <p role="status">
-            {workspaceName}
-          </p>
+          <p>配置内置预设偏好、创建自定义 Agent，并管理完整定义发布与生命周期。</p>
         </header>
         {message && <p role="alert" className="text-failed">{message}</p>}
         <AgentPresetsPanel
@@ -91,25 +99,42 @@ export function AgentSettingsSection({
           connection={connection}
           workspaceName={workspaceName}
           onDirtyChange={setPresetsDirty}
-          onOpenDefinition={id => setSelectedId(id)}
+          onOpenDefinition={id => requestSelect(id)}
         />
         <div className="settings-section-heading">
           <h3>Agent 定义</h3>
-          <span>发布、启停与撤销走原定义命令</span>
+          <span>先选择查看只读详情，再按需进入编辑、发布或启用</span>
         </div>
         <label>当前定义
           <select
             className="editor-input"
             aria-label="当前 Agent 定义"
             value={selectedId ?? ''}
-            onChange={event => setSelectedId(event.target.value || null)}
+            onChange={event => requestSelect(event.target.value || null)}
           >
             {definitions.length === 0 && <option value="">暂无定义</option>}
-            {definitions.map(item => (
-              <option key={item.definition_id} value={item.definition_id}>
-                {item.source?.name ?? item.definition_id}
-              </option>
-            ))}
+            {definitions.map(item => {
+              const label = item.origin === 'builtin'
+                ? formatAgentPresetDisplay({
+                    definition_id: item.definition_id,
+                    name: item.source?.name ?? item.definition_id,
+                    description: item.source?.description ?? '',
+                  }).title
+                : (item.source?.name ?? item.definition_id)
+              const access = item.source?.access_mode_ceiling === 'read' ? '只读' : '可写'
+              const available = item.origin === 'builtin'
+                ? '内置'
+                : item.revoked
+                  ? '已撤销'
+                  : item.head?.enabled && item.published_version
+                    ? '可用'
+                    : '未启用'
+              return (
+                <option key={item.definition_id} value={item.definition_id}>
+                  {label}（{access} · {available}）
+                </option>
+              )
+            })}
           </select>
         </label>
         <AgentInspector
@@ -125,11 +150,26 @@ export function AgentSettingsSection({
         />
       </div>
       <LeaveGuardDialog
-        open={guardOpen}
+        open={guardOpen || pendingSwitchId !== null}
         title="Agent 编辑尚未保存"
-        description="离开将丢失未保存的定义或自定义表单。已发布版本不受影响。"
-        onDiscard={() => settle(true)}
-        onStay={() => settle(false)}
+        description="切换或离开将丢失未保存的定义或自定义表单。已发布版本不受影响。"
+        onDiscard={() => {
+          if (pendingSwitchId !== null) {
+            const next = pendingSwitchId
+            setPendingSwitchId(null)
+            setInspectorDirty(false)
+            setSelectedId(next)
+            return
+          }
+          settle(true)
+        }}
+        onStay={() => {
+          if (pendingSwitchId !== null) {
+            setPendingSwitchId(null)
+            return
+          }
+          settle(false)
+        }}
       />
     </section>
   )

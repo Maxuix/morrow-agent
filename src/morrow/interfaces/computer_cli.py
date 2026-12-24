@@ -8,16 +8,18 @@ from pathlib import Path
 import typer
 from pydantic import ValidationError
 
-from morrow.application.computer_settings import ComputerUseSettingsService
-from morrow.bootstrap import build_application, build_computer_use_lifecycle
 from morrow.core.application import ApplicationError, ApplicationErrorCode
 from morrow.core.runtime_policy import ComputerUseMode, ComputerUseSettings
+from morrow.interfaces.cli_support import build_cli_application
 from morrow.runtime.policy import resolve_computer_use_settings
 
 computer_app = typer.Typer(help="桌面功能配置与宿主状态；运行授权需独立选择。")
 
 
 def _service(application):
+    from morrow.application.computer_settings import ComputerUseSettingsService
+    from morrow.bootstrap import build_computer_use_lifecycle
+
     return ComputerUseSettingsService(
         application,
         preflight=lambda settings: build_computer_use_lifecycle(application, settings).preflight(),
@@ -56,7 +58,7 @@ def computer_status(
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
     """查看全局配置及当前全局模型；不创建 Driver、运行或授权。"""
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     try:
         _emit(_view(application, _service(application)), as_json=as_json)
     except ApplicationError as exc:
@@ -98,7 +100,7 @@ def computer_configure(
     }
     if not updates:
         raise typer.BadParameter("至少指定一项桌面设置")
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     service = _service(application)
     try:
         config = application.global_store.load().value

@@ -1,6 +1,5 @@
 /*
- * Warm Paper design tokens — authoritative source:
- * docs/decisions/stage-8-gui-design-language.md
+ * Warm Paper design tokens for the current GUI theme.
  *
  * Theme selection: default follows `prefers-color-scheme`; a
  * `data-theme="light" | "dark"` attribute on <html> overrides it.
@@ -27,6 +26,45 @@
   --status-paused: #8a857a;
   --status-queued: #6d6a5f;
 
+  /* Surface and outline colors precomputed from the palette in sRGB. */
+  --border-hover: #b7b4aa;
+  --accent-surface-hover: #fcf7f5;
+  --accent-pressed: #aa5435;
+  --danger-surface-hover: #f9f2f1;
+  --text-hover-strong: rgb(32 31 27 / 0.06);
+  --preference-disabled-surface: #faf9f6;
+  --accent-focus-halo: rgb(193 95 60 / 0.15);
+  --danger-outline: #c99184;
+  --sidebar-surface: #edece8;
+  --text-selected: rgb(32 31 27 / 0.07);
+  --text-hover: rgb(32 31 27 / 0.05);
+  --text-surface-tint: rgb(32 31 27 / 0.04);
+  --warning-outline: rgb(176 138 62 / 0.4);
+  --warning-badge-outline: rgb(176 138 62 / 0.45);
+  --user-message-surface: #efeeea;
+  --interruption-surface: rgb(176 138 62 / 0.08);
+  --accent-marker: rgb(193 95 60 / 0.4);
+  --composer-focus-border: #b1aea4;
+  --drop-outline: rgb(193 95 60 / 0.55);
+  --drop-surface: #fbf4f1;
+  --chip-hover-border: #b7b4aa;
+  --chip-selected-border: #d6a994;
+  --pause-hover-border: #8e8c85;
+  --stop-border: #d6b5a9;
+  --stop-hover-surface: rgb(180 89 74 / 0.09);
+  --send-hover-surface: #41413d;
+  --approval-border: #d0bf9a;
+  --approval-surface: #fcfaf7;
+  --approval-accepted-border: #bdc6b0;
+  --approval-action-border: #d4a28c;
+  --execution-detail-surface: #f1f0ec;
+  --tab-hover-surface: rgb(32 31 27 / 0.08);
+  --accent-selected-surface: rgb(193 95 60 / 0.1);
+  --code-surface: #fdfdfb;
+  --notice-surface: rgb(32 31 27 / 0.03);
+  --provider-add-surface: rgb(255 255 255 / 0.4);
+  --success-subtle-surface: rgb(110 139 94 / 0.09);
+
   /* Font roles (per the decision doc) */
   --font-serif: 'Newsreader Variable', Georgia, 'Times New Roman', serif;
   --font-sans:
@@ -42,7 +80,6 @@
   /* Motion: 120-200ms ease-out, no spring animations */
   --duration-fast: 120ms;
   --duration-base: 160ms;
-  --duration-slow: 200ms;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -64,6 +101,44 @@
     --status-paused: #a8a296;
     --status-queued: #a3a094;
 
+    --border-hover: #64625a;
+    --accent-surface-hover: #2f2925;
+    --accent-pressed: #bf694d;
+    --danger-surface-hover: #342c28;
+    --text-hover-strong: rgb(237 235 228 / 0.06);
+    --preference-disabled-surface: #1c1b18;
+    --accent-focus-halo: rgb(217 119 87 / 0.15);
+    --danger-outline: #936055;
+    --sidebar-surface: #282723;
+    --text-selected: rgb(237 235 228 / 0.07);
+    --text-hover: rgb(237 235 228 / 0.05);
+    --text-surface-tint: rgb(237 235 228 / 0.04);
+    --warning-outline: rgb(205 167 99 / 0.4);
+    --warning-badge-outline: rgb(205 167 99 / 0.45);
+    --user-message-surface: #262421;
+    --interruption-surface: rgb(205 167 99 / 0.08);
+    --accent-marker: rgb(217 119 87 / 0.4);
+    --composer-focus-border: #69675f;
+    --drop-outline: rgb(217 119 87 / 0.55);
+    --drop-surface: #332b26;
+    --chip-hover-border: #64625a;
+    --chip-selected-border: #825443;
+    --pause-hover-border: #8b8983;
+    --stop-border: #6e4f47;
+    --stop-hover-surface: rgb(207 122 107 / 0.09);
+    --send-hover-surface: #cfcdc7;
+    --approval-border: #786747;
+    --approval-surface: #2d2a25;
+    --approval-accepted-border: #59614e;
+    --approval-action-border: #8a5845;
+    --execution-detail-surface: #23221f;
+    --tab-hover-surface: rgb(237 235 228 / 0.08);
+    --accent-selected-surface: rgb(217 119 87 / 0.1);
+    --code-surface: #22211e;
+    --notice-surface: rgb(237 235 228 / 0.03);
+    --provider-add-surface: rgb(38 37 34 / 0.4);
+    --success-subtle-surface: rgb(147 172 127 / 0.09);
+
     --shadow-overlay: 0 8px 24px rgb(0 0 0 / 0.4);
   }
 }
@@ -84,6 +159,44 @@
   --status-blocked: #cda763;
   --status-paused: #a8a296;
   --status-queued: #a3a094;
+
+  --border-hover: #64625a;
+  --accent-surface-hover: #2f2925;
+  --accent-pressed: #bf694d;
+  --danger-surface-hover: #342c28;
+  --text-hover-strong: rgb(237 235 228 / 0.06);
+  --preference-disabled-surface: #1c1b18;
+  --accent-focus-halo: rgb(217 119 87 / 0.15);
+  --danger-outline: #936055;
+  --sidebar-surface: #282723;
+  --text-selected: rgb(237 235 228 / 0.07);
+  --text-hover: rgb(237 235 228 / 0.05);
+  --text-surface-tint: rgb(237 235 228 / 0.04);
+  --warning-outline: rgb(205 167 99 / 0.4);
+  --warning-badge-outline: rgb(205 167 99 / 0.45);
+  --user-message-surface: #262421;
+  --interruption-surface: rgb(205 167 99 / 0.08);
+  --accent-marker: rgb(217 119 87 / 0.4);
+  --composer-focus-border: #69675f;
+  --drop-outline: rgb(217 119 87 / 0.55);
+  --drop-surface: #332b26;
+  --chip-hover-border: #64625a;
+  --chip-selected-border: #825443;
+  --pause-hover-border: #8b8983;
+  --stop-border: #6e4f47;
+  --stop-hover-surface: rgb(207 122 107 / 0.09);
+  --send-hover-surface: #cfcdc7;
+  --approval-border: #786747;
+  --approval-surface: #2d2a25;
+  --approval-accepted-border: #59614e;
+  --approval-action-border: #8a5845;
+  --execution-detail-surface: #23221f;
+  --tab-hover-surface: rgb(237 235 228 / 0.08);
+  --accent-selected-surface: rgb(217 119 87 / 0.1);
+  --code-surface: #22211e;
+  --notice-surface: rgb(237 235 228 / 0.03);
+  --provider-add-surface: rgb(38 37 34 / 0.4);
+  --success-subtle-surface: rgb(147 172 127 / 0.09);
 
   --shadow-overlay: 0 8px 24px rgb(0 0 0 / 0.4);
 }

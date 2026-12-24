@@ -26,7 +26,19 @@ _DANGEROUS_TOOLS = ("bash", "edit", "write", "promote_sandbox_changes")
 # The fixed execution superset "all available" expands to (task 2.7): the
 # declared union is narrowed to task-approved tools at compile/freeze and to
 # provably available tools at admission.
-_ALL_TOOL_NAMES = ("read", "ls", "find", "grep", "edit", "write", "bash", "promote_sandbox_changes")
+_ALL_TOOL_NAMES = (
+    "read",
+    "ls",
+    "find",
+    "grep",
+    "code_symbols",
+    "code_references",
+    "code_related_tests",
+    "edit",
+    "write",
+    "bash",
+    "promote_sandbox_changes",
+)
 
 
 @dataclass(frozen=True)
@@ -69,10 +81,12 @@ def build_quick_save_source(
     *,
     existing: AgentDefinitionSource | None,
     catalog,
+    definition_id: str | None = None,
+    preserve: set[str] | None = None,
 ) -> AgentDefinitionSource:
     """Build the full source from primary fields, preserving stored advanced fields."""
 
-    definition_id = derive_definition_id(fields.name)
+    definition_id = definition_id or derive_definition_id(fields.name)
     if fields.tools == "all":
         names = set(_ALL_TOOL_NAMES) | set(catalog.allowed_tools)
         requirements = tuple(
@@ -96,7 +110,17 @@ def build_quick_save_source(
             else "read"
         )
     payload = {}
-    if existing is not None and existing.definition_id == definition_id:
+    model = fields.model if fields.model is not None else "invoking_active"
+    generation = fields.generation
+    if existing is not None and preserve:
+        if "tools" in preserve:
+            requirements = existing.tool_requirements
+            ceiling = existing.access_mode_ceiling
+        if "model" in preserve:
+            model = existing.model_selection
+        if "generation" in preserve:
+            generation = existing.generation_selection
+    if existing is not None and (existing.definition_id == definition_id or preserve is not None):
         # Lossless preservation: Skills, request limits and derivation provenance
         # are advanced fields the simple editor never clears (D05/T11).
         payload.update(
@@ -113,7 +137,7 @@ def build_quick_save_source(
         role_prompt=fields.prompt,
         tool_requirements=requirements,
         access_mode_ceiling=ceiling,
-        model_selection=fields.model if fields.model is not None else "invoking_active",
-        generation_selection=fields.generation,
+        model_selection=model,
+        generation_selection=generation,
         **payload,
     )

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -16,6 +16,7 @@ from morrow.core.compaction import (
     TokenAccounting,
     TokenAccountingBasis,
 )
+from morrow.core.compaction_evidence import CompactionEvidence
 from morrow.core.context import ContextCheckpoint
 from morrow.core.domain import canonical_json_bytes, refuse_secret_material, sha256_digest
 from morrow.core.image_tokens import (
@@ -148,6 +149,7 @@ class CompactionCandidate:
     accounting: TokenAccounting
     source_digest: str
     prompt_digest: str
+    evidence: CompactionEvidence
     read_files: tuple[str, ...] = ()
     modified_files: tuple[str, ...] = ()
     instructions: str = ""
@@ -187,6 +189,11 @@ class ContextBuilder:
         self.estimate_request_bytes = estimate_request_bytes
         self.estimate_request_chars = estimate_request_chars
         self.estimate_request_tokens = estimate_request_tokens or self._pi_estimate_tokens
+        self.request_token_estimator = (
+            "configured_request_token_estimator"
+            if estimate_request_tokens is not None
+            else "pi_estimator"
+        )
         self.prompt_assembler = prompt_assembler
         self.attachment_resolver = attachment_resolver
         self.tool_visual_hydrator = tool_visual_hydrator
@@ -216,6 +223,73 @@ class ContextBuilder:
                     cause_code="tool_image_unavailable",
                 ) from None
         return tuple(result)
+
+    def prepare_prompt_projection(self, user_input: str):
+        return (
+            self.prompt_assembler.prepare_for_user_input(user_input)
+            if self.prompt_assembler is not None
+            else None
+        )
+
+    def refresh_project_context(self, session, run_id, *, extra_input=""):
+        if self.prompt_assembler is None or self.prompt_assembler.resolver is None:
+            return
+        from morrow.application.project_scope import refresh
+
+        try:
+            refresh(
+                session, self.prompt_assembler, run_id, extra_input=extra_input, origin="explicit"
+            )
+        except ValueError as exc:
+            raise ContextBudgetError(
+                "项目规则或作用范围无法纳入请求上下文",
+                cause_code=getattr(exc, "code", "project_context"),
+            ) from exc
+
+    def preflight_project_tools(
+        self, session, run_id, executor, calls, run_context, result_limit, *, record_access=True
+    ):
+        if session.project_context is None:
+            return {}
+        from morrow.application.project_scope import preflight_batch
+
+        return preflight_batch(
+            session,
+            self.prompt_assembler,
+            run_id,
+            executor,
+            calls,
+            run_context,
+            result_limit,
+            record_access=record_access,
+        )
+
+    def observe_project_tool_result(self, session, run_id, registered, result, execution_id=None):
+        if session.project_context is not None:
+            from morrow.application.project_scope import observe_result
+
+            observe_result(session, self.prompt_assembler, run_id, registered, result, execution_id)
+
+    def project_context_manifest(self, session, messages, context):
+        from morrow.application.project_scope import manifest_for
+
+        try:
+            return manifest_for(
+                session,
+                messages,
+                estimated_tokens=self.estimate_request_tokens(tuple(messages), context.tools),
+                estimator=self.request_token_estimator,
+                context=context,
+            )
+        except ValueError as exc:
+            raise ContextBudgetError(
+                "请求项目来源清单无法完整验证", cause_code="context_manifest"
+            ) from exc
+
+    def mark_project_context_admitted(self, session):
+        from morrow.application.project_scope import mark_admitted
+
+        mark_admitted(session)
 
     def _system_messages(
         self,
@@ -252,6 +326,8 @@ class ContextBuilder:
             if projection is not None
             else getattr(session, "pending_prompt_projection", None)
         )
+        if session.project_context is not None:
+            prompt_projection = session.project_context.projection
         if projection is not None and projection.snapshot.prompt_profile_id is not None:
             if prompt_projection is None:
                 raise ContextBudgetError("冻结 Direct prompt projection 不可用")
@@ -298,6 +374,17 @@ class ContextBuilder:
         restore_context = getattr(session.committer, "workspace_restore_context", None)
         if restore_context is not None and (notice := restore_context()):
             messages.append(SystemMessage(content=notice))
+        workflow_index = getattr(self, "workflow_index", None)
+        if workflow_index is not None and any(
+            tool.function.name == "workflow_inspect" for tool in tools
+        ):
+            messages.append(
+                SystemMessage(
+                    content=workflow_index(
+                        session.session_id, getattr(session.committer, "current_agent_run_id", None)
+                    )
+                )
+            )
         if checkpoint is not None:
             messages.append(SystemMessage(content=render_checkpoint_projection(checkpoint)))
         return tuple(messages)
@@ -315,6 +402,30 @@ class ContextBuilder:
                 )
             ),
         )
+
+    def _memory_messages(self, session):
+        from morrow.application.compaction_evidence import render_evidence
+        from morrow.core.compaction_evidence import EvidenceCompactionEntry
+
+        messages = self._compaction_messages(session)
+        if session.compaction_entries and isinstance(
+            session.compaction_entries[-1], EvidenceCompactionEntry
+        ):
+            resolver = getattr(self.prompt_assembler, "resolver", None)
+            try:
+                rendered = render_evidence(
+                    session,
+                    session.compaction_entries[-1].evidence,
+                    resolver.root if resolver is not None else None,
+                )
+            except ValueError as exc:
+                raise ContextBudgetError(
+                    "压缩证据无法安全恢复",
+                    cause_phase="source_projection",
+                    cause_code="evidence_unavailable",
+                ) from exc
+            messages = (*messages, UserMessage(content=rendered))
+        return messages
 
     def _pi_estimate_tokens(
         self, messages: tuple[Message, ...], tools: tuple[ToolDefinition, ...]
@@ -468,7 +579,7 @@ class ContextBuilder:
             system_messages=self._system_messages(
                 session, tools if purpose == "chat" else (), checkpoint
             ),
-            memory_messages=self._compaction_messages(session),
+            memory_messages=self._memory_messages(session),
             tools=tools if purpose == "chat" else (),
             request_char_limit=self.request_char_limit,
             checkpoint=checkpoint,
@@ -685,12 +796,35 @@ class ContextBuilder:
             lines.pop(1)
         return UserMessage(content="\n".join(lines))
 
+    def with_extra_messages(
+        self, session: Session, pack: ContextPack, extras: Sequence[Message]
+    ) -> ContextPack:
+        """Budget the exact transient suffix before compaction and admission."""
+        messages = (*pack.messages, *extras)
+        tools = pack.tools
+        # Retain observed usage for a matching immutable prefix. A conservative
+        # full projection also has to fit when the model exposes a window.
+        accounting = self._accounting(session, messages, tools)
+        return pack.model_copy(
+            update=dict(
+                messages=messages,
+                estimated_request_chars=self._estimate(messages, tools),
+                estimated_context_tokens=accounting.context_tokens,
+                accounting_basis=accounting.basis,
+                compaction_required=pack.compaction_required
+                or accounting.should_compact
+                or self._model_budget_exceeds(messages, tools)
+                or self._payload_exceeds(messages, tools),
+            )
+        )
+
     def degrade_model_input(
         self,
         session: Session,
         *,
         tools: tuple[ToolDefinition, ...] = (),
         omission_floor: int = 0,
+        extras=(),
     ) -> ContextPack | None:
         """Drop older complete turns or tool cycles until the projection fits.
 
@@ -718,6 +852,8 @@ class ContextBuilder:
                 return None
             if session.log.snapshot() != before:
                 raise ContextBudgetError("上下文降级不能改写对话")
+            if extras:
+                pack = self.with_extra_messages(session, pack, extras)
             if pack.compaction_required:
                 return None
             return pack
@@ -810,7 +946,7 @@ class ContextBuilder:
         full_messages = self._hydrate(
             (
                 *self._system_messages(session, tools),
-                *self._compaction_messages(session),
+                *self._memory_messages(session),
                 *self._messages_for_boundary(snapshot, boundary),
             )
         )
@@ -845,7 +981,7 @@ class ContextBuilder:
         retained_messages = self._hydrate(
             (
                 *self._system_messages(session, tools),
-                *self._compaction_messages(session),
+                *self._memory_messages(session),
                 *self._messages_for_boundary(snapshot, first_retained),
             )
         )
@@ -856,6 +992,21 @@ class ContextBuilder:
         previous_modified = (
             session.compaction_entries[-1].modified_files if session.compaction_entries else ()
         )
+        from morrow.application.compaction_evidence import collect_evidence, render_evidence
+
+        try:
+            evidence = (
+                session.durable_runtime.collect_compaction_evidence(session, source_end)
+                if session.durable_runtime is not None
+                else collect_evidence(session, source_end)
+            )
+            render_evidence(session, evidence)
+        except ValueError as exc:
+            raise ContextBudgetError(
+                "关键压缩证据无法完整保留",
+                cause_phase="source_projection",
+                cause_code="evidence_budget_or_unavailable",
+            ) from exc
         return CompactionCandidate(
             summary_messages=summary_messages,
             source_messages=source_messages,
@@ -878,6 +1029,7 @@ class ContextBuilder:
             read_files=previous_read,
             modified_files=previous_modified,
             instructions=instructions,
+            evidence=evidence,
         )
 
     def apply_compaction(
@@ -897,7 +1049,9 @@ class ContextBuilder:
         """Commit a summary boundary without touching the authoritative conversation log."""
 
         summary_digest = sha256_digest(canonical_json_bytes(summary.model_dump(mode="json")))
-        entry = CompactionEntry(
+        from morrow.core.compaction_evidence import EvidenceCompactionEntry
+
+        values = dict(
             entry_id=entry_id,
             session_id=session.session_id,
             task_run_id=task_run_id,
@@ -919,7 +1073,36 @@ class ContextBuilder:
             usage=usage or ModelUsage.unavailable(),
             cost=cost or ModelCost.unavailable(),
         )
-        session.append_compaction_entry(entry)
+        try:
+            try:
+                entry = EvidenceCompactionEntry(
+                    **values, evidence=candidate.evidence, evidence_digest=candidate.evidence.digest
+                )
+            except ValueError:
+                if not (candidate.evidence.files or candidate.evidence.unknown_execution_ids):
+                    raise
+                # Optional activity details yield before critical anchors or
+                # results. Unknown coverage still retains its exact count.
+                evidence = candidate.evidence.model_copy(
+                    update={
+                        "files": (),
+                        "unknown_execution_ids": (),
+                        "omitted_file_count": candidate.evidence.omitted_file_count
+                        + len(candidate.evidence.files),
+                        "omitted_unknown_count": candidate.evidence.omitted_unknown_count
+                        + len(candidate.evidence.unknown_execution_ids),
+                    }
+                )
+                entry = EvidenceCompactionEntry(
+                    **values, evidence=evidence, evidence_digest=evidence.digest
+                )
+            session.append_compaction_entry(entry)
+        except ValueError as exc:
+            raise ContextBudgetError(
+                "关键压缩证据无法完整保存",
+                cause_phase="source_projection",
+                cause_code="evidence_budget_or_unavailable",
+            ) from exc
         session.latest_model_usage = ModelUsage.unavailable()
         session.latest_model_usage_context_digest = None
         session.latest_model_usage_message_count = None

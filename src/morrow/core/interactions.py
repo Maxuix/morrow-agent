@@ -11,7 +11,6 @@ from morrow.core.domain import (
     validate_prefixed_id,
 )
 from morrow.core.models import AttachmentRef, ChatSettings, ProtocolModel
-from morrow.core.orchestration import GraphPlanningRequest
 
 
 class InteractionStatus(StrEnum):
@@ -22,10 +21,12 @@ class InteractionStatus(StrEnum):
     SETTLED = "settled"
 
 
-class WorkflowSelection(ProtocolModel):
-    promoted_plan: GraphPlanningRequest | None = None
+class WorkflowRevisionReference(ProtocolModel):
     workflow_definition_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")
     workflow_revision_id: str = Field(pattern=r"^wrev_[A-Za-z0-9_-]+$")
+
+
+class WorkflowSelection(WorkflowRevisionReference):
     root_task_run_id: str | None = Field(default=None, pattern=r"^task_[A-Za-z0-9_-]+$")
     expected_root_row_version: int | None = Field(default=None, ge=1)
 
@@ -45,6 +46,7 @@ class InteractionRequest(ProtocolModel):
 
     target_agent_run_id: str | None = Field(default=None, max_length=128)
     workflow: WorkflowSelection | None = None
+    workflow_reference: WorkflowRevisionReference | None = None
 
     @field_validator("client_message_id")
     @classmethod
@@ -65,6 +67,8 @@ class InteractionRequest(ProtocolModel):
         payload = handler(self)
         if self.computer_selection_id is None:
             payload.pop("computer_selection_id", None)
+        if self.workflow_reference is None:
+            payload.pop("workflow_reference", None)
         return payload
 
     @model_validator(mode="after")
@@ -75,6 +79,8 @@ class InteractionRequest(ProtocolModel):
             raise ValueError("Duplicate attachment reference")
         if (self.intent == "explicit_workflow") != (self.workflow is not None):
             raise ValueError("Explicit Workflow requires an exact selection")
+        if self.workflow_reference is not None and self.intent != "send":
+            raise ValueError("A Workflow revision reference belongs to an ordinary send")
         if self.intent == "explicit_workflow" and not self.text.strip():
             raise ValueError("Workflow requires a task objective")
         if (self.intent in {"send", "explicit_workflow"}) != (self.target_agent_run_id is None):

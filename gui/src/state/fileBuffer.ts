@@ -11,7 +11,7 @@
  * 5xx）时读回磁盘并按提交正文的字节 hash 核对，绝不静默覆盖。
  */
 
-import { ApiError, type ApiClient } from '../api/client'
+import { ApiError, classifyApiError, type ApiClient, type ApiErrorCategory } from '../api/client'
 import type {
   WorkspaceFileContentWire,
   WorkspaceFileInfo,
@@ -45,14 +45,34 @@ export interface FileSaveState {
   submittedText: string | null
 }
 
+export type FileLoadStage = 'info' | 'content'
+
+export interface FileLoadFailure {
+  stage: FileLoadStage
+  category: ApiErrorCategory
+  status: number | null
+  code: string | null
+  message: string
+  requestId: string
+}
+
+const failOf = (stage: FileLoadStage, requestId: string, err: unknown, fb: string): FileLoadFailure => ({
+  stage, requestId, category: classifyApiError(err),
+  status: err instanceof ApiError ? err.status : null,
+  code: err instanceof ApiError ? err.code : null,
+  message: err instanceof Error ? err.message : fb,
+})
+
 export interface FileBuffer {
   workspaceId: string
   sessionId: string
   path: string
   /** 请求代次：重新加载、放弃草稿后递增，旧响应据此被丢弃。 */
   generation: number
+  requestId?: string | null
   loading: boolean
   loadError: string | null
+  loadFailure?: FileLoadFailure | null
   info: WorkspaceFileInfo | null
   loadedRevision: string | null
   loadedText: string
@@ -98,8 +118,10 @@ function createBuffer(scope: FileScope, path: string): FileBuffer {
     sessionId: scope.sessionId,
     path,
     generation: 0,
+    requestId: null,
     loading: false,
     loadError: null,
+    loadFailure: null,
     info: null,
     loadedRevision: null,
     loadedText: '',
@@ -208,46 +230,63 @@ export class FileBufferStore {
   async load(scope: FileScope, path: string): Promise<void> {
     const key = this.key(scope, path)
     const start = this.buffer(scope, path).generation + 1
+    const requestId = `${key}#${start}`
     this.commit(key, buffer => ({
       ...buffer,
       generation: start,
+      requestId,
       loading: true,
       loadError: null,
+      loadFailure: null,
     }))
     let info: WorkspaceFileInfo
     try {
-      const wire = await this.client.workspaceFileInfo(path)
-      info = wire.file
+      info = (await this.client.workspaceFileInfo(path)).file
     } catch (error) {
       if (!this.current(key, start)) return
-      this.commit(key, buffer => ({
-        ...buffer,
-        loading: false,
-        loadError: error instanceof Error ? error.message : '读取文件信息失败',
-      }))
+      const f = failOf('info', requestId, error, '读取文件信息失败')
+      this.commit(key, b => ({ ...b, loading: false, loadError: f.message, loadFailure: f }))
       return
     }
     if (!this.current(key, start)) return
     if (!info.text) {
-      this.commit(key, buffer => ({ ...buffer, info, loading: false, loadError: null }))
+      this.commit(key, b => ({ ...b, info, loading: false, loadError: null, loadFailure: null }))
       return
     }
-    this.commit(key, buffer => ({ ...buffer, info }))
+    this.commit(key, b => ({ ...b, info }))
     let content: WorkspaceFileContentWire
     try {
-      const wire = await this.client.workspaceFileContent(path)
-      content = wire.file
+      content = (await this.client.workspaceFileContent(path)).file
     } catch (error) {
       if (!this.current(key, start)) return
-      this.commit(key, buffer => ({
-        ...buffer,
-        loading: false,
-        loadError: error instanceof Error ? error.message : '读取正文失败',
-      }))
+      const f = failOf('content', requestId, error, '读取正文失败')
+      this.commit(key, b => ({ ...b, loading: false, loadError: f.message, loadFailure: f }))
       return
     }
     if (!this.current(key, start)) return
+    const previous = this.bufferByKey(key)
+    if (isDirty(previous) && previous.loadedRevision !== content.revision.sha256) {
+      // A passive refresh must not move a draft onto a newer write baseline.
+      this.commit(key, b => ({ ...b, loading: false, save: {
+        ...b.save, phase: 'conflict', diskRevision: content.revision.sha256,
+        message: '磁盘内容已变化，请核对并合并草稿。',
+      } }))
+      return
+    }
     this.applyDisk(key, content, { keepDraft: true, loading: false })
+  }
+
+  /** 刷新指定工作区/会话内已打开缓冲区（保留草稿）。 */
+  async refreshScope(scope: FileScope, paths?: Iterable<string>): Promise<void> {
+    const filter = paths ? new Set(paths) : null
+    const tasks: Promise<void>[] = []
+    for (const b of this.buffers.values()) {
+      if (b.workspaceId === scope.workspaceId && b.sessionId === scope.sessionId &&
+        b.loadedRevision !== null && !b.loading && (!filter || filter.has(b.path))) {
+        tasks.push(this.load(scope, b.path))
+      }
+    }
+    await Promise.all(tasks)
   }
 
   /** 同步磁盘基线而不动草稿：冲突后“读取磁盘新版本 / 手动合并”的入口。 */
@@ -483,6 +522,7 @@ export class FileBufferStore {
         ...buffer,
         loading: options.loading,
         loadError: null,
+        loadFailure: null,
         loadedRevision: content.revision.sha256,
         loadedText: text,
         draftText: keepDraft ? buffer.draftText : text,

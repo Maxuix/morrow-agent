@@ -170,3 +170,73 @@ export function safeErrorMessage(error: unknown, fallback: string): string {
 export function diagnosticCopy(code: string): DiagnosticCopy | null {
   return DIAGNOSTIC_COPY[code] ?? null
 }
+
+export type DiagnosticFieldTarget =
+  | 'agent'
+  | 'access_mode'
+  | 'tool'
+  | 'conversation_scope'
+  | 'objective'
+  | 'add_predecessor'
+  | 'final_output'
+  | 'edge'
+  | 'run_settings'
+
+export interface DiagnosticTarget {
+  nodeId: string | null
+  edgeId: string | null
+  field: DiagnosticFieldTarget
+  toolName: string | null
+}
+
+export function diagnosticTarget(item: WorkflowDraftDiagnosticWire): DiagnosticTarget {
+  const toolName = toolNameFrom(safeUiText(item.message, ''))
+  switch (item.code) {
+    case 'edge_endpoint_invalid':
+    case 'graph_cycle':
+      return { nodeId: item.node_id, edgeId: item.edge_id, field: 'edge', toolName: null }
+    case 'agent_version_unresolved':
+    case 'agent_version_revoked':
+    case 'agent_definition_disabled':
+      return { nodeId: item.node_id, edgeId: null, field: 'agent', toolName: null }
+    case 'access_mode_escalation':
+    case 'complete_patch_requires_write':
+    case 'uncapturable_host_bash':
+      return { nodeId: item.node_id, edgeId: null, field: 'access_mode', toolName: null }
+    case 'required_tool_denied':
+    case 'required_tool_absent':
+    case 'tool_not_declared':
+    case 'tool_requirement_conflict':
+    case 'tool_reserved':
+    case 'optional_removed':
+      return { nodeId: item.node_id, edgeId: null, field: 'tool', toolName }
+    case 'invoking_session_shape_invalid':
+      return { nodeId: item.node_id, edgeId: null, field: 'conversation_scope', toolName: null }
+    case 'graph_disconnected':
+      return { nodeId: item.node_id, edgeId: null, field: 'add_predecessor', toolName: null }
+    case 'unconsumed_outputs':
+      return { nodeId: item.node_id, edgeId: null, field: 'final_output', toolName: null }
+    case 'structure_invalid':
+      return {
+        nodeId: item.node_id,
+        edgeId: item.edge_id,
+        field: item.node_id === null ? 'final_output' : 'objective',
+        toolName: null,
+      }
+    case 'model_unavailable':
+    case 'provider_model_disabled':
+      return {
+        nodeId: item.node_id,
+        edgeId: null,
+        field: item.node_id === null ? 'run_settings' : 'agent',
+        toolName: null,
+      }
+    default:
+      return {
+        nodeId: item.node_id,
+        edgeId: item.edge_id,
+        field: item.edge_id !== null ? 'edge' : item.node_id !== null ? 'objective' : 'final_output',
+        toolName: null,
+      }
+  }
+}

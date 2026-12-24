@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import type { ApiClient } from '../api/client'
+import { formatApiError, type ApiClient } from '../api/client'
 import type { RecoveryCheck, RecoveryStatus } from '../api/chat'
 import { commandId } from './lib/editor'
 
@@ -20,7 +20,6 @@ const ACTION_LABELS: Record<string, string> = {
   review: '查看执行状态',
   resume: '继续上次对话',
   resume_workflow: '继续工作流',
-  resume_generation: '继续生成计划',
   continue: '继续执行',
   acknowledge: '确认这项记录',
   abort: '结束原执行',
@@ -35,6 +34,7 @@ export interface RecoveryBannerProps {
   workspace: string
   session: string
   status: RecoveryStatus | null
+  queuedCount?: number
   onChanged: () => Promise<void> | void
   onNewSession: () => Promise<void> | void
   onReview?: () => void
@@ -51,6 +51,7 @@ export function RecoveryBanner({
   workspace,
   session,
   status,
+  queuedCount = 0,
   onChanged,
   onNewSession,
   onReview,
@@ -87,7 +88,7 @@ export function RecoveryBanner({
       try {
         await onNewSession()
       } catch (value) {
-        setError(value instanceof Error ? value.message : '新对话创建失败，请重试')
+        setError(formatApiError(value, '新对话创建失败，请重试'))
       } finally {
         setPending(null)
       }
@@ -132,28 +133,24 @@ export function RecoveryBanner({
             resolution: action,
           })
         }
-      } else if (status.owner === 'planning' && action === 'resume_generation') {
-        if (!target) throw new Error('计划生成目标尚未就绪，请重新检查状态')
-        await client.taskPlanGenerationResume(workspace, session, target, {
-          command_id: id,
-          session_id: session,
-        })
       } else if (status.owner === 'workflow') {
         if (!target) throw new Error('工作流目标尚未就绪，请重新检查状态')
         if (action === 'continue') {
           await client.resumeRun(target, id)
         } else if (action === 'resume_workflow' || RESOLUTION_ACTIONS.has(action)) {
+          const reportId = checkTarget ?? status.opaque_report_target
+          if (!reportId) throw new Error('无法确认恢复报告，请重新检查状态')
           await client.workflowRecovery(workspace, session, target, {
             command_id: id,
             resolution: action === 'resume_workflow' ? 'resume' : action as 'acknowledge' | 'abort' | 'quarantine',
-            report_id: checkTarget,
+            report_id: reportId,
             item_id: checkItem,
           })
         }
       }
       await onChanged()
     } catch (value) {
-      setError(value instanceof Error ? value.message : '恢复操作失败；可按原请求重试')
+      setError(formatApiError(value, '恢复操作失败；可按原请求重试'))
     } finally {
       setPending(null)
     }
@@ -191,17 +188,25 @@ export function RecoveryBanner({
           </div>
         </div>
       ))}
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         {status.allowed_actions
-          .filter(action => !RESOLUTION_ACTIONS.has(action) && action !== 'check')
+          .filter(action => !RESOLUTION_ACTIONS.has(action) && action !== 'check' && action !== 'resume_generation')
           .map(action => button(action))}
+        <button type="button" className="editor-button" onClick={() => setHiddenRevision(status.revision)}>
+          暂时隐藏提示
+        </button>
       </div>
-      {status.owner === 'chat' && status.display_state === 'resumable' && (
-        <p className="text-xs text-secondary">原任务将继续运行。</p>
+      {(status.display_state === 'resumable' || status.display_state === 'paused') && (
+        <p className="recovery-scope-note">
+          {status.owner === 'workflow'
+            ? queuedCount > 0
+              ? `继续原任务：将从暂停处继续原工作流；另有 ${queuedCount} 条排队消息，请留意队列状态。`
+              : '继续原任务：将从暂停处继续原工作流。'
+            : queuedCount > 0
+              ? `继续原任务将沿用原任务设置。另有 ${queuedCount} 条排队消息，请留意队列状态。`
+              : '原任务将继续运行，沿用原任务绑定设置。'}
+        </p>
       )}
-      <button type="button" className="editor-button" onClick={() => setHiddenRevision(status.revision)}>
-        暂时隐藏提示
-      </button>
       {error && <p role="alert" className="text-failed">{error}</p>}
     </section>
   )

@@ -22,6 +22,7 @@ from morrow.application.task_artifacts import TaskArtifactsService
 from morrow.application.workspace_files import WorkspaceFilesApplicationService
 from morrow.core.application import ApplicationError, ApplicationErrorCode
 from morrow.server.preview_server import PreviewHttpServer
+from morrow.server.workspaces import WorkspaceFileBinding
 
 
 class PreviewCreateRequest(BaseModel):
@@ -58,7 +59,6 @@ def preview_routes(host, parse, previews: PreviewHttpServer):
     async def create(request: Request):
         body = await parse(request, PreviewCreateRequest)
         wid = request.path_params["workspace_id"]
-        identity = await host.execute_query(lambda: registry().require_identity(wid))
         origin = previews.origin
         if origin is None:
             raise ApplicationError(ApplicationErrorCode.UNAVAILABLE, "预览监听端口当前不可用")
@@ -66,13 +66,8 @@ def preview_routes(host, parse, previews: PreviewHttpServer):
         if body.artifact_id is not None:
             # Historical branch: every byte comes from an already registered
             # snapshot, authorized again for the original session/task.
-            current = await host.execute_query(lambda: registry().get(wid))
-            if current is None:
-                raise ApplicationError(
-                    ApplicationErrorCode.CROSS_WORKSPACE, "Unknown workspace scope"
-                )
-
             def build_registered():
+                current = registry().get(wid)
                 service = TaskArtifactsService(
                     current.journal,
                     artifacts=current.api.artifacts,
@@ -108,6 +103,8 @@ def preview_routes(host, parse, previews: PreviewHttpServer):
             value = await host.execute_query(build_registered)
             return JSONResponse({"schema_version": 1, "workspace_id": wid, **value})
 
+        identity = await host.execute_query(lambda: WorkspaceFileBinding.capture(registry(), wid))
+
         def build():
             service = WorkspaceFilesApplicationService(Path(identity.path), wid)
             bundle = HtmlPreviewBuilder(service.files, workspace_id=wid).build(body.path)
@@ -115,6 +112,10 @@ def preview_routes(host, parse, previews: PreviewHttpServer):
                 raise ApplicationError(
                     ApplicationErrorCode.STALE, "入口文件已变化，请保存后重新打开预览"
                 )
+            return bundle
+
+        def publish():
+            identity.check(registry())
             preview_id = previews.registry.register(bundle)
             return {
                 "preview_id": preview_id,
@@ -122,7 +123,8 @@ def preview_routes(host, parse, previews: PreviewHttpServer):
                 **bundle.wire(),
             }
 
-        value = await host.execute_query(build, blocking=True)
+        bundle = await host.execute_query(build, blocking=True)
+        value = await host.execute_query(publish)
         return JSONResponse({"schema_version": 1, "workspace_id": wid, **value})
 
     async def release(request: Request):

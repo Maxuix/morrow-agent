@@ -13,6 +13,7 @@ from pydantic import BaseModel, ValidationError
 
 from morrow.core.domain import canonical_json_bytes, sha256_digest
 from morrow.core.mcp.contracts import MCP_MAX_SCHEMA_BYTES
+from morrow.core.tool_validation import CuratedArgumentError
 
 MAX_ARGUMENT_BYTES = 128 * 1024
 MAX_SCHEMA_BYTES = MCP_MAX_SCHEMA_BYTES
@@ -78,19 +79,6 @@ _SUPPORTED_KEYWORDS = _ANNOTATION_KEYWORDS | {
     "allOf",
     "not",
 }
-
-
-class CuratedArgumentError(ValueError):
-    """A reviewed, bounded correction raised inside an arguments model validator.
-
-    The message is fixed source text, never a reflection of raw argument
-    values, and the code is a stable machine reason for the error envelope.
-    """
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
 
 
 class ToolArgumentsValidationError(ValueError):
@@ -176,6 +164,18 @@ def _check_value_budget(value: object, *, depth: int) -> None:
 
 def _path(path: tuple[str, ...]) -> str:
     return ".".join(path) or "$"
+
+
+def _curated_path(location: tuple[str | int, ...], relative: tuple[str | int, ...]) -> str:
+    segments = (*location, *relative)
+    if not all(
+        (type(part) is int and 0 <= part < MAX_ARRAY_ITEMS)
+        or (isinstance(part, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,127}", part))
+        for part in segments
+    ):
+        return "$"
+    path = ".".join(str(part) for part in segments)
+    return path if 0 < len(path) <= 128 else "$"
 
 
 def _detail(path: tuple[str, ...], keyword: str) -> tuple[dict[str, str], ...]:
@@ -288,6 +288,7 @@ class PydanticArgumentsValidator:
     model: type[BaseModel]
     provider_schema: Mapping[str, Any] | bool | None = None
     expected_shape: str | None = None
+    redact_unknown_keys: bool = False
     _compiled: Any = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -303,7 +304,9 @@ class PydanticArgumentsValidator:
         )
         if self.provider_schema is None:
             schema = _normalize_generated_schema(schema)
-        compiled = JsonSchemaArgumentsValidator(schema)
+        compiled = JsonSchemaArgumentsValidator(
+            schema, redact_unknown_keys=self.redact_unknown_keys
+        )
         normalized = compiled.schema
         if not isinstance(normalized, dict) or normalized.get("type") != "object":
             raise ValueError("Pydantic tool arguments schema must be an object schema")
@@ -347,7 +350,7 @@ class PydanticArgumentsValidator:
                     raise ToolArgumentsValidationError(
                         curated.code,
                         curated.message,
-                        details=({"path": _path(error["loc"]), "type": curated.code},),
+                        details=_detail((_curated_path(error["loc"], curated.path),), curated.code),
                         expected=self.expected_shape,
                     ) from None
             details = tuple(
@@ -373,7 +376,10 @@ class JsonSchemaArgumentsValidator:
     JSON Schema compatibility.
     """
 
-    def __init__(self, schema: Mapping[str, Any] | bool) -> None:
+    def __init__(
+        self, schema: Mapping[str, Any] | bool, *, redact_unknown_keys: bool = False
+    ) -> None:
+        self._redact_unknown_keys = redact_unknown_keys
         try:
             normalized = json.loads(json.dumps(schema, ensure_ascii=False, allow_nan=False))
             encoded = canonical_json_bytes(normalized)
@@ -662,10 +668,17 @@ class JsonSchemaArgumentsValidator:
                 raise ToolArgumentsValidationError(
                     "validation_failed",
                     "工具参数包含未声明字段",
-                    details=_detail(child_path, "additionalProperties"),
+                    details=_detail(
+                        path if self._redact_unknown_keys else child_path, "additionalProperties"
+                    ),
                 )
             elif isinstance(additional, (dict, bool)):
-                self._validate(additional, item, child_path, depth=depth + 1)
+                self._validate(
+                    additional,
+                    item,
+                    path if self._redact_unknown_keys else child_path,
+                    depth=depth + 1,
+                )
 
     def _validate_array(self, node, value, path, depth) -> None:
         if (

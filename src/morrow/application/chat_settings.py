@@ -2,6 +2,7 @@
 
 from morrow.adapters.state.extension_yaml import ExtensionYamlConflict, ExtensionYamlStore
 from morrow.core.application import ApplicationError, ApplicationErrorCode
+from morrow.core.domain import canonical_json_bytes, sha256_digest
 from morrow.core.models import ChatSettings, GenerationOptions, StateWriteStatus
 
 
@@ -21,7 +22,11 @@ class ChatSettingsService:
         workspace = self.extensions.load_workspace(self.workspace_id).value
         if config is None or workspace is None:
             raise ApplicationError(ApplicationErrorCode.NEEDS_RECOVERY, "设置配置需要修复")
-        session, revision = self.journal.chat_settings.get(self.workspace_id, session_id)
+        session, revision = (
+            self.journal.chat_settings.get(self.workspace_id, session_id)
+            if session_id is not None
+            else (ChatSettings(), 0)
+        )
         return {
             "session": (session, revision),
             "workspace": (workspace.chat_settings, workspace.revision),
@@ -33,7 +38,19 @@ class ChatSettingsService:
 
     def resolve(self, session_id, explicit=None):
         docs = self.documents(session_id)
-        layers = [("explicit", (explicit or ChatSettings(), 0)), *docs.items()]
+        return self._resolve_layers([("explicit", (explicit or ChatSettings(), 0)), *docs.items()])
+
+    def resolve_for_planning(self, session_id):
+        """Resolve, validate and digest the effective planning settings."""
+        settings, sources = self.resolve(session_id)
+        self.validate(settings)
+        if settings.model is None:
+            raise ApplicationError(ApplicationErrorCode.INVALID, "Select a planning model")
+        return settings, sha256_digest(
+            canonical_json_bytes({"settings": settings.model_dump(mode="json"), "sources": sources})
+        )
+
+    def _resolve_layers(self, layers):
         effective = {
             "model": None,
             "generation": GenerationOptions(),
@@ -66,8 +83,8 @@ class ChatSettingsService:
 
         native = self.sandbox_probe()
         labels = {
-            "manual": "手动审批",
-            "auto-safe": "自动批准安全操作",
+            "manual": "项目写入与主机命令直接执行，部分操作需审批",
+            "auto-safe": "项目写入与主机命令直接执行，自动批准安全操作",
             "auto-sandboxed": "原生沙箱自动执行",
             "full-access-manual": "完整访问，手动审批",
         }
@@ -106,33 +123,13 @@ class ChatSettingsService:
                 raise ApplicationError(ApplicationErrorCode.INVALID, "当前模型不支持所选思考参数")
 
     def put(self, session_id, scope, settings, expected_revision):
-        self.documents(session_id)  # Explicit workspace/Session ownership check.
-        if scope == "session":
-            # Empty fields in a replacement Session document inherit lower scopes.
-            docs = self.documents(session_id)
-            fallback = ChatSettings(
-                **{
-                    key: next(
-                        (
-                            getattr(v, key)
-                            for v, _ in (docs["workspace"], docs["global"])
-                            if getattr(v, key) is not None
-                        ),
-                        None,
-                    )
-                    for key in ("model", "generation", "permission")
-                }
-            )
-            effective = ChatSettings(
-                **{
-                    key: getattr(settings, key)
-                    if getattr(settings, key) is not None
-                    else getattr(fallback, key)
-                    for key in ("model", "generation", "permission")
-                }
-            )
-        else:
-            effective = settings
+        if scope == "session" and session_id is None:
+            raise ApplicationError(ApplicationErrorCode.INVALID, "请指定会话")
+        docs = self.documents(session_id)
+        if scope not in docs:
+            raise ApplicationError(ApplicationErrorCode.INVALID, "设置范围无效")
+        lower = list(docs.items())[list(docs).index(scope) + 1 :]
+        effective, _ = self._resolve_layers([(scope, (settings, expected_revision)), *lower])
         self.validate(effective)
         if scope == "session":
             self.journal.transact(
@@ -166,6 +163,4 @@ class ChatSettingsService:
                 raise ApplicationError(
                     ApplicationErrorCode.CONFLICT, "全局设置未保存，请刷新后重试"
                 )
-        else:
-            raise ApplicationError(ApplicationErrorCode.INVALID, "设置范围无效")
         return self.view(session_id)

@@ -1,0 +1,257 @@
+{
+  "snapshot": {
+    "cursor": 5,
+    "workflow_runs": [
+      {
+        "workflow_run_id": "wrun_Xg3lIuL6Vnrh0Okm",
+        "workflow_revision_id": "wrev_1ZGKcql3k_146H20",
+        "root_task_run_id": "task_workflow_c816014d025c0c2e4e7af164abb5e3ddb129b2e916a01505575ba3fc82d5255a",
+        "status": "running",
+        "row_version": 2,
+        "started_at": "2026-11-30T15:20:53.203352Z",
+        "completed_at": null,
+        "budget_snapshot": {
+          "max_agent_generation_requests": 10,
+          "default_node_max_agent_generation_requests": 3,
+          "admission_timeout_seconds": 300.0,
+          "max_concurrency": 1
+        },
+        "admission_deadline_at": "2026-11-30T15:25:53.203352Z",
+        "input_artifacts": [
+          {
+            "name": "task",
+            "artifact_id": "art_d7baa8cb12de4583453f138bd29b2b97",
+            "contract": {
+              "kind": "TaskContract",
+              "version": 1
+            }
+          }
+        ],
+        "result_status": null,
+        "pending_terminal_intent": null,
+        "pause_requested": false,
+        "run_relation": "initial",
+        "lineage_budget_root_run_id": "wrun_Xg3lIuL6Vnrh0Okm",
+        "parent_run_id": null,
+        "superseded_reason": null,
+        "root_session_id": "ses_workflow_c816014d025c0c2e4e7af164abb5e3ddb129b2e916a01505575ba3fc82d5255a",
+        "origin_session_id": "ses_I3JxVCQxy0Et8FLq",
+        "allowed_actions": [
+          "pause",
+          "cancel"
+        ],
+        "unavailable_actions": {
+          "resume": "Workflow cannot resume while running"
+        }
+      }
+    ],
+    "pending_approvals": [
+      {
+        "approval_id": "apr_DMcgPe6cnLFsiUgp",
+        "tool_execution_id": "tex_KMGtA_AO70e1KEHM",
+        "tool_name": "update_configuration",
+        "session_id": "ses_69YLlnI3RqWnNh9W",
+        "task_run_id": "task_ZqIu56eA3zEQxgqj",
+        "agent_run_id": "arun_7FA6isry4QCNGHwt",
+        "workflow_run_id": "wrun_Xg3lIuL6Vnrh0Okm",
+        "node_run_id": "nrun_MKwDWs4GY6-GJvSr",
+        "node_id": "gamma",
+        "agent_id": "helper",
+        "effect_class": "reconcileable_structured_state_write",
+        "risk_level": "medium",
+        "session_scope_allowed": true,
+        "affected_objects": [
+          "set workspace_profile"
+        ],
+        "requested_scope": "reconcileable_structured_state_write:update_configuration",
+        "granted_scope": null,
+        "preview": [
+          "配置预览：",
+          "作用域：workspace",
+          "目标：profile",
+          "- set summary = updated by the workflow",
+          "配置预览：",
+          "作用域：workspace",
+          "目标：profile",
+          "- set summary = updated by the workflow"
+        ],
+        "resolution": "pending",
+        "created_at": "2026-11-30T15:20:53+00:00",
+        "expires_at": "2026-11-30T15:25:53+00:00",
+        "resolved_at": null,
+        "row_version": 1
+      }
+    ]
+  },
+  "session": {
+    "session_id": "ses_I3JxVCQxy0Et8FLq",
+    "lifecycle": "active",
+    "health": "ok",
+    "created_at": "2026-11-30T15:20:53Z",
+    "updated_at": "2026-11-30T15:21:01Z",
+    "current_task_run_id": "task_0n9gg-UUcesqS7Mg",
+    "parent_session_id": null,
+    "metadata": {
+      "title": "Update the workspace profile summary.",
+      "pinned": false,
+      "revision": 1
+    }
+  },
+  "execution": {
+    "protocol_version": 1,
+    "owner": "workflow",
+    "state": "running",
+    "phase": "node_execution",
+    "agent_run_id": null,
+    "workflow_run_id": "wrun_Xg3lIuL6Vnrh0Okm",
+    "row_version": 2,
+    "control_channel": "workflow_operation",
+    "unavailable_actions": {
+      "resume": "Workflow cannot resume while running"
+    },
+    "root_task_run_id": "task_workflow_c816014d025c0c2e4e7af164abb5e3ddb129b2e916a01505575ba3fc82d5255a",
+    "root_session_id": "ses_I3JxVCQxy0Et8FLq",
+    "execution_session_id": "ses_workflow_c816014d025c0c2e4e7af164abb5e3ddb129b2e916a01505575ba3fc82d5255a",
+    "leaf": false,
+    "node_run_ids": [
+      "nrun_MKwDWs4GY6-GJvSr"
+    ],
+    "planning_operation_id": null,
+    "allowed_actions": [
+      "pause",
+      "stop"
+    ],
+    "accepts_chat_input": true,
+    "executions": [
+      {
+        "protocol_version": 1,
+        "owner": "workflow",
+        "state": "running",
+        "phase": "node_execution",
+        "agent_run_id": null,
+        "workflow_run_id": "wrun_Xg3lIuL6Vnrh0Okm",
+        "row_version": 2,
+        "control_channel": "workflow_operation",
+        "unavailable_actions": {
+          "resume": "Workflow cannot resume while running"
+        },
+        "root_task_run_id": "task_workflow_c816014d025c0c2e4e7af164abb5e3ddb129b2e916a01505575ba3fc82d5255a",
+        "root_session_id": "ses_I3JxVCQxy0Et8FLq",
+        "execution_session_id": "ses_workflow_c816014d025c0c2e4e7af164abb5e3ddb129b2e916a01505575ba3fc82d5255a",
+        "leaf": false,
+        "node_run_ids": [
+          "nrun_MKwDWs4GY6-GJvSr"
+        ],
+        "planning_operation_id": null,
+        "allowed_actions": [
+          "pause",
+          "stop"
+        ],
+        "accepts_chat_input": true
+      }
+    ],
+    "revision": 3,
+    "updated_at": "2026-11-30T15:20:53.269042+00:00"
+  },
+  "activities": [
+    {
+      "schema_version": 1,
+      "activity_id": "act_tool_tex_KMGtA_AO70e1KEHM",
+      "revision": 1,
+      "kind": "tool",
+      "state": "waiting",
+      "origin": "tool_executor",
+      "identity": {
+        "workspace_id": "ws_maIivAPXu6KMdE5p",
+        "root_session_id": "ses_69YLlnI3RqWnNh9W",
+        "source_session_id": "ses_69YLlnI3RqWnNh9W",
+        "agent_run_id": "arun_7FA6isry4QCNGHwt",
+        "turn_id": "turn_FTsBHe5YYtNXZY09",
+        "tool_execution_id": "tex_KMGtA_AO70e1KEHM",
+        "call_id": "call_ddfacf8e97056d40110b03fa4e08432423589b8c37a7310f23b3795820f3fa1f"
+      },
+      "payload": {
+        "kind": "tool",
+        "tool_name": "update_configuration",
+        "call_id": "call_ddfacf8e97056d40110b03fa4e08432423589b8c37a7310f23b3795820f3fa1f",
+        "tool_execution_id": "tex_KMGtA_AO70e1KEHM",
+        "ordinal": 1,
+        "total": null,
+        "exit_code": null
+      },
+      "started_at": "2026-11-30T15:20:53+00:00",
+      "updated_at": "2026-11-30T15:20:53+00:00",
+      "ended_at": null,
+      "last_activity_at": null,
+      "safe_title": "update_configuration",
+      "safe_summary": null,
+      "preview_ref": null,
+      "content_ref": null,
+      "truncated": false,
+      "availability": "unsaved"
+    }
+  ],
+  "acceptance_tasks": [
+    {
+      "task": {
+        "task_run_id": "task_workflow_c816014d025c0c2e4e7af164abb5e3ddb129b2e916a01505575ba3fc82d5255a",
+        "session_id": "ses_workflow_c816014d025c0c2e4e7af164abb5e3ddb129b2e916a01505575ba3fc82d5255a",
+        "purpose": "user",
+        "status": "ready_for_acceptance",
+        "attempt": 1,
+        "row_version": 2,
+        "created_at": "2026-11-30T15:20:53Z",
+        "updated_at": "2026-11-30T15:20:53Z",
+        "accepted_at": null,
+        "closed_at": null
+      },
+      "summary": "Workflow 'Two phase pipeline' completed with result succeeded.",
+      "workflow_run_id": "wrun_Xg3lIuL6Vnrh0Okm"
+    },
+    {
+      "task": {
+        "task_run_id": "task_0n9gg-UUcesqS7Mg",
+        "session_id": "ses_I3JxVCQxy0Et8FLq",
+        "purpose": "user",
+        "status": "ready_for_acceptance",
+        "attempt": 1,
+        "row_version": 4,
+        "created_at": "2026-11-30T15:20:53Z",
+        "updated_at": "2026-11-30T15:20:53Z",
+        "accepted_at": null,
+        "closed_at": null
+      },
+      "summary": "TaskRun task_0n9gg-UUcesqS7Mg is ready_for_acceptance.",
+      "workflow_run_id": null
+    }
+  ],
+  "current_task": {
+    "task_run_id": "task_0n9gg-UUcesqS7Mg",
+    "session_id": "ses_I3JxVCQxy0Et8FLq",
+    "purpose": "user",
+    "status": "ready_for_acceptance",
+    "attempt": 1,
+    "row_version": 4,
+    "created_at": "2026-11-30T15:20:53Z",
+    "updated_at": "2026-11-30T15:20:53Z",
+    "accepted_at": null,
+    "closed_at": null
+  },
+  "idle_execution": {
+    "protocol_version": 1,
+    "owner": null,
+    "state": "idle",
+    "phase": null,
+    "agent_run_id": null,
+    "workflow_run_id": null,
+    "root_session_id": null,
+    "leaf": false,
+    "node_run_ids": [],
+    "planning_operation_id": null,
+    "allowed_actions": [],
+    "accepts_chat_input": true,
+    "executions": [],
+    "revision": 1,
+    "updated_at": "2026-11-30T15:20:53.422356+00:00"
+  }
+}

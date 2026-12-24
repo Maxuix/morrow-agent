@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import type { FileTarget } from '../../state/inspector'
 import { parseFileHref } from './inlineLinks'
 
@@ -15,21 +15,23 @@ export function safeLink(value: string): string | null {
 }
 
 export function CopyButton({ text, label = '复制' }: { text: string; label?: string }) {
-  const [status, setStatus] = useState('')
-  return (
-    <button
-      className="editor-button"
-      type="button"
-      onClick={() =>
-        void navigator.clipboard.writeText(text).then(
-          () => setStatus('已复制'),
-          () => setStatus('复制失败，请选择文本复制'),
-        )
-      }
-    >
-      {status || label}
-    </button>
-  )
+  const [feedback, setFeedback] = useState<{text: string; reset: boolean} | null>(null)
+  useEffect(() => {
+    if (!feedback?.reset) return
+    const timer = window.setTimeout(() => setFeedback(null), 2000)
+    return () => window.clearTimeout(timer)
+  }, [feedback])
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setFeedback({text:'已复制', reset:true})
+    } catch {
+      setFeedback({text:'复制失败，请选择文本复制', reset:false})
+    }
+  }
+  return <button className="editor-button" type="button" onClick={() => void copy()}>
+    {feedback?.text ?? label}
+  </button>
 }
 
 /** 本地文件链接：点击只在右侧面板打开，绝不直接导航。 */
@@ -38,24 +40,41 @@ export function FileLink({
   href,
   onOpenFile,
   currentVersion = false,
+  markCurrentFile = false,
 }: {
   label: string
   href: string
   onOpenFile?: (target: FileTarget) => void
   /** Historical body: an inline link can only open the current workspace file. */
   currentVersion?: boolean
+  /** 结果正文中的文件链接显式提示“查看当前文件”，避免误以为是本次历史差异。 */
+  markCurrentFile?: boolean
 }) {
   const target = parseFileHref(href)
   if (target === null) return <span>{label}</span>
   if (onOpenFile === undefined) return <code>{label}</code>
+  const accessibleLabel = markCurrentFile
+    ? label === target.path
+      ? `${label}（查看当前工作区文件，非本次历史差异）`
+      : `${label}（查看当前文件：${target.path}，非本次历史差异）`
+    : currentVersion
+      ? label === target.path
+        ? `${label}（打开当前工作区版本，历史正文）`
+        : `${label}（打开当前工作区版本：${target.path}，历史正文）`
+      : label === target.path
+        ? `${label}（打开当前工作区文件）`
+        : `${label}（打开当前工作区文件 ${target.path}）`
   return (
     <button
       type="button"
       className="chat-file-link"
+      aria-label={accessibleLabel}
       title={
-        currentVersion
-          ? `打开当前工作区版本 ${target.path}（历史正文）`
-          : `在右侧打开 ${target.path}`
+        markCurrentFile
+          ? `查看当前文件 ${target.path}（非本次历史差异）`
+          : currentVersion
+            ? `打开当前工作区版本 ${target.path}（历史正文）`
+            : `打开当前工作区文件 ${target.path}`
       }
       onClick={() =>
         onOpenFile({

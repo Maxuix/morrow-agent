@@ -34,6 +34,7 @@ def permission_routes(host, parse):
                         run_cursor=params.get("run_cursor"),
                         grant_cursor=params.get("grant_cursor"),
                         scope_cursor=params.get("scope_cursor", ""),
+                        scope_approval_id=params.get("scope_approval_id"),
                     )
                 )
             )

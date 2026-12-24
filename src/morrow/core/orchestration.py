@@ -45,6 +45,8 @@ class TaskClassification(PlanningFacts):
 class TaskFeatures(TaskClassification):
     user_requested_roles: tuple[SlotName, ...] = Field(default=(), max_length=16)
     user_excluded_roles: tuple[SlotName, ...] = Field(default=(), max_length=16)
+    suggested_roles: tuple[SlotName, ...] = Field(default=(), max_length=16)
+    preferred_role_exclusions: tuple[SlotName, ...] = Field(default=(), max_length=16)
     workspace_constraints: tuple[SafeLine, ...] = Field(default=(), max_length=32)
 
 

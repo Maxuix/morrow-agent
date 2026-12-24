@@ -167,3 +167,12 @@ describe('layeredPositions', () => {
     expect([...before.entries()]).toEqual([...after.entries()])
   })
 })
+
+it('distinguishes inherited producers from queued steps and honors fresh executions', () => {
+  const graph = parseRevision(revisionDump(['old', 'next', 'again'].map(id => agentNode(id))))!
+  const inherited = ['old', 'again'].map(source_node_id => ({ source_node_id }))
+  const layout = buildGraphLayout(graph, [nodeView('again', 'running')], { inherited })
+  expect(Object.fromEntries(layout.nodes.map(n => [n.id, n.data.status]))).toEqual({
+    old: 'inherited', next: 'queued', again: 'running',
+  })
+})

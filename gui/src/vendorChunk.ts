@@ -41,13 +41,13 @@ export function vendorChunk(id: string): string | undefined {
   if (id.includes('@xyflow')) return 'vendor-xyflow'
   if (MARKDOWN_VENDOR.some(marker => id.includes(marker))) return 'vendor-markdown'
   // CodeMirror is split along its one-way dependency order: the Lezer
-  // runtime is a leaf, CodeMirror core and the React wrapper sit above it,
+  // runtime is a leaf, CodeMirror core sits above it,
   // and the language packs are leaves of the core. Any other grouping makes
   // two chunks import each other and breaks the built GUI at load (observed
   // in the browser acceptance), while each file must stay under the gate.
   if (id.includes('@lezer/')) return 'vendor-codemirror-lezer'
   if (id.includes('@codemirror/lang-')) return 'vendor-codemirror-languages'
-  if (id.includes('@codemirror/') || id.includes('@uiw/')) return 'vendor-codemirror'
+  if (id.includes('@codemirror/')) return 'vendor-codemirror'
   if (
     id.includes('react-dom') ||
     id.includes('/react/') ||

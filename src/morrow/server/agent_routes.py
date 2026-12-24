@@ -41,7 +41,9 @@ class PresetPreferenceWrite(CommandRequest):
 class AgentQuickSaveWrite(CommandRequest):
     name: str = Field(min_length=1, max_length=128)
     purpose: str = Field(default="", max_length=2048)
-    prompt: str = Field(default="", max_length=32768)
+    prompt: str = Field(min_length=1, max_length=8192)
+    save_as: bool = False
+    base_definition_id: str | None = Field(default=None, max_length=64)
     tools: Literal["all"] | tuple[str, ...] = "all"
     model: ModelRef | None = None
     generation: GenerationChoice | None = None
@@ -71,22 +73,35 @@ def preference_service(c) -> AgentPresetPreferenceService:
     )
 
 
-def agent_routes(host, parse_body, context=None):
-    def resolve(request):
-        if context is not None:
-            return context(request)
-        workspace_id = request.path_params.get("workspace_id", host.context.workspace_id)
-        registry = host.context.workspaces
+def agent_routes(host, parse_body):
+    def resolve(workspace_id, *, write=False):
+        current = host.context
+        target = current.workspace_id if workspace_id is None else workspace_id
+        registry = current.workspaces
         if registry is not None:
-            return registry.get(workspace_id)
-        if workspace_id != host.context.workspace_id:
+            resolved = registry.get(target)
+            if write:
+                registry.check_admission()
+            return resolved
+        if target != current.workspace_id:
             raise ApplicationError(ApplicationErrorCode.CROSS_WORKSPACE, "Unknown workspace scope")
-        return host.context
+        return current
+
+    def write_commands(workspace_id, command_id):
+        c = resolve(workspace_id, write=True)
+        # Application receipt IDs are unique in the shared store. Reject a
+        # collision before a YAML write can outlive a failed receipt insert.
+        if command_id and c.journal.has_foreign_application_command_receipt(
+            c.workspace_id, command_id
+        ):
+            raise ApplicationError(ApplicationErrorCode.CONFLICT, "Command ID is already in use")
+        return c, ServerCommands(c)
 
     async def presets(request):
-        c = resolve(request)
+        workspace_id = request.path_params["workspace_id"]
 
         def query():
+            c = resolve(workspace_id)
             service = preference_service(c)
             document = service.document()
             commands = ServerCommands(c)
@@ -128,7 +143,7 @@ def agent_routes(host, parse_body, context=None):
         return JSONResponse(await host.execute_query(query))
 
     async def preference(request):
-        c = resolve(request)
+        workspace_id = request.path_params["workspace_id"]
         definition_id = request.path_params["definition_id"]
         body = await parse_body(request, PresetPreferenceWrite)
         if body.definition_id != definition_id:
@@ -141,7 +156,7 @@ def agent_routes(host, parse_body, context=None):
             )
 
         def apply_preference():
-            commands = ServerCommands(c)
+            c, commands = write_commands(workspace_id, body.command_id)
 
             def apply():
                 document = preference_service(c).set(
@@ -156,14 +171,13 @@ def agent_routes(host, parse_body, context=None):
                 }, definition_id
 
             def rebuild(_):
-                document = preference_service(c).document()
-                preference = document.preference_for(definition_id)
+                # The verified request identifies both the preference and its original revision.
                 return {
                     "definition_id": definition_id,
-                    "revision": document.revision,
-                    "preference": preference.model_dump(mode="json", exclude={"definition_id"})
-                    if preference
-                    else None,
+                    "revision": body.expected_revision + 1,
+                    "preference": body.preference.model_dump(
+                        mode="json", exclude={"definition_id"}
+                    ),
                 }
 
             value, receipt = commands._idempotent(
@@ -183,15 +197,42 @@ def agent_routes(host, parse_body, context=None):
         return JSONResponse(await host.execute_command(apply_preference))
 
     async def quick_save(request):
-        c = resolve(request)
+        workspace_id = request.path_params.get("workspace_id")
         body = await parse_body(request, AgentQuickSaveWrite)
 
         def apply_quick_save():
-            commands = ServerCommands(c)
+            c, commands = write_commands(workspace_id, body.command_id)
+
+            command_id = body.command_id or c.api.id_source.new_id("cmd")
+            definition_id = (
+                body.base_definition_id
+                if body.base_definition_id and not body.save_as
+                else derive_definition_id(body.name)
+            )
+
+            def response(version_id):
+                view = commands.catalog_agent_definition(definition_id)["agent_definition"]
+                return {
+                    "definition_id": definition_id,
+                    "available_version_id": version_id,
+                    "enabled": (view.get("head") or {}).get("version_id") == version_id
+                    and bool((view.get("head") or {}).get("enabled"))
+                    and not view["revoked"],
+                    "agent_definition": view,
+                }
 
             def apply():
-                definition_id = derive_definition_id(body.name)
                 try:
+                    base = body.base_definition_id
+                    existing = c.management._desired_agent_source(base or definition_id)
+                    if base and (existing is None or base.startswith("builtin_")):
+                        raise ValueError("Agent edit source conflict")
+                    if body.save_as and (
+                        not base or base == definition_id or body.expected_head_revision
+                    ):
+                        raise ValueError("Agent copy identity conflict")
+                    if base and base == definition_id and existing.name != body.name:
+                        raise ValueError("Agent name conflict: choose a distinct name")
                     source = build_quick_save_source(
                         AgentQuickSaveFields(
                             name=body.name,
@@ -201,14 +242,27 @@ def agent_routes(host, parse_body, context=None):
                             model=body.model,
                             generation=body.generation,
                         ),
-                        existing=c.management._desired_agent_source(definition_id),
+                        existing=existing,
+                        definition_id=definition_id,
+                        preserve=({"tools", "generation", "model"} - body.model_fields_set)
+                        if existing
+                        else set(),
                         catalog=c.management.agent_publication.catalog,
                     )
+                    if not body.expected_head_revision and (not base or base != definition_id):
+                        doc = c.management.agent_sources.load(c.workspace_id)
+                        target = next(
+                            (x for x in doc.definitions if x.definition_id == definition_id), None
+                        )
+                        if target and not (
+                            target == source and doc.revision == body.expected_source_revision + 1
+                        ):
+                            raise ValueError("Agent name conflict: choose a distinct name")
                     result = c.management.save_and_publish_agent(
                         source,
                         expected_source_revision=body.expected_source_revision,
                         expected_head_revision=body.expected_head_revision,
-                        command_id=body.command_id,
+                        command_id=command_id,
                     )
                 except ValueError as exc:
                     # Receipt conflicts and empty custom tool lists surface as
@@ -219,40 +273,48 @@ def agent_routes(host, parse_body, context=None):
                         else ApplicationErrorCode.INVALID,
                         str(exc),
                     ) from None
-                view = commands.catalog_agent_definition(result.definition_id)
-                return {
-                    "definition_id": result.definition_id,
-                    "available_version_id": result.available_version_id,
-                    "enabled": result.enabled,
-                    "agent_definition": view["agent_definition"],
-                }, result.definition_id
+                return response(result.available_version_id), result.available_version_id
 
-            value, receipt = commands._idempotent(
-                "agent_quick_save",
-                body.command_id,
-                body.model_dump(mode="json", exclude={"command_id"}),
-                apply,
-                lambda receipt: (
-                    lambda view: {
-                        "definition_id": receipt.result_id,
-                        # The receipt proves this exact published version is the
-                        # admission-checked available version.
-                        "available_version_id": (view.get("published_version") or {}).get(
-                            "version_id"
-                        ),
-                        "enabled": bool((view.get("head") or {}).get("enabled")),
-                        "agent_definition": view,
-                    }
-                )(commands.catalog_agent_definition(receipt.result_id)["agent_definition"]),
-                result_kind="agent_definition",
+            def rebuild(receipt):
+                if receipt.result_kind == "agent_version":
+                    return response(receipt.result_id)
+                raise ApplicationError(
+                    ApplicationErrorCode.NEEDS_RECOVERY, "Original Agent version unavailable"
+                )
+
+            payload = body.model_dump(
+                mode="json", exclude={"command_id", "base_definition_id", "save_as"}
+            )
+            if body.base_definition_id:
+                payload["base_definition_id"] = body.base_definition_id
+            if body.save_as:
+                payload["save_as"] = True
+            if body.expected_head_revision or body.base_definition_id:
+                payload["provided"] = sorted(
+                    body.model_fields_set & {"tools", "model", "generation"}
+                )
+            # External YAML is recoverable on retry. Never automatically replay I/O
+            # inside a retryable database transaction.
+            value, receipt = c.journal.transact_once(
+                lambda _: commands._idempotent(
+                    "agent_quick_save",
+                    command_id,
+                    payload,
+                    apply,
+                    rebuild,
+                    result_kind="agent_version",
+                )
             )
             return {**value, "receipt": receipt.model_dump(mode="json")}
 
         return JSONResponse(await host.execute_command(apply_quick_save))
 
     root = "/v1/workspaces/{workspace_id}/agent-presets"
+    quick_save_path = "/v1/agent-definitions/quick-save"
     return [
         Route(root, presets),
         Route(root + "/{definition_id}", preference, methods=["PUT"]),
-        Route("/v1/agent-definitions/quick-save", quick_save, methods=["POST"]),
+        Route(quick_save_path, quick_save, methods=["POST"]),
+        # Parse the body before resolving on Core, without the generic scoped wrapper.
+        Route("/v1/workspaces/{workspace_id}" + quick_save_path[3:], quick_save, methods=["POST"]),
     ]

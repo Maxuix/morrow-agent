@@ -185,9 +185,29 @@ class MemorySelector:
                 and head.knowledge_id not in known_head_ids
             ):
                 extra_heads.append(head)
+                known_head_ids.add(head.knowledge_id)
+        # Lexical candidates are bounded independently of the alphabetical head page.
+        for revision_id in lexical:
+            hit = txn.get_project_knowledge_revision(query.workspace_id, revision_id)
+            if hit is None or hit.knowledge_id in known_head_ids:
+                continue
+            head = txn.get_project_knowledge_head(query.workspace_id, hit.knowledge_id)
+            if (
+                head
+                and head.status is ProjectKnowledgeStatus.ACTIVE
+                and head.current_revision_id == revision_id
+            ):
+                extra_heads.append(head)
+                known_head_ids.add(head.knowledge_id)
         heads = tuple(heads) + tuple(extra_heads)
         candidates: list[_SelectionCandidate] = []
         for head in heads:
+            if (
+                head.current_revision_id not in lexical
+                and head.semantic_key not in explicit_keys
+                and head.category not in requested_categories
+            ):
+                continue
             revision = self._current_revision(txn, query.workspace_id, head)
             if revision is None or not self._eligible_revision(revision, now):
                 continue

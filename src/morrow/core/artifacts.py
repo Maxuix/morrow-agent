@@ -82,6 +82,7 @@ class ArtifactState(StrEnum):
     AVAILABLE = "available"
     MISSING = "missing"
     CORRUPT = "corrupt"
+    EXPIRED = "expired"
 
 
 class ArtifactProvenanceKind(StrEnum):
@@ -245,6 +246,11 @@ class ArtifactMetadata(ProtocolModel):
 
     @model_validator(mode="after")
     def validate_scope_and_budget(self) -> ArtifactMetadata:
+        if self.state is ArtifactState.EXPIRED and (
+            self.kind is not ArtifactKind.WORKSPACE_SNAPSHOT
+            or self.retention is ArtifactRetention.PINNED
+        ):
+            raise ValueError("only standard workspace snapshots may expire")
         if (
             self.text_safety_profile is TextSafetyProfile.COMPUTER_USE_TRANSPARENT
             and self.kind is not ArtifactKind.COMPUTER_OBSERVATION
@@ -273,14 +279,6 @@ class ArtifactMetadata(ProtocolModel):
     @property
     def filename(self) -> str:
         return f"{self.artifact_id}{ARTIFACT_FILE_SUFFIX}"
-
-    @property
-    def provenance(self) -> tuple[ArtifactProvenanceRef, ...]:
-        return self.provenance_refs
-
-    @property
-    def retention_state(self) -> ArtifactRetention:
-        return self.retention
 
 
 @dataclass(frozen=True)

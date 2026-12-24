@@ -7,23 +7,16 @@ import getpass
 import json
 import sys
 import warnings
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
 import typer
-from prompt_toolkit import PromptSession
 
-from morrow.adapters.credentials.keyring import CredentialAccessError, environment_credential
-from morrow.adapters.local.sandbox import default_sandbox_backend
+from morrow.adapters.credentials.environment import environment_credential
 from morrow.adapters.registry import DEFAULT_PROVIDER_PRESET, PRESETS
-from morrow.adapters.state.journal import SqliteOperationalJournal
 from morrow.adapters.state.operational import OperationalStore
 from morrow.adapters.state.preference_yaml import PreferenceYamlStore
-from morrow.application.backup import BackupBundleError
-from morrow.application.doctor import OperationalDoctor
-from morrow.application.orchestrator import DispatchResult
 from morrow.application.preferences.inbox import PreferenceInboxError
 from morrow.application.preferences.queries import PreferenceQueries
 from morrow.application.preferences.tool import (
@@ -32,18 +25,11 @@ from morrow.application.preferences.tool import (
     PreferenceManagementService,
 )
 from morrow.application.preferences.writer import PreferenceWriter
-from morrow.bootstrap import (
-    build_application,
-    build_computer_use_lifecycle,
-    build_operational_api,
-    build_operational_services,
-    build_session_application,
-)
 from morrow.core.application import ApplicationError, ApplicationErrorCode
 from morrow.core.capabilities import PermissionPreset, PermissionProfile
+from morrow.core.credentials import CredentialAccessError
 from morrow.core.learning import LearningReviewStatus
 from morrow.core.models import (
-    AgentEvent,
     GenerationOptions,
     ModelErrorCode,
     ModelProviderError,
@@ -59,20 +45,22 @@ from morrow.core.store import StorageError, StorageErrorCode, StoreOpenMode
 from morrow.interfaces.approval_cli import approval_app
 from morrow.interfaces.attach_cli import register as _register_attach
 from morrow.interfaces.changes_cli import changes_app
+from morrow.interfaces.cli_support import build_cli_application
 from morrow.interfaces.computer_cli import computer_app
 from morrow.interfaces.gui_cli import register as _register_gui
-from morrow.interfaces.headless_diagnostics import HeadlessDiagnostics
 from morrow.interfaces.learning_cli import learning_app, memory_app
-from morrow.interfaces.management_cli import management_app
+from morrow.interfaces.management_cli import context_app, management_app
 from morrow.interfaces.mcp_cli import mcp_app
 from morrow.interfaces.preferences_cli import preference_inbox_app
 from morrow.interfaces.serve_cli import register as _register_serve
 from morrow.interfaces.skills_cli import skill_app
-from morrow.interfaces.terminal import Terminal, TerminalApprovalPort, run_repl
 from morrow.interfaces.workflow_cli import agent_app, workflow_app
-from morrow.runtime.durable_log import restore_conversation_log
 from morrow.runtime.tools import ToolExecutionError
-from morrow.services.workspace import WorkspaceError, WorkspaceWriterLock
+from morrow.services.workspace import (
+    WorkspaceError,
+    WorkspaceWriterLock,
+    capture_directory_entity,
+)
 
 app = typer.Typer(help="Morrow（承序）工作空间终端 Agent。")
 provider_app = typer.Typer(help="Provider 管理。")
@@ -91,6 +79,7 @@ app.add_typer(changes_app, name="changes")
 app.add_typer(computer_app, name="computer")
 app.add_typer(skill_app, name="skill")
 app.add_typer(management_app, name="manage")
+app.add_typer(context_app, name="context")
 app.add_typer(provider_app, name="provider")
 app.add_typer(model_app, name="model")
 app.add_typer(workspace_app, name="workspace")
@@ -114,10 +103,7 @@ _register_attach(app)
 _register_gui(app)
 
 
-def _secret(provider_id: str = DEFAULT_PROVIDER_PRESET) -> str:
-    configured = environment_credential(provider_id)
-    if configured:
-        return configured
+def _secret() -> str:
     recovery_message = (
         "无法安全读取凭据；请在交互终端中重试，或通过对应 Provider 的环境变量提供凭据。"
     )
@@ -163,6 +149,8 @@ def root(
     if ctx.invoked_subcommand:
         return
     if permission_mode is PermissionPreset.AUTO_SANDBOXED:
+        from morrow.adapters.local.sandbox import default_sandbox_backend
+
         capability = default_sandbox_backend().probe()
         if not capability.supported:
             typer.echo(
@@ -170,7 +158,7 @@ def root(
                 err=True,
             )
             raise typer.Exit(code=2)
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     global_state = application.global_store.load()
     if global_state.status.value != "ok":
         typer.echo(
@@ -178,20 +166,61 @@ def root(
             err=True,
         )
         raise typer.Exit(code=2)
-    resolution = application.workspace_service.resolve(dir)
+    preview = application.workspace_service.preview_open(dir)
+    if preview["outcome"] == "invalid_path":
+        resolution = application.workspace_service.resolve(dir)
+    else:
+        if preview["scope_widened"]:
+            typer.echo(
+                f"提示：输入路径 {preview['canonical_path']} 解析为项目根目录 {preview['resolved_root']}"
+            )
+        if preview["outcome"] == "revive_removed" and preview["matched_workspace"]:
+            matched = preview["matched_workspace"]
+            typer.echo(
+                f"将恢复已移除的工作空间：{matched['workspace_id']} ({matched['display_name']})"
+            )
+        if preview["stale_similar_workspaces"]:
+            for similar in preview["stale_similar_workspaces"]:
+                typer.echo(
+                    f"发现同名失效工作空间 {similar['workspace_id']}（原路径：{similar['path']}）；"
+                    f"如需保留原历史请执行：morrow workspace relink {similar['workspace_id']} --dir {preview['resolved_root']}"
+                )
+        resolution = application.workspace_service.resolve(dir)
     if resolution.status == "candidate":
         candidate = resolution.candidate
         typer.echo(f"发现新工作空间：{candidate.display_name} ({candidate.path})")
         if not typer.confirm("确认登记此工作空间？"):
             raise typer.Exit(code=2)
-        identity = application.workspace_service.confirm(resolution)
+        expected_root = preview.get("resolved_root")
+        expected_input_entity = capture_directory_entity(dir)
+        expected_entity = capture_directory_entity(Path(expected_root)) if expected_root else None
+        identity = application.workspace_service.confirm(
+            resolution,
+            input_path=dir,
+            expected_revision=preview.get("revision"),
+            expected_root=expected_root,
+            verify_entity=(
+                (
+                    lambda p: (
+                        capture_directory_entity(p) == expected_entity
+                        and capture_directory_entity(dir) == expected_input_entity
+                    )
+                )
+                if expected_entity is not None
+                else None
+            ),
+        )
     else:
         identity = resolution.identity
     try:
+        expectation = application.workspace_service.capture_identity_expectation(
+            identity, input_path=dir
+        )
         with WorkspaceWriterLock(application.data_root, identity.workspace_id):
+            verified = application.workspace_service.verify_locked_identity(expectation)
             code = _run_workspace(
                 application,
-                identity=identity,
+                identity=verified,
                 permission_profile=PermissionProfile.from_preset(permission_mode),
                 resume_session_id=session_id,
             )
@@ -204,297 +233,24 @@ def root(
     raise typer.Exit(code=code)
 
 
-class HeadlessApprovalPort:
-    """Fail-closed approval adapter for the non-interactive one-shot command."""
-
-    def __init__(self) -> None:
-        self.needs_approval = False
-
-    async def request(self, _request) -> None:
-        self.needs_approval = True
-        return None
-
-
-def _headless_dump(value):
-    if value is None:
-        return None
-    if hasattr(value, "model_dump"):
-        return value.model_dump(mode="json")
-    if isinstance(value, dict):
-        return {str(key): _headless_dump(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_headless_dump(item) for item in value]
-    return value
-
-
-def _headless_echo(kind: str, **payload) -> None:
-    record = {"schema_version": 1, "kind": kind, **payload}
-    typer.echo(
-        json.dumps(
-            record,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        )
-    )
-
-
-@dataclass(frozen=True)
-class _HeadlessStreamResult:
-    terminal_event: AgentEvent | None = None
-    dispatch: DispatchResult | None = None
-    started_turn_id: str | None = None
-    started_session_id: str | None = None
-    failed: bool = False
-    cancelled: bool = False
-
-
-def _safe_stop_reason(value) -> str | None:
-    if not isinstance(value, str) or not value or len(value) > 64:
-        return None
-    if any(character.isspace() for character in value):
-        return None
-    if not value.replace("_", "").isalnum():
-        return None
-    return value
-
-
-async def _headless_stream(
-    session_app,
-    prompt: str,
-    *,
-    reasoning_effort: str | None = None,
-    run_timeout_seconds: float | None = None,
-    diagnostics: HeadlessDiagnostics | None = None,
-) -> _HeadlessStreamResult:
-    if run_timeout_seconds is not None:
-        session_app.orchestrator.run_timeout_seconds = run_timeout_seconds
-    if reasoning_effort is not None:
-        prepare_options = session_app.orchestrator.prepare_options
-
-        def prepare_with_reasoning(key):
-            options = dict(prepare_options(key)) if prepare_options is not None else {}
-            generation = GenerationOptions.model_validate(options.get("generation") or {})
-            options["generation"] = GenerationOptions.model_validate(
-                {**generation.model_dump(), "reasoning_effort": reasoning_effort}
-            )
-            return options
-
-        session_app.orchestrator.prepare_options = prepare_with_reasoning
-    terminal_event = None
-    dispatch = None
-    started_turn_id = None
-    started_session_id = None
-    try:
-        async for item in session_app.orchestrator.stream(prompt):
-            if isinstance(item, AgentEvent):
-                _headless_echo("agent_event", event=_headless_dump(item))
-                if diagnostics is not None:
-                    try:
-                        diagnostics.record_event(item)
-                    except Exception as exc:
-                        typer.echo(f"headless diagnostics stopped: {type(exc).__name__}", err=True)
-                        diagnostics = None
-                if item.type == "turn.started":
-                    started_turn_id = item.turn_id
-                    started_session_id = item.session_id
-                if item.type == "turn.completed":
-                    terminal_event = item
-            elif isinstance(item, DispatchResult):
-                dispatch = item
-    except asyncio.CancelledError:
-        if diagnostics is not None:
-            try:
-                diagnostics.snapshot()
-            except Exception:
-                pass
-        return _HeadlessStreamResult(
-            terminal_event=terminal_event,
-            dispatch=dispatch,
-            started_turn_id=started_turn_id,
-            started_session_id=started_session_id,
-            failed=terminal_event is None,
-            cancelled=True,
-        )
-    except Exception as exc:
-        if diagnostics is not None:
-            try:
-                diagnostics.record_error(exc, "headless_stream")
-                diagnostics.snapshot()
-            except Exception:
-                pass
-        return _HeadlessStreamResult(
-            terminal_event=terminal_event,
-            dispatch=dispatch,
-            started_turn_id=started_turn_id,
-            started_session_id=started_session_id,
-            # A committed Turn can still be followed by failed dispatch or
-            # outcome finalization. Its metrics remain valid, but the headless
-            # invocation must not report success for the whole operation.
-            failed=True,
-            cancelled=False,
-        )
-    return _HeadlessStreamResult(
-        terminal_event=terminal_event,
-        dispatch=dispatch,
-        started_turn_id=started_turn_id,
-        started_session_id=started_session_id,
-    )
-
-
-def _headless_ids(session_app, terminal_event):
-    if terminal_event is None:
-        # Slash commands, preflight failures and stream failures do not admit a
-        # new AgentRun. Never attribute their terminal record to a previous one.
-        return None, None, None, None
-    session = getattr(session_app, "session", None)
-    persistence = getattr(session_app, "persistence", None)
-    committer = getattr(session, "committer", None)
-    session_id = getattr(session, "session_id", None)
-    agent_run_id = getattr(persistence, "current_agent_run_id", None) or getattr(
-        committer, "current_agent_run_id", None
-    )
-    task_run_id = getattr(persistence, "current_task_run_id", None) or getattr(
-        committer, "current_task_run_id", None
-    )
-    turn_id = getattr(persistence, "current_turn_id", None) or getattr(
-        committer, "current_turn_id", None
-    )
-    if terminal_event is not None:
-        session_id = session_id or terminal_event.session_id
-        turn_id = turn_id or terminal_event.turn_id
-    return session_id, task_run_id, agent_run_id, turn_id
-
-
-def _headless_terminal_record(
-    session_app,
-    terminal_event,
-    dispatch: DispatchResult | None,
-    *,
-    stream_failed: bool = False,
-    cancelled: bool = False,
-    started_turn_id: str | None = None,
-    started_session_id: str | None = None,
-    needs_approval: bool = False,
-) -> bool:
-    # A stream that never started a turn must not inherit the previous run.
-    if terminal_event is None and started_turn_id is None:
-        session_id = task_run_id = agent_run_id = turn_id = None
-    elif terminal_event is not None:
-        session_id, task_run_id, agent_run_id, turn_id = _headless_ids(session_app, terminal_event)
-    else:
-        session_id = started_session_id
-        turn_id = started_turn_id
-        task_run_id = None
-        persistence = getattr(session_app, "persistence", None)
-        committer = getattr(getattr(session_app, "session", None), "committer", None)
-        candidate = getattr(persistence, "current_agent_run_id", None) or getattr(
-            committer, "current_agent_run_id", None
-        )
-        agent_run_id = candidate if isinstance(candidate, str) else None
-    observation = None
-    observation_failed = False
-    api = getattr(session_app, "api", None)
-    if agent_run_id is not None and api is not None:
-        getter = getattr(api, "get_agent_run_observation", None)
-        if callable(getter):
-            try:
-                observation = getter(agent_run_id)
-            except Exception:
-                observation_failed = True
-                observation = None
-    observation_payload = _headless_dump(observation) or {}
-    expected_turn_id = started_turn_id or (terminal_event.turn_id if terminal_event else None)
-    expected_session_id = started_session_id or (
-        terminal_event.session_id if terminal_event else None
-    )
-    unconfirmed_run = expected_turn_id is not None and (
-        observation_payload.get("turn_id") != expected_turn_id
-        or observation_payload.get("session_id") != expected_session_id
-        or observation_payload.get("agent_run_id") != agent_run_id
-    )
-    if unconfirmed_run:
-        # A stale or unavailable observation cannot confirm an AgentRun ID.
-        observation_payload = {}
-        agent_run_id = None
-        task_run_id = None
-        session_id = expected_session_id
-        turn_id = expected_turn_id
-    elif observation_payload:
-        session_id = observation_payload.get("session_id", session_id)
-        task_run_id = observation_payload.get("task_run_id", task_run_id)
-        agent_run_id = observation_payload.get("agent_run_id", agent_run_id)
-        turn_id = observation_payload.get("turn_id", turn_id)
-    metrics = observation_payload.get("terminal_metrics")
-    if not isinstance(metrics, dict):
-        metrics = None
-    requests = observation_payload.get("requests")
-    if isinstance(requests, list):
-        request_count = len(requests)
-    elif isinstance(metrics, dict) and isinstance(metrics.get("model_attempts"), int):
-        request_count = metrics.get("model_attempts")
-    else:
-        request_count = None
-    finish_reason = terminal_event.payload.get("finish_reason") if terminal_event else None
-    stop_reason = None
-    if isinstance(metrics, dict):
-        stop_reason = _safe_stop_reason(metrics.get("stop_code")) or _safe_stop_reason(
-            metrics.get("finish_reason")
-        )
-    if stop_reason is None and terminal_event is not None:
-        stop_reason = _safe_stop_reason(
-            terminal_event.payload.get("stop_code")
-        ) or _safe_stop_reason(finish_reason)
-    if stop_reason is None and (stream_failed or cancelled):
-        stop_reason = "cancelled" if cancelled else "error"
-    if terminal_event is not None:
-        if cancelled:
-            stop_reason = "post_turn_cancelled"
-        elif stream_failed:
-            stop_reason = "post_turn_error"
-    if needs_approval and not stream_failed and not cancelled:
-        stop_reason = "needs_approval"
-    dispatch_degraded = bool(getattr(dispatch, "degraded", False))
-    successful = (
-        not needs_approval
-        and not stream_failed
-        and not cancelled
-        and not observation_failed
-        and not dispatch_degraded
-        and terminal_event is not None
-        and finish_reason == "stop"
-        and metrics is not None
-        and metrics.get("finish_reason") == "stop"
-    )
-    fingerprint = None
-    if agent_run_id is not None and api is not None and not unconfirmed_run:
-        getter = getattr(api, "get_agent_run_fingerprint", None)
-        if callable(getter):
-            try:
-                fingerprint = getter(agent_run_id)
-            except Exception:
-                pass
-    _headless_echo(
-        "run.completed",
-        agent_run_id=agent_run_id,
-        session_id=session_id,
-        task_run_id=task_run_id,
-        turn_id=turn_id,
-        metrics=metrics,
-        request_count=request_count,
-        stop_reason=stop_reason,
-        fingerprint=fingerprint,
-    )
-    return successful
-
-
 @app.command("run")
 def run_headless(
-    prompt_arg: str | None = typer.Argument(None, metavar="[PROMPT]"),
-    prompt_option: str | None = typer.Option(None, "--prompt"),
-    workspace: Path | None = typer.Option(None, "--workspace"),
-    state_root: Path | None = typer.Option(None, "--state-root"),
+    prompt_arg: str | None = typer.Argument(
+        None,
+        metavar="[PROMPT]",
+        help="普通任务提示词（与 --prompt 二选一；不支持 /accept 等本地命令）。",
+    ),
+    prompt_option: str | None = typer.Option(
+        None,
+        "--prompt",
+        help="普通任务提示词（与位置参数 [PROMPT] 二选一；不支持本地命令）。",
+    ),
+    workspace: Path | None = typer.Option(
+        None,
+        "--workspace",
+        help="已注册工作区路径（必填；headless 模式不触发交互式登记确认）。",
+    ),
+    state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
     permission_mode: PermissionPreset = typer.Option(
         PermissionPreset.MANUAL,
         "--permission-mode",
@@ -516,128 +272,47 @@ def run_headless(
         None, "--diagnostic-log", help="将脱敏运行诊断持续写入 JSONL 文件。"
     ),
 ) -> None:
-    """Run one ordinary prompt and emit versioned JSONL records only."""
+    """非交互运行单次普通提示，仅向 stdout 输出 schema_version=2 的 JSONL 记录。"""
+
+    def _reject(detail: str) -> typer.Exit:
+        typer.echo(f"headless_outcome=start_rejected: {detail}", err=True)
+        return typer.Exit(code=2)
 
     if workspace is None:
-        typer.echo("headless run requires an explicit --workspace", err=True)
-        raise typer.Exit(code=2)
+        raise _reject("headless run requires an explicit --workspace")
     if prompt_arg is not None and prompt_option is not None:
-        typer.echo("provide the prompt either as an argument or with --prompt", err=True)
-        raise typer.Exit(code=2)
+        raise _reject("provide the prompt either as an argument or with --prompt")
     prompt = prompt_option if prompt_option is not None else prompt_arg
     if prompt is None or not prompt.strip():
-        typer.echo("headless run requires an explicit prompt", err=True)
-        raise typer.Exit(code=2)
+        raise _reject("headless run requires an explicit prompt")
+    from morrow.application.command_catalog import validate_headless_prompt
+
+    if (prompt_error := validate_headless_prompt(prompt)) is not None:
+        raise _reject(prompt_error)
     if reasoning_effort is not None:
         try:
             GenerationOptions(reasoning_effort=reasoning_effort)
         except ValueError:
-            typer.echo("invalid --reasoning-effort", err=True)
-            raise typer.Exit(code=2) from None
+            raise _reject("invalid --reasoning-effort") from None
     if run_timeout_seconds is not None:
         from morrow.runtime.deadline import RunDeadline
 
         try:
             RunDeadline.from_seconds(run_timeout_seconds)
         except ValueError:
-            typer.echo("invalid --run-timeout-seconds", err=True)
-            raise typer.Exit(code=2) from None
-    if permission_mode is PermissionPreset.AUTO_SANDBOXED:
-        capability = default_sandbox_backend().probe()
-        if not capability.supported:
-            typer.echo(
-                f"Auto Sandboxed 不可用（{capability.reason}）；不会回退到 Host 执行。", err=True
-            )
-            raise typer.Exit(code=2)
+            raise _reject("invalid --run-timeout-seconds") from None
+    from morrow.interfaces.headless_cli import run
 
-    try:
-        application = build_application(state_root=state_root)
-        resolution = application.workspace_service.resolve(workspace)
-        if resolution.status != "existing" or resolution.identity is None:
-            typer.echo(
-                "headless run requires an already registered workspace; interactive confirmation is disabled",
-                err=True,
-            )
-            raise typer.Exit(code=2)
-        identity = resolution.identity
-        with WorkspaceWriterLock(application.data_root, identity.workspace_id):
-            approval_port = HeadlessApprovalPort()
-            session_app = build_session_application(
-                app=application,
-                identity=identity,
-                approval_port=approval_port,
-                permission_profile=PermissionProfile.from_preset(permission_mode),
-                resume_session_id=resume_session_id,
-                headless=True,
-            )
-            try:
-                diagnostics = (
-                    HeadlessDiagnostics(diagnostic_log, session_app) if diagnostic_log else None
-                )
-            except OSError as exc:
-                typer.echo(f"headless diagnostics unavailable: {type(exc).__name__}", err=True)
-                diagnostics = None
-            try:
-                streamed = asyncio.run(
-                    _headless_stream(
-                        session_app,
-                        prompt,
-                        reasoning_effort=reasoning_effort,
-                        run_timeout_seconds=run_timeout_seconds,
-                        diagnostics=diagnostics,
-                    )
-                )
-            except KeyboardInterrupt:
-                streamed = _HeadlessStreamResult(failed=True, cancelled=True)
-            except Exception as exc:
-                if diagnostics is not None:
-                    try:
-                        diagnostics.record_error(exc, "headless_runner")
-                    except Exception:
-                        pass
-                streamed = _HeadlessStreamResult(failed=True)
-            if streamed.failed or streamed.cancelled:
-                if diagnostics is not None:
-                    try:
-                        diagnostics.record_headless_failure("stream_incomplete")
-                    except OSError:
-                        pass
-                typer.echo("headless run ended before a normal stop", err=True)
-            try:
-                success = _headless_terminal_record(
-                    session_app,
-                    streamed.terminal_event,
-                    streamed.dispatch,
-                    stream_failed=streamed.failed,
-                    cancelled=streamed.cancelled,
-                    started_turn_id=streamed.started_turn_id,
-                    started_session_id=streamed.started_session_id,
-                    needs_approval=approval_port.needs_approval,
-                )
-            except Exception as exc:
-                if diagnostics is not None:
-                    try:
-                        diagnostics.record_error(exc, "headless_terminal")
-                        diagnostics.record_headless_failure("terminal_observation_unavailable")
-                    except Exception:
-                        pass
-                typer.echo("headless run observation is unavailable", err=True)
-                success = False
-            finally:
-                if diagnostics is not None:
-                    try:
-                        diagnostics.close()
-                    except OSError:
-                        pass
-    except typer.Exit:
-        raise
-    except (CredentialAccessError, StorageError, WorkspaceError, ApplicationError, ValueError):
-        typer.echo("headless run could not start safely", err=True)
-        raise typer.Exit(code=2) from None
-    except Exception:
-        typer.echo("headless run could not start safely", err=True)
-        raise typer.Exit(code=2) from None
-    raise typer.Exit(code=0 if success else 2)
+    run(
+        prompt=prompt,
+        workspace=workspace,
+        state_root=state_root,
+        permission_mode=permission_mode,
+        resume_session_id=resume_session_id,
+        reasoning_effort=reasoning_effort,
+        run_timeout_seconds=run_timeout_seconds,
+        diagnostic_log=diagnostic_log,
+    )
 
 
 def _run_workspace(
@@ -647,9 +322,19 @@ def _run_workspace(
     permission_profile: PermissionProfile,
     resume_session_id: str | None = None,
 ) -> int:
+    from prompt_toolkit import PromptSession
+
+    from morrow.bootstrap import (
+        bind_offline_workflow_tools,
+        build_computer_use_lifecycle,
+        build_session_application,
+    )
+    from morrow.interfaces.terminal import Terminal, TerminalApprovalPort, run_repl
+
     if not application.provider_service.current_model():
         typer.echo("尚未配置模型，开始 Provider 引导。")
-        secret = _secret()
+        preset = PRESETS[DEFAULT_PROVIDER_PRESET]
+        secret = None if environment_credential(preset["provider_id"]) else _secret()
         try:
             application.provider_service.add(DEFAULT_PROVIDER_PRESET, secret)
         except CredentialAccessError as exc:
@@ -700,6 +385,8 @@ def _run_workspace(
     except ValueError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from None
+    if resume_session_id is not None:
+        bind_offline_workflow_tools(session_app, application, identity)
     session_app.session.read_only = read_only_workspace
     from morrow.adapters.state.operational import SystemStoreClock
     from morrow.application.computer_selection import ComputerUseSelectionService
@@ -732,6 +419,8 @@ def _run_workspace(
 
 def _resume_candidates(application, workspace_id: str) -> tuple[str, ...]:
     """Find resumable Sessions without making the default REPL choose for the user."""
+    from morrow.adapters.state.journal import SqliteOperationalJournal
+    from morrow.runtime.durable_log import restore_conversation_log
 
     store = OperationalStore(application.data_root.root)
     try:
@@ -762,7 +451,7 @@ def _resume_candidates(application, workspace_id: str) -> tuple[str, ...]:
 def provider_list(
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    service = build_application(state_root=state_root).provider_service
+    service = build_cli_application(state_root=state_root).provider_service
     try:
         config = service.list()
     except ValueError as exc:
@@ -776,7 +465,7 @@ def provider_list(
 def provider_show(
     provider_id: str, state_root: Path | None = typer.Option(None, "--state-root", hidden=True)
 ) -> None:
-    service = build_application(state_root=state_root).provider_service
+    service = build_cli_application(state_root=state_root).provider_service
     try:
         provider = service.provider(provider_id)
     except ValueError as exc:
@@ -817,7 +506,7 @@ def provider_add(
     base_url: str | None = typer.Option(None, "--base-url"),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     service = application.provider_service
     provider_id = provider_name or provider_id
     if provider_id is not None or adapter is not None or base_url is not None:
@@ -825,11 +514,12 @@ def provider_add(
             typer.echo("Provider 添加需要 --name、--adapter 和 --base-url", err=True)
             raise typer.Exit(code=2)
         try:
+            secret = None if environment_credential(provider_id) else _secret()
             service.add_provider(
                 provider_id,
                 adapter_id=adapter,
                 base_url=base_url,
-                secret=_secret(provider_id),
+                secret=secret,
             )
         except CredentialAccessError as exc:
             _echo_credential_error(exc)
@@ -840,7 +530,12 @@ def provider_add(
         typer.echo(f"已添加 Provider：{provider_id}")
         return
     try:
-        model = service.add(preset, _secret())
+        preset_info = PRESETS.get(preset)
+        if preset_info is None:
+            secret = None
+        else:
+            secret = None if environment_credential(preset_info["provider_id"]) else _secret()
+        model = service.add(preset, secret)
     except CredentialAccessError as exc:
         _echo_credential_error(exc)
         raise typer.Exit(code=2) from None
@@ -864,7 +559,8 @@ def provider_remove(
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
     try:
-        build_application(state_root=state_root).provider_service.remove_provider(provider_id)
+        typer.echo("未检查全部项目和会话，引用此服务的设置需重新选择模型。", err=True)
+        build_cli_application(state_root=state_root).provider_service.remove_provider(provider_id)
     except ValueError as exc:
         typer.echo(f"Provider 移除失败：{exc}", err=True)
         raise typer.Exit(code=2) from None
@@ -877,7 +573,7 @@ def provider_test(
 ) -> None:
     typer.echo("正在测试模型连接…")
     try:
-        result = build_application(state_root=state_root).provider_service.test(provider_id)
+        result = build_cli_application(state_root=state_root).provider_service.test(provider_id)
     except CredentialAccessError as exc:
         _echo_credential_error(exc)
         raise typer.Exit(code=2) from None
@@ -890,6 +586,8 @@ def provider_test(
     except Exception as exc:
         typer.echo(f"连接失败：{type(exc).__name__}", err=True)
         raise typer.Exit(code=2) from exc
+    if result.model_id:
+        typer.echo(f"测试模型：{provider_id}/{result.model_id}")
     if not result.ok:
         code = result.error_code or ModelErrorCode.INTERNAL
         _echo_provider_failure("连接失败", code)
@@ -904,22 +602,41 @@ def provider_configure(
     replace_credential: bool = typer.Option(False, "--replace-credential"),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     try:
         secret = None
-        if replace_credential or not application.provider_service.credential_available(provider_id):
-            secret = _secret(provider_id)
+        if replace_credential:
+            if environment_credential(provider_id):
+                typer.echo(
+                    "环境变量凭据正在生效；请先取消该环境变量再替换凭据",
+                    err=True,
+                )
+                raise typer.Exit(code=2)
+            secret = _secret()
+        elif not environment_credential(provider_id):
+            inspection = application.provider_service.inspect_credential(provider_id)
+            if not inspection.available:
+                if inspection.code == "missing":
+                    secret = _secret()
+                else:
+                    typer.echo(inspection.message, err=True)
+                    raise typer.Exit(code=2)
         application.provider_service.configure(
             provider_id,
             secret=secret,
             base_url=base_url,
             replace_credential=replace_credential,
         )
+    except typer.Exit:
+        raise
     except CredentialAccessError as exc:
         _echo_credential_error(exc)
         raise typer.Exit(code=2) from None
     except ModelProviderError as exc:
         _echo_provider_failure("Provider 更新失败", exc.code)
+        raise typer.Exit(code=2) from None
+    except ValueError as exc:
+        typer.echo(f"Provider 更新失败：{exc}", err=True)
         raise typer.Exit(code=2) from None
     except Exception as exc:
         typer.echo(f"Provider 更新失败：{type(exc).__name__}", err=True)
@@ -933,7 +650,7 @@ def model_list(
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
     try:
-        config = build_application(state_root=state_root).provider_service.list()
+        config = build_cli_application(state_root=state_root).provider_service.list()
     except ValueError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -965,7 +682,7 @@ def model_show(
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from None
     try:
-        service = build_application(state_root=state_root).provider_service
+        service = build_cli_application(state_root=state_root).provider_service
         provider = service.provider(provider_id)
         model = provider.models[model_id]
     except ValueError as exc:
@@ -996,7 +713,7 @@ def model_add(
         typer.echo("模型添加需要 --provider 和 model_id", err=True)
         raise typer.Exit(code=2)
     try:
-        model = build_application(state_root=state_root).provider_service.add_model(
+        model = build_cli_application(state_root=state_root).provider_service.add_model(
             provider_id,
             model_id,
             api_model_id=api_model_id,
@@ -1018,10 +735,14 @@ def model_sync(
         typer.echo("模型同步需要 provider_id 或 --provider", err=True)
         raise typer.Exit(code=2)
     try:
-        models = build_application(state_root=state_root).provider_service.sync_models(provider_id)
+        service = build_cli_application(state_root=state_root).provider_service
+        existing = set(service.provider(provider_id).models)
+        models = service.sync_models(provider_id)
     except ValueError as exc:
         typer.echo(f"模型同步失败：{exc}", err=True)
         raise typer.Exit(code=2) from None
+    added = [model.model_id for model in models if model.model_id not in existing]
+    typer.echo(f"新增模型：{'、'.join(added) or '无'}。原有模型和映射已保留。", err=True)
     for model in models:
         typer.echo(str(model))
 
@@ -1029,13 +750,16 @@ def model_sync(
 @model_app.command("use")
 def model_use(
     model_target: str,
+    reset_generation: bool = typer.Option(
+        False, "--reset-generation", help="切换并重置全局思考参数"
+    ),
     model_id: str | None = typer.Argument(None),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
     try:
         provider_id, model_id = _split_model_target(model_target, model_id)
-        model = build_application(state_root=state_root).provider_service.use_model(
-            provider_id, model_id
+        model = build_cli_application(state_root=state_root).provider_service.use_model(
+            provider_id, model_id, reset_generation=reset_generation
         )
     except ValueError as exc:
         typer.echo(f"模型切换失败：{exc}", err=True)
@@ -1051,7 +775,8 @@ def model_remove(
 ) -> None:
     try:
         provider_id, model_id = _split_model_target(model_target, model_id)
-        build_application(state_root=state_root).provider_service.remove_model(
+        typer.echo("未检查全部项目和会话，引用此模型的设置需重新选择模型。", err=True)
+        build_cli_application(state_root=state_root).provider_service.remove_model(
             provider_id, model_id
         )
     except ValueError as exc:
@@ -1065,7 +790,7 @@ def model_current(
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
     try:
-        current = build_application(state_root=state_root).provider_service.current_model()
+        current = build_cli_application(state_root=state_root).provider_service.current_model()
     except ValueError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
@@ -1078,13 +803,109 @@ def workspace_relink(
     dir: Path = typer.Option(..., "--dir", exists=True, file_okay=False),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
-    application = build_application(state_root=state_root)
-    typer.echo(f"将把 {workspace_id} 指向 {dir.resolve()}")
+    application = build_cli_application(state_root=state_root)
+    service = application.workspace_service
+    preview = service.preview_relink(workspace_id, dir)
+    outcome = preview["outcome"]
+    if outcome == "missing_target":
+        typer.echo(f"未知工作空间: {workspace_id}", err=True)
+        raise typer.Exit(code=2)
+    if outcome == "blocked_owned_by_other":
+        owner = preview["owner_workspace"]
+        typer.echo(
+            f"目标路径已属于另一个工作空间: {owner['workspace_id']} ({owner['display_name']} · {owner['path']})",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if outcome == "invalid_path" or not preview["resolved_root"]:
+        typer.echo(f"目标路径不可用: {dir}", err=True)
+        raise typer.Exit(code=2)
+
+    target = preview["target_workspace"]
+    typer.echo(f"工作空间：{workspace_id} ({target['display_name']})")
+    typer.echo(f"原根目录：{target['old_path']}")
+    typer.echo(f"输入路径：{preview['canonical_path']}")
+    typer.echo(f"最终根目录：{preview['resolved_root']}")
+    if preview["scope_widened"]:
+        typer.echo("提示：最终根目录大于输入路径。")
     if not typer.confirm("确认重连？"):
         raise typer.Exit(code=2)
+
+    expected_revision = preview["revision"]
+    expected_old_path = target["old_path"]
+    expected_root = preview["resolved_root"]
+    expected_input_entity = capture_directory_entity(dir)
+    expected_entity = capture_directory_entity(Path(expected_root))
+
     try:
-        identity = application.workspace_service.relink(workspace_id, dir)
-    except WorkspaceError as exc:
+        lock = WorkspaceWriterLock(application.data_root, workspace_id, timeout=0)
+        try:
+            lock.__enter__()
+        except WorkspaceError:
+            typer.echo(
+                f"工作空间 {workspace_id} 当前正在被运行中的 Core 或其他 CLI 会话占用，无法重连。"
+                "请改用现有 Core 管理，或关闭占用后重试。",
+                err=True,
+            )
+            raise typer.Exit(code=2) from None
+        try:
+            if application.data_root.store_path.exists():
+                from morrow.adapters.state.journal import SqliteOperationalJournal
+
+                store = OperationalStore(application.data_root.root)
+                handle = store.open(StoreOpenMode.READ_ONLY)
+                try:
+                    journal = SqliteOperationalJournal(
+                        handle,
+                        id_source=application.id_source,
+                        clock=handle.now,
+                    )
+                    if journal.interactions.has_pending_workspace(workspace_id):
+                        raise WorkspaceError(
+                            "工作空间存在待处理或阻塞的排队输入，请先在会话中处理后再重连",
+                            code="busy",
+                        )
+                    active_uploads = journal.attachments.active_upload_count(workspace_id)
+                finally:
+                    handle.close()
+
+                if active_uploads > 0:
+                    # Exclusive writer lock held and no queued inputs: recover interrupted
+                    # uploads from prior process before proceeding with relink.
+                    rw_handle = store.open(StoreOpenMode.READ_WRITE)
+                    try:
+                        rw_journal = SqliteOperationalJournal(
+                            rw_handle,
+                            id_source=application.id_source,
+                            clock=rw_handle.now,
+                        )
+                        if rw_journal.interactions.has_pending_workspace(workspace_id):
+                            raise WorkspaceError(
+                                "工作空间存在待处理或阻塞的排队输入，请先在会话中处理后再重连",
+                                code="busy",
+                            )
+                        rw_journal.attachments.restart(workspace_id)
+                        if rw_journal.attachments.active_upload_count(workspace_id) > 0:
+                            raise WorkspaceError(
+                                "工作空间存在未完成的附件上传，无法重连", code="busy"
+                            )
+                    finally:
+                        rw_handle.close()
+
+            identity = service.relink(
+                workspace_id,
+                dir,
+                expected_revision=expected_revision,
+                expected_old_path=expected_old_path,
+                expected_root=expected_root,
+                verify_entity=lambda p: (
+                    capture_directory_entity(p) == expected_entity
+                    and capture_directory_entity(dir) == expected_input_entity
+                ),
+            )
+        finally:
+            lock.__exit__(None, None, None)
+    except (WorkspaceError, StorageError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
     typer.echo(f"已重连：{identity.path}")
@@ -1099,8 +920,9 @@ def _state_services(
     with_reviewer: bool = False,
 ):
     """Build the shared state boundary, optionally with the active no-tool Reviewer."""
+    from morrow.bootstrap import build_operational_api, build_operational_services
 
-    application = build_application(state_root=state_root)
+    application = build_cli_application(state_root=state_root)
     if workspace_id is None:
         resolution = application.workspace_service.resolve(directory)
         if resolution.status == "candidate":
@@ -1108,7 +930,7 @@ def _state_services(
         workspace_id = resolution.identity.workspace_id
     learning_provider = learning_model = None
     if with_reviewer:
-        learning_provider, learning_model = application.provider_service.build_active()
+        learning_provider, learning_model, _credential = application.provider_service.build_active()
     store = OperationalStore(application.data_root.root)
     mode = StoreOpenMode.READ_WRITE if write else StoreOpenMode.READ_ONLY
     try:
@@ -1192,6 +1014,8 @@ def _preference_service(
     directory: Path,
     write: bool,
 ):
+    from morrow.adapters.state.journal import SqliteOperationalJournal
+
     application, handle, api, _doctor, _backup = _state_services(
         state_root=state_root,
         workspace_id=workspace_id,
@@ -1568,6 +1392,8 @@ def preferences_disable(
 
 
 def _cli_error(exc: Exception) -> None:
+    from morrow.application.backup import BackupBundleError
+
     if isinstance(exc, ApplicationError):
         typer.echo(f"{exc.code.value}: {exc.message}", err=True)
     elif isinstance(exc, PreferenceInboxError):
@@ -1581,6 +1407,7 @@ def _cli_error(exc: Exception) -> None:
 @session_app.command("list")
 def session_list(
     workspace_id: str | None = typer.Option(None, "--workspace-id"),
+    include_execution: bool = typer.Option(False, "--include-execution"),
     directory: Path = typer.Option(Path("."), "--dir", exists=True, file_okay=False),
     cursor: str | None = typer.Option(None, "--cursor"),
     limit: int = typer.Option(50, "--limit", min=1, max=100),
@@ -1592,7 +1419,7 @@ def session_list(
         _application, handle, api, _doctor, _backup = _state_services(
             state_root=state_root, workspace_id=workspace_id, directory=directory, write=False
         )
-        page = api.list_sessions(cursor=cursor, limit=limit)
+        page = api.list_sessions(cursor=cursor, limit=limit, include_execution=include_execution)
         _emit_page(
             page,
             as_json=as_json,
@@ -1667,7 +1494,7 @@ def session_resume(
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
     try:
-        application = build_application(state_root=state_root)
+        application = build_cli_application(state_root=state_root)
         global_state = application.global_store.load()
         if global_state.status.value != "ok":
             raise WorkspaceError(
@@ -1679,10 +1506,14 @@ def session_resume(
         identity = resolution.identity
         if workspace_id is not None and workspace_id != identity.workspace_id:
             raise WorkspaceError("--workspace-id 与 --dir 不属于同一工作空间。")
+        expectation = application.workspace_service.capture_identity_expectation(
+            identity, input_path=directory
+        )
         with WorkspaceWriterLock(application.data_root, identity.workspace_id):
+            verified = application.workspace_service.verify_locked_identity(expectation)
             code = _run_workspace(
                 application,
-                identity,
+                verified,
                 permission_profile=PermissionProfile.from_preset(permission_mode),
                 resume_session_id=session_id,
             )
@@ -2359,8 +2190,10 @@ def state_doctor(
     as_json: bool = typer.Option(False, "--json"),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
+    from morrow.application.doctor import OperationalDoctor
+
     try:
-        application = build_application(state_root=state_root)
+        application = build_cli_application(state_root=state_root)
         doctor = OperationalDoctor(OperationalStore(application.data_root.root))
         report = doctor.inspect(workspace_id)
         if as_json:
@@ -2422,15 +2255,21 @@ def state_backup(
 
 @state_app.command("verify-backup")
 def state_verify_backup(
-    bundle: Path,
-    state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
+    bundle: Path = typer.Argument(
+        ...,
+        help="待只读校验的完整 .bundle 备份目录（支持绝对路径或相对当前目录的路径）。",
+    ),
+    state_root: Path | None = typer.Option(
+        None,
+        "--state-root",
+        help="可选：将校验范围限制到指定数据根的 backups/operational 目录（不打开其数据库）。",
+    ),
 ) -> None:
-    handle = None
+    """只读校验完整 .bundle 备份目录；省略 --state-root 时不访问宿主库或默认状态目录。"""
+    from morrow.application.backup import verify_backup_bundle
+
     try:
-        _application, handle, _api, _doctor, backup = _state_services(
-            state_root=state_root, workspace_id="ws_cli", directory=Path("."), write=False
-        )
-        report = backup.verify(bundle)
+        report = verify_backup_bundle(bundle, state_root=state_root)
         _emit_model(report)
         if not report.ok:
             raise typer.Exit(code=2)
@@ -2439,26 +2278,59 @@ def state_verify_backup(
     except Exception as exc:
         _cli_error(exc)
         raise typer.Exit(code=2) from None
-    finally:
-        _close_state(handle)
 
 
 @state_app.command("cleanup")
 def state_cleanup(
-    workspace_id: str = typer.Option(..., "--workspace-id"),
+    workspace_id: str = typer.Option(
+        ...,
+        "--workspace-id",
+        help="用于打开本地状态与回执的工作区；清理范围始终是整个数据根全部工作区。",
+    ),
     apply: bool = typer.Option(
         False,
         "--apply",
-        help="将已验证的非托管孤儿文件移入私有隔离区；不销毁原字节。",
+        help="将已验证的非托管孤儿文件移入私有隔离区（须同时传 --preview-digest）；不销毁原字节。",
+    ),
+    preview_digest: str | None = typer.Option(
+        None,
+        "--preview-digest",
+        help="此前预览返回的 64 位小写十六进制摘要；配合 --apply 使用，防止范围漂移。",
     ),
     state_root: Path | None = typer.Option(None, "--state-root", hidden=True),
 ) -> None:
+    import re
+
+    from morrow.application.cleanup import CleanupPreviewChanged
+
     handle = None
     try:
+        if apply and not preview_digest:
+            _application, handle, api, _doctor, _backup = _state_services(
+                state_root=state_root, workspace_id=workspace_id, directory=Path("."), write=False
+            )
+            preview = api.cleanup_orphans(dry_run=True)
+            _emit_model(preview)
+            typer.echo(
+                "preview_digest_required: --apply requires --preview-digest "
+                f"{preview.preview_digest} (scope: data-root); no files were moved",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        if preview_digest is not None and not re.fullmatch(r"[a-f0-9]{64}", preview_digest):
+            raise ValueError("preview_digest must be a 64-character lowercase hex digest")
         _application, handle, api, _doctor, _backup = _state_services(
             state_root=state_root, workspace_id=workspace_id, directory=Path("."), write=apply
         )
-        _emit_model(api.cleanup_orphans(dry_run=not apply))
+        _emit_model(api.cleanup_orphans(dry_run=not apply, expected_digest=preview_digest))
+    except typer.Exit:
+        raise
+    except CleanupPreviewChanged:
+        typer.echo(
+            "preview_changed: cleanup targets or references changed; re-run preview first",
+            err=True,
+        )
+        raise typer.Exit(code=2) from None
     except Exception as exc:
         _cli_error(exc)
         raise typer.Exit(code=2) from None

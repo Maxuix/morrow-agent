@@ -390,7 +390,7 @@ class PermissionApplicationService:
                     ApplicationErrorCode.NEEDS_RECOVERY, "approval result is missing"
                 )
             return ApplicationCommandResult(
-                (saved_execution, saved_approval, saved_approval.resolution.value == "approved"),
+                (saved_execution, saved_approval, False),
                 replay,
             )
 
@@ -404,11 +404,7 @@ class PermissionApplicationService:
                         ApplicationErrorCode.NEEDS_RECOVERY, "approval result is missing"
                     )
                 return ApplicationCommandResult(
-                    (
-                        saved_execution,
-                        saved_approval,
-                        saved_approval.resolution.value == "approved",
-                    ),
+                    (saved_execution, saved_approval, False),
                     existing,
                 )
             saved_execution, saved_approval, did_execute = persistence.consume_and_mark_executing(
@@ -417,6 +413,7 @@ class PermissionApplicationService:
                 approved=approved,
                 command_id=command_id,
                 granted_scope=granted_scope,
+                defer_execution=True,
             )
             event = api._event(
                 txn,
@@ -425,7 +422,7 @@ class PermissionApplicationService:
                 aggregate_id=saved_approval.approval_id,
                 payload={
                     "resolution": saved_approval.resolution.value,
-                    "approved": did_execute,
+                    "approved": saved_approval.resolution.value == "approved",
                     "granted_scope": saved_approval.granted_scope,
                 },
             )

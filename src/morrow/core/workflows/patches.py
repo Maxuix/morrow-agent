@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from morrow.core.agent_definitions import OpaqueId, WorkspaceId
-from morrow.core.models import ProtocolModel
+from morrow.core.models import ModelRef, ProtocolModel
 from morrow.core.workflows.definitions import WorkflowDefinitionSource, WorkflowRevisionId
 from morrow.core.workflows.runs import WorkflowRunId
 
@@ -26,5 +26,6 @@ class FutureGraphPatch(ProtocolModel):
     base_workflow_revision_id: WorkflowRevisionId
     expected_parent_row_version: int = Field(ge=1, strict=True)
     source: WorkflowDefinitionSource
+    node_models: dict[str, ModelRef] = Field(default_factory=dict, max_length=128)
     requested_by: OpaqueId
     request_kind: Literal["user_exact", "approved_proposal"] = "user_exact"

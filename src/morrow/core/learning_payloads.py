@@ -164,10 +164,6 @@ class LearningCandidateDraft(ProtocolModel):
         )
         return self
 
-    @property
-    def payload(self) -> CandidatePayload:
-        return self.proposed_payload
-
 
 class CandidateDraftBatch(ProtocolModel):
     drafts: tuple[LearningCandidateDraft, ...] = ()

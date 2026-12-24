@@ -1,21 +1,29 @@
 """Authenticated Provider controls; keys have a separate write-only endpoint."""
 
 import asyncio
+from contextlib import contextmanager
 from typing import Literal
 
 from pydantic import Field, SecretStr
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from morrow.application.providers.control import ProviderControlConflict, ProviderControlError
+from morrow.application.providers.control import (
+    IncompatibleGeneration,
+    ProviderControlConflict,
+    ProviderControlError,
+)
 from morrow.application.providers.settings import (
+    ProviderProbe,
     execute_probe,
     finish_probe,
-    prepare_probe,
+    prepare_probe_input,
+    read_probe_credential,
     require_revision,
     settings_view,
 )
 from morrow.core.application import ApplicationError, ApplicationErrorCode
+from morrow.core.credentials import CredentialAccessError
 from morrow.core.models import ModelCapabilityOverrides, ProtocolModel
 
 
@@ -48,6 +56,7 @@ class ModelRequest(RevisionRequest):
 
 
 class ModelActionRequest(RevisionRequest):
+    reset_generation: bool = Field(default=False, strict=True)
     model_id: str = Field(min_length=1, max_length=128)
     action: Literal["use", "remove"]
 
@@ -58,28 +67,60 @@ def provider_routes(host, parse):
     def service():
         return host.context.application.provider_service
 
+    def credential_store_info():
+        app = host.context.application
+        return {
+            "backend": app.credential_backend,
+            "env_override": app.credential_env_override,
+        }
+
     def changed():
         registry = host.context.workspaces
-        for c in registry.contexts.values():
+        contexts = registry.contexts.values() if registry is not None else (host.context,)
+        for c in contexts:
+            c.emitter.emit("capabilities.changed", "workspace", c.workspace_id, {})
+            asyncio.get_running_loop().call_soon(c.workflow_drivers.reconcile)
             for sid in tuple(c.chat.streams.states):
                 c.chat.streams.changed(sid)
 
-    def apply(body, action):
-        svc = service()
-        require_revision(svc, body.expected_revision)
+    @contextmanager
+    def control_errors():
         try:
-            action(svc)
+            yield
         except ProviderControlConflict:
             raise ApplicationError(
                 ApplicationErrorCode.CONFLICT, "配置已变化，请刷新后重试"
             ) from None
+        except IncompatibleGeneration as exc:
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID,
+                str(exc),
+                details={"reason": "incompatible_generation"},
+            ) from None
+        except CredentialAccessError as exc:
+            status = (
+                ApplicationErrorCode.BUSY
+                if exc.code == "locked"
+                else ApplicationErrorCode.UNAVAILABLE
+            )
+            raise ApplicationError(status, exc.message) from None
         except ProviderControlError as exc:
             raise ApplicationError(ApplicationErrorCode.INVALID, str(exc)) from None
+
+    def apply(body, action):
+        svc = service()
+        require_revision(svc, body.expected_revision)
+        with control_errors():
+            action(svc)
         changed()
-        return settings_view(svc)
+        return settings_view(svc, credential_store=credential_store_info())
 
     async def catalog(request):
-        return JSONResponse(await host.execute_query(lambda: settings_view(service())))
+        return JSONResponse(
+            await host.execute_query(
+                lambda: settings_view(service(), credential_store=credential_store_info())
+            )
+        )
 
     async def add(request):
         body = await parse(request, ProviderAddRequest)
@@ -117,15 +158,23 @@ def provider_routes(host, parse):
 
     async def credential(request):
         body = await parse(request, CredentialRequest)
+
         # No command receipt or request digest includes a secret, even on failure.
-        await host.execute_command(
-            lambda: apply(
-                body,
-                lambda s: s.configure_saved(
-                    request.path_params["provider_id"], secret=body.secret.get_secret_value()
-                ),
-            )
-        )
+        async def write():
+            svc = service()
+            # This service operation touches only the credential store and versioned YAML.
+            # Keep its compensating delete off-loop too. Publication checks the revision
+            # under the YAML lock after the potentially interactive Keyring write.
+            with control_errors():
+                await asyncio.to_thread(
+                    svc.configure_saved,
+                    request.path_params["provider_id"],
+                    secret=body.secret.get_secret_value(),
+                    expected_revision=body.expected_revision,
+                )
+            changed()
+
+        await host.execute_command(write)
         return JSONResponse({"saved": True}, headers={"Cache-Control": "no-store"})
 
     async def remove(request):
@@ -162,15 +211,49 @@ def provider_routes(host, parse):
             await host.execute_command(
                 lambda: apply(
                     body,
-                    lambda s: (s.use_model if body.action == "use" else s.remove_model)(
-                        request.path_params["provider_id"], body.model_id
+                    lambda s: (
+                        s.use_model(
+                            request.path_params["provider_id"],
+                            body.model_id,
+                            reset_generation=body.reset_generation,
+                        )
+                        if body.action == "use"
+                        else s.remove_model(request.path_params["provider_id"], body.model_id)
                     ),
                 )
             )
         )
 
-    def finish_and_notify(prepared, result):
-        value = finish_probe(service(), prepared, result)
+    def prepare_input(request, body):
+        context = host.context
+        registry = context.workspaces
+        binding = None
+        # Explicit aliases already bind via WorkspacePreparation. A global
+        # probe can start without a workspace, but must detect replacement of
+        # a startup runtime that was present when the probe began.
+        if (
+            "workspace_id" not in request.path_params
+            and registry is not None
+            and context.workspace_id in registry.contexts
+        ):
+            binding = registry.binding(context.workspace_id)
+        spec = prepare_probe_input(
+            service(),
+            request.path_params["provider_id"],
+            request.path_params["operation"],
+            body.expected_revision,
+        )
+        return spec, binding
+
+    def verify_probe_state(spec, binding):
+        if binding is not None:
+            host.context.workspaces.require_binding(binding)
+        require_revision(service(), spec.current.revision)
+
+    def finish_and_notify(prepared, result, binding):
+        if binding is not None:
+            host.context.workspaces.require_binding(binding)
+        value = finish_probe(service(), prepared, result, credential_store=credential_store_info())
         changed()
         return value
 
@@ -181,17 +264,21 @@ def provider_routes(host, parse):
         if probes.locked():
             raise ApplicationError(ApplicationErrorCode.BUSY, "已有连接检查，请稍后重试")
         async with probes:
-            prepared = await host.execute_query(
-                lambda: prepare_probe(
-                    service(),
-                    request.path_params["provider_id"],
-                    request.path_params["operation"],
-                    body.expected_revision,
-                )
+            spec, binding = await host.execute_query(lambda: prepare_input(request, body))
+            credential_value = await host.execute_query(
+                lambda: read_probe_credential(spec), blocking=True
+            )
+            await host.execute_query(lambda: verify_probe_state(spec, binding))
+            prepared = ProviderProbe(
+                spec.provider_id,
+                spec.operation,
+                spec.current,
+                spec.registry,
+                credential_value,
             )
             result = await execute_probe(prepared)
             return JSONResponse(
-                await host.execute_command(lambda: finish_and_notify(prepared, result))
+                await host.execute_command(lambda: finish_and_notify(prepared, result, binding))
             )
 
     root = "/v1/providers"

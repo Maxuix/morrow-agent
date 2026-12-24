@@ -22,7 +22,6 @@ from morrow.core.contracts import TimelineEntryKind
 TrajectorySourceKind = Literal[
     "conversation_record",
     "chat_interaction",
-    "control_receipt",
     "task_outcome",
     "workflow_run",
     "workflow_node",
@@ -32,7 +31,6 @@ TrajectorySourceKind = Literal[
 
 CONVERSATION_RECORD = "conversation_record"
 CHAT_INTERACTION = "chat_interaction"
-CONTROL_RECEIPT = "control_receipt"
 TASK_OUTCOME = "task_outcome"
 WORKFLOW_RUN = "workflow_run"
 WORKFLOW_NODE = "workflow_node"
@@ -43,7 +41,6 @@ PLANNING_DRAFT_VERSION = "planning_draft_version"
 SOURCE_ENTRY_KIND: dict[str, TimelineEntryKind] = {
     CONVERSATION_RECORD: "assistant_message",  # refined per record role
     CHAT_INTERACTION: "planning_input",
-    CONTROL_RECEIPT: "control_input",
     TASK_OUTCOME: "result",
     WORKFLOW_RUN: "node_progress",
     WORKFLOW_NODE: "node_progress",
@@ -85,10 +82,6 @@ def user_item_id(origin_session_id: str, client_message_id: str | None, record_i
 
 def reply_item_id(origin_session_id: str, position: int) -> str:
     return f"reply:{origin_session_id}:{position}"
-
-
-def control_item_id(session_id: str, command_id: str) -> str:
-    return f"control:{session_id}:{command_id}"
 
 
 def outcome_item_id(session_id: str, task_run_id: str | None, outcome_id: str) -> str:
@@ -156,16 +149,10 @@ class LineageCutoff:
     def visible(self, source_session_id: str, source_position: int | None) -> bool:
         """Whether the requesting session may display one source fact."""
 
-        if source_session_id in self.run_leaf_sessions:
-            return True
-        if source_session_id not in self.cutoffs:
-            return False
-        cutoff = self.cutoffs[source_session_id]
-        if cutoff is None:
-            return True
-        if source_position is None:
-            return True
-        return source_position <= cutoff
+        if source_session_id in self.cutoffs:
+            cut = self.cutoffs[source_session_id]
+            return cut is None or (source_position is not None and source_position <= cut)
+        return source_session_id in self.run_leaf_sessions
 
     def depth(self, source_session_id: str) -> int:
         return self._depth.get(source_session_id, 0)

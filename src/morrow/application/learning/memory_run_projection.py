@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from morrow.application.preferences.run_projection import render_frozen_run_preferences
 from morrow.core.context import FrozenProjectKnowledge, RunContextProjection
+from morrow.core.context_sources import ToolContextRecord
 from morrow.core.domain import AgentRunSnapshot, canonical_json_bytes, sha256_digest
 from morrow.core.memory_rendering import (
     project_knowledge_block_digest,
@@ -12,6 +13,7 @@ from morrow.core.memory_rendering import (
     render_project_knowledge_block,
 )
 from morrow.core.memory_selection import MemorySelection, MemorySelectionItem
+from morrow.core.project_context import InstructionTarget
 from morrow.core.prompt import PromptProfileEvidence, PromptProjection
 from morrow.core.skills.context import SkillContextProjection, skill_context_projection_digest
 from morrow.core.skills.selection import SkillSelection
@@ -63,6 +65,7 @@ def load_run_context_projection(
         run.snapshot,
         prompt_assembler=prompt_assembler,
         prompt_projection=prompt_projection,
+        agent_run_id=agent_run_id,
     )
 
 
@@ -73,13 +76,80 @@ def build_run_context_projection(
     *,
     prompt_assembler=None,
     prompt_projection: PromptProjection | None = None,
+    agent_run_id: str | None = None,
 ) -> RunContextProjection:
     """Resolve exact immutable Knowledge revisions without consulting live eligibility."""
 
+    previous_request = None
+    recovered_paths = set()
+    recovered_unknown_count = 0
+    recovered_scope_error = False
+    tool_records = []
+    omitted_tool_records = 0
+    if agent_run_id is not None:
+        visited = set()
+        owner = agent_run_id
+        while owner is not None and owner not in visited:
+            visited.add(owner)
+            for execution in txn.list_executions(workspace_id, agent_run_id=owner):
+                metadata = (
+                    execution.result_envelope.context_result if execution.result_envelope else None
+                )
+                if (
+                    metadata is not None
+                    and metadata.result_sha256 is not None
+                    and len(tool_records) < 256
+                ):
+                    tool_records.append(
+                        ToolContextRecord(
+                            call_id=execution.call_id,
+                            result_sha256=metadata.result_sha256,
+                            evidence_ref=execution.tool_execution_id,
+                            sources=metadata.sources,
+                            omitted_count=metadata.omitted_count,
+                        )
+                    )
+                elif metadata is not None and metadata.result_sha256 is not None:
+                    omitted_tool_records += max(1, len(metadata.sources)) + metadata.omitted_count
+                # Each owned execution is counted once across the continuation
+                # lineage, including calls after the latest admitted manifest.
+                recovered_unknown_count += int(execution.intent.context_unknown)
+                if previous_request is None:
+                    recovered_paths.update(execution.intent.context_paths)
+                    recovered_paths.update(
+                        item.relative_path for item in execution.intent.file_evidence
+                    )
+                    if execution.result_envelope is not None:
+                        metadata = execution.result_envelope.context_result
+                        if metadata is not None:
+                            recovered_paths.update(target.path for target in metadata.targets)
+                            recovered_scope_error = recovered_scope_error or metadata.unavailable
+            requests = txn.list_model_requests(workspace_id, owner)
+            run = txn.get_agent_run(workspace_id, owner)
+            if run is not None and any(item.context_manifest is not None for item in requests):
+                try:
+                    txn.verify_context_history(workspace_id, run.agent_run_id)
+                except ValueError as exc:
+                    raise StorageError(
+                        StorageErrorCode.NEEDS_REPAIR, "restored context lineage is invalid"
+                    ) from exc
+            if previous_request is None:
+                previous_request = next(
+                    (
+                        request
+                        for request in reversed(requests)
+                        if request.context_manifest is not None
+                    ),
+                    None,
+                )
+            owner = run.resume_of_agent_run_id if run is not None else None
     verified_prompt_projection = _load_prompt_projection(
         snapshot,
         prompt_assembler=prompt_assembler,
         prompt_projection=prompt_projection,
+        previous_request=previous_request,
+        recovered_paths=recovered_paths,
+        agent_run_id=agent_run_id,
     )
     preference_block = ""
     preference_digest = snapshot.preference_projection_digest
@@ -102,6 +172,13 @@ def build_run_context_projection(
             preference_source_scopes=snapshot.preference_source_scopes,
             skill_context=skill_context,
             prompt_projection=verified_prompt_projection,
+            context_manifest=previous_request.context_manifest
+            if previous_request is not None
+            else None,
+            project_unknown_access_count=recovered_unknown_count,
+            project_scope_error=recovered_scope_error,
+            tool_context_records=tuple(tool_records),
+            omitted_tool_context_records=omitted_tool_records,
         )
     if memory_selection_digest(selection) != selection.selection_digest:
         raise StorageError(StorageErrorCode.NEEDS_REPAIR, "memory selection digest is invalid")
@@ -144,6 +221,13 @@ def build_run_context_projection(
         preference_source_scopes=snapshot.preference_source_scopes,
         skill_context=skill_context,
         prompt_projection=verified_prompt_projection,
+        context_manifest=previous_request.context_manifest
+        if previous_request is not None
+        else None,
+        project_unknown_access_count=recovered_unknown_count,
+        project_scope_error=recovered_scope_error,
+        tool_context_records=tuple(tool_records),
+        omitted_tool_context_records=omitted_tool_records,
     )
 
 
@@ -152,6 +236,9 @@ def _load_prompt_projection(
     *,
     prompt_assembler,
     prompt_projection: PromptProjection | None,
+    previous_request=None,
+    recovered_paths=(),
+    agent_run_id: str | None = None,
 ) -> PromptProjection | None:
     """Verify fresh in-memory prompt content or rehydrate frozen source metadata."""
     if snapshot.prompt_profile_id is None:
@@ -177,10 +264,65 @@ def _load_prompt_projection(
             if prompt_assembler is None:
                 raise ValueError("prompt verifier is unavailable")
             prompt_assembler.verify_projection(prompt_projection)
+            if previous_request is not None:
+                # A newly admitted continuation has its own frozen prompt policy,
+                # while its active paths and parent revision come from the prior run.
+                targets = {
+                    target.path: InstructionTarget(path=target.path, kind=target.kind)
+                    for target in previous_request.context_manifest.revision.targets
+                }
+                for path in sorted(recovered_paths):
+                    targets.setdefault(path, InstructionTarget(path=path))
+                for target in prompt_projection.project_instruction_targets:
+                    targets.pop(target.path, None)
+                    targets[target.path] = target
+                return prompt_assembler.revise(evidence, paths=tuple(targets.values())[-128:])
             return prompt_projection
         if prompt_assembler is None:
             raise ValueError("prompt rehydrator is unavailable")
-        return prompt_assembler.rehydrate(evidence)
+        if previous_request is not None:
+            manifest = previous_request.context_manifest
+            previous_request.context_manifest.verify_evidence(previous_request.prompt_evidence)
+            same_run = previous_request.agent_run_id == agent_run_id
+            if same_run:
+                if manifest.revision.admission_digest != sha256_digest(
+                    canonical_json_bytes(evidence.model_dump(mode="json"))
+                ):
+                    raise ValueError("restored project context admission anchor differs")
+                frozen_fields = {
+                    "project_instruction_sources",
+                    "project_instruction_selection_digest",
+                }
+                if previous_request.prompt_evidence.model_dump(
+                    exclude=frozen_fields
+                ) != evidence.model_dump(exclude=frozen_fields):
+                    raise ValueError("restored prompt policy differs from admission")
+            targets = {
+                target.path: InstructionTarget(path=target.path, kind=target.kind)
+                for target in manifest.revision.targets
+            }
+            if not same_run:
+                # Ancestor history was verified against its own snapshot above.
+                # Before this run's first request, retain its distinct admission
+                # policy and scoped sources instead of substituting the parent's.
+                for ref in evidence.project_instruction_sources:
+                    targets.setdefault(
+                        ref.scope, InstructionTarget(path=ref.scope, kind="directory")
+                    )
+            for path in sorted(recovered_paths):
+                targets.setdefault(path, InstructionTarget(path=path))
+            return prompt_assembler.revise(
+                previous_request.prompt_evidence if same_run else evidence,
+                paths=tuple(targets.values())[-128:],
+            )
+        # Legacy refs retain their logical scopes; they cannot prove original file ranges.
+        paths = tuple(
+            InstructionTarget(path=ref.scope, kind="directory")
+            for ref in evidence.project_instruction_sources
+            if ref.scope != "."
+        )
+        paths += tuple(InstructionTarget(path=path) for path in sorted(recovered_paths))
+        return prompt_assembler.revise(evidence, paths=paths)
     except StorageError:
         raise
     except Exception as exc:

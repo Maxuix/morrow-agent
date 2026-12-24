@@ -62,7 +62,7 @@ class ChangeArtifactCapture:
             drafts = (
                 self.mutation.recorder.workflow_drafts(execution)
                 if self.mutation.recorder is not None
-                else self.mutation.take_captures(execution.agent_run_id, execution.call_id)
+                else self.mutation.pending_captures(execution.agent_run_id, execution.call_id)
             )
             for draft in drafts:
                 published.append(self._publish_change(execution, draft))
@@ -73,7 +73,9 @@ class ChangeArtifactCapture:
         for fact in result.facts:
             if isinstance(fact, ValidationFact):
                 published.append(self._publish_validation(execution, fact, output_ref))
-        return tuple(published)
+        if self.mutation is not None and self.mutation.recorder is None:
+            self.mutation.take_captures(execution.agent_run_id, execution.call_id)
+        return tuple(dict.fromkeys(published))
 
     def _publish_change(
         self, execution: DurableToolExecution, draft: ChangeCaptureDraft
@@ -127,17 +129,25 @@ class ChangeArtifactCapture:
         kind: ArtifactKind,
         path: str | None = None,
     ) -> ArtifactReference:
-        artifact_id = capture_artifact_id(
+        content = canonical_json_bytes(payload.model_dump(mode="json"))
+        digest = sha256_digest(content)
+        legacy_id = capture_artifact_id(
             execution.tool_execution_id, role, CAPTURE_SCHEMA_VERSION, path=path
         )
+        legacy = self.artifacts.get(legacy_id)
+        artifact_id = (
+            legacy_id
+            if legacy is None or legacy.sha256 == digest
+            else "art_" + sha256_digest(canonical_json_bytes([legacy_id, digest]))[:32]
+        )
         prior = self.artifacts.get(artifact_id)
-        content = canonical_json_bytes(payload.model_dump(mode="json"))
-        if prior is not None and prior.state is ArtifactState.AVAILABLE:
-            if prior.sha256 != sha256_digest(content):
-                raise ArtifactError(
-                    ArtifactErrorCode.CONFLICT,
-                    "capture Artifact already has different content",
-                )
+        if prior is not None:
+            if prior.sha256 != digest:
+                raise ArtifactError(ArtifactErrorCode.CONFLICT, "capture Artifact content differs")
+            if prior.state is ArtifactState.STAGING:
+                prior = self.artifacts.restore_staging_bytes(content, artifact_id=artifact_id)
+            if prior.state is not ArtifactState.AVAILABLE:
+                raise ArtifactError(ArtifactErrorCode.CONFLICT, "capture Artifact is not available")
             return ArtifactReference(artifact_id=artifact_id, role=role)
         contract_kind = "ChangeCapture" if isinstance(payload, ChangeCapture) else "TestReport"
         self.artifacts.publish_workflow_capture(

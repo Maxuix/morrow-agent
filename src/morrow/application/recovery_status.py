@@ -9,6 +9,7 @@ reconnect.
 
 from __future__ import annotations
 
+from morrow.application.recovery import next_actionable_item_id
 from morrow.core.domain import SessionHealth, canonical_json_bytes, sha256_digest
 from morrow.core.execution import RecoveryClassification
 from morrow.core.recovery import (
@@ -22,6 +23,23 @@ from morrow.core.recovery import (
     RecoveryStatus,
 )
 from morrow.core.workflows.runs import WorkflowRun, WorkflowStatus
+from morrow.runtime.durable_log import restore_conversation_log
+
+_TOOL_KIND_LABELS = {
+    "read": "只读工具",
+    "read_file": "只读工具",
+    "grep": "只读工具",
+    "glob": "只读工具",
+    "list": "只读工具",
+    "write": "文件修改工具",
+    "edit": "文件修改工具",
+    "patch": "文件修改工具",
+    "delete": "文件修改工具",
+    "move": "文件修改工具",
+    "bash": "命令执行工具",
+    "shell": "命令执行工具",
+    "exec": "命令执行工具",
+}
 
 _CLASSIFICATION_SUMMARIES = {
     RecoveryClassification.COMPLETED: "执行结果已记录，可确认这项恢复记录。",
@@ -115,6 +133,9 @@ class RecoveryStatusProjection:
             self.workspace_id, session_id
         ):
             runs[run.workflow_run_id] = run
+        for run in self.journal.workflows.runs_for_origin_session(self.workspace_id, session_id):
+            if not run.status.terminal:
+                runs.setdefault(run.workflow_run_id, run)
         for run in self.journal.workflows.active_runs_for_leaf_session(
             self.workspace_id, session_id
         ):
@@ -129,7 +150,7 @@ class RecoveryStatusProjection:
         if not runs:
             return None
         run = runs[0]
-        report = self._workflow_report(run, session_id)
+        report = self._workflow_report(run)
         if report is not None:
             return self._report_status(
                 report,
@@ -167,11 +188,12 @@ class RecoveryStatusProjection:
             )
         return None
 
-    def _workflow_report(self, run: WorkflowRun, session_id: str) -> RecoveryReport | None:
+    def _workflow_report(self, run: WorkflowRun) -> RecoveryReport | None:
         # A report belongs to the isolated leaf Session, while the user-facing
         # recovery banner normally lives on the root Session. Resolve the
         # owning leaf without exposing that implementation detail in the UI.
-        candidates: list[str] = [session_id]
+        task = self.journal.get_task_run(self.workspace_id, run.root_task_run_id)
+        candidates = [task.session_id] if task is not None else []
         for node in self.journal.workflows.list_nodes(self.workspace_id, run.workflow_run_id):
             if node.conversation_session_id and node.conversation_session_id not in candidates:
                 candidates.append(node.conversation_session_id)
@@ -185,54 +207,20 @@ class RecoveryStatusProjection:
         planning = getattr(self.manager, "planning", None)
         if planning is None:
             return None
-        operations = planning.repo.operations(self.workspace_id, session_id)
-        open_operations = [item for item in operations if item.status in {"queued", "running"}]
-        if open_operations:
-            operation = open_operations[-1]
-            lifecycle = planning.repo.latest_pause_lifecycle(
-                self.workspace_id, operation.planning_operation_id
-            )
-            if lifecycle == "suspended":
-                return self._make(
-                    session_id,
-                    display_state=RecoveryDisplayState.PAUSED,
-                    owner=RecoveryOwner.PLANNING,
-                    safe_summary="计划生成已暂停；可以从生成检查点继续。",
-                    allowed=(RecoveryAction.RESUME_GENERATION, RecoveryAction.NEW_SESSION),
-                    decision_required=False,
-                    target=operation.planning_operation_id,
-                    execution=execution,
-                    session_health=session_health,
-                )
-            if lifecycle in {"requested", "quiescing"}:
-                return self._make(
-                    session_id,
-                    display_state=RecoveryDisplayState.CHECKING,
-                    owner=RecoveryOwner.PLANNING,
-                    safe_summary="计划生成正在等待安全暂停点。",
-                    allowed=(RecoveryAction.NEW_SESSION,),
-                    decision_required=False,
-                    target=operation.planning_operation_id,
-                    execution=execution,
-                    session_health=session_health,
-                )
+        active = planning.repo.active_operations(self.workspace_id, session_id)
+        if active:
             return None
 
-        failed = [
-            item
-            for item in operations
-            if item.status == "failed" and item.error_code == "needs_recovery"
-        ]
-        if failed:
-            operation = failed[-1]
+        failed_id = planning.repo.recovery_failure_id(self.workspace_id, session_id)
+        if failed_id is not None:
             return self._make(
                 session_id,
                 display_state=RecoveryDisplayState.UNSUPPORTED,
                 owner=RecoveryOwner.PLANNING,
-                safe_summary="这次计划生成无法安全接续；请在新对话中重新说明目标。",
+                safe_summary="上次计划生成已结束。可以在当前对话重新生成，也可以查看已有草稿。",
                 allowed=(RecoveryAction.NEW_SESSION, RecoveryAction.REVIEW),
                 decision_required=True,
-                target=operation.planning_operation_id,
+                target=failed_id,
                 execution=execution,
                 session_health=session_health,
             )
@@ -251,21 +239,35 @@ class RecoveryStatusProjection:
         else:
             state = RecoveryDisplayState.RESUMABLE
 
-        checks = tuple(
-            RecoveryCheck(
-                summary=self._check_summary(item),
-                classification=item.classification.value,
-                allowed_actions=tuple(
-                    resolution.value
-                    for resolution in item.allowed_resolutions
-                    if resolution is not RecoveryResolution.RETRY
-                ),
-                opaque_target=report.report_id,
-                opaque_item=item.item_id,
+        open_items = [item for item in report.items if item.resolution is None]
+        checks: tuple[RecoveryCheck, ...] = ()
+        if open_items:
+            try:
+                log = restore_conversation_log(self.journal, self.workspace_id, report.session_id)
+            except Exception:
+                log = None
+            next_id = next_actionable_item_id(self.journal, self.workspace_id, report, log)
+            next_item = next(
+                (item for item in open_items if item.item_id == next_id), open_items[0]
             )
-            for item in report.items
-            if item.resolution is None
-        )
+            ordinal = report.items.index(next_item) + 1
+            total = len(report.items)
+            remaining = len(open_items) - 1
+            checks = (
+                RecoveryCheck(
+                    summary=self._check_summary(
+                        next_item, ordinal=ordinal, total=total, remaining=remaining
+                    ),
+                    classification=next_item.classification.value,
+                    allowed_actions=tuple(
+                        resolution.value
+                        for resolution in next_item.allowed_resolutions
+                        if resolution is not RecoveryResolution.RETRY
+                    ),
+                    opaque_target=report.report_id,
+                    opaque_item=next_item.item_id,
+                ),
+            )
         actions: list[RecoveryAction] = []
         if report.blocking_open:
             for item in report.blocking_open:
@@ -303,16 +305,19 @@ class RecoveryStatusProjection:
             decision_required=bool(report.blocking_open),
             target=target or report.report_id,
             target_kind="report" if owner is RecoveryOwner.CHAT else "workflow_run",
+            report_target=report.report_id,
             checks=checks,
             execution=execution,
             session_health=None,
         )
 
     @staticmethod
-    def _check_summary(item) -> str:
+    def _check_summary(item, *, ordinal: int = 1, total: int = 1, remaining: int = 0) -> str:
         classification = item.classification
         detail = _CLASSIFICATION_SUMMARIES.get(classification, "执行项需要根据保存的证据核对。")
-        return f"有一项工具执行需要处理：{detail}"
+        tool_kind = _TOOL_KIND_LABELS.get(item.tool_name, "工具执行")
+        suffix = f" 另有 {remaining} 项待处理，完成本项后刷新。" if remaining > 0 else ""
+        return f"第 {ordinal}/{total} 项（{tool_kind}）需要处理：{detail}{suffix}"
 
     def _pending_chat_run(self, session_id: str) -> str | None:
         if session_id in getattr(self.manager, "drivers", {}):
@@ -320,15 +325,7 @@ class RecoveryStatusProjection:
         control = self.journal.interactions.control(session_id)
         if not control["paused"]:
             return None
-        entry = self.journal.interactions.latest(self.workspace_id, session_id)
-        if entry is None or entry.get("agent_run_id") is None:
-            return None
-        if entry.get("status") not in {"consumed", "blocked"}:
-            return None
-        target = entry["agent_run_id"]
-        if self.journal.get_agent_run_terminal_metrics(self.workspace_id, target) is not None:
-            return None
-        return target
+        return self.journal.interactions.unfinished_chat_run(self.workspace_id, session_id)
 
     def _make(
         self,
@@ -341,6 +338,7 @@ class RecoveryStatusProjection:
         decision_required,
         target=None,
         target_kind=None,
+        report_target=None,
         checks=(),
         execution=None,
         session_health=None,
@@ -359,6 +357,7 @@ class RecoveryStatusProjection:
             "owner": owner.value if owner is not None else None,
             "target": target,
             "target_kind": target_kind,
+            "report_target": report_target,
             "checks": [check.model_dump(mode="json") for check in checks],
             "execution_revision": execution.get("revision") if execution else None,
             "session_health": session_health,
@@ -373,6 +372,7 @@ class RecoveryStatusProjection:
             ),
             opaque_target=target,
             opaque_target_kind=target_kind,
+            opaque_report_target=report_target,
             decision_required=decision_required,
             revision=revision,
             checks=tuple(checks),

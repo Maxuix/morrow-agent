@@ -1,6 +1,11 @@
 """Read-only source fixtures. Publication is explicit and never a startup action."""
 
 from morrow.core.agent_definitions import AgentDefinitionSource, ToolRequirement
+from morrow.core.code_intelligence import CODE_TOOL_NAMES
+
+_CODE_TOOLS = tuple(
+    ToolRequirement(name=name, requirement="optional") for name in sorted(CODE_TOOL_NAMES)
+)
 
 
 def builtin_definitions(exact_model):
@@ -11,7 +16,8 @@ def builtin_definitions(exact_model):
             role_prompt="Complete the task and verify the result.",
             model_selection=exact_model,
             access_mode_ceiling="write",
-            tool_requirements=tuple(
+            tool_requirements=_CODE_TOOLS
+            + tuple(
                 ToolRequirement(name=name, requirement="optional")
                 for name in ("read", "ls", "find", "grep", "edit", "write", "bash")
             ),
@@ -27,6 +33,7 @@ def builtin_definitions(exact_model):
                 ToolRequirement(name="grep", requirement="optional"),
                 ToolRequirement(name="ls", requirement="optional"),
                 ToolRequirement(name="find", requirement="optional"),
+                *_CODE_TOOLS,
                 ToolRequirement(name="write", requirement="forbidden"),
                 ToolRequirement(name="edit", requirement="forbidden"),
                 ToolRequirement(name="bash", requirement="forbidden"),
@@ -52,6 +59,7 @@ def builtin_definitions(exact_model):
                 ToolRequirement(name="grep", requirement="optional"),
                 ToolRequirement(name="ls", requirement="optional"),
                 ToolRequirement(name="find", requirement="optional"),
+                *_CODE_TOOLS,
             ),
         ),
         AgentDefinitionSource(
@@ -68,6 +76,7 @@ def builtin_definitions(exact_model):
                 ToolRequirement(name="grep", requirement="optional"),
                 ToolRequirement(name="ls", requirement="optional"),
                 ToolRequirement(name="find", requirement="optional"),
+                *_CODE_TOOLS,
                 ToolRequirement(name="write", requirement="forbidden"),
                 ToolRequirement(name="edit", requirement="forbidden"),
                 ToolRequirement(name="bash", requirement="forbidden"),
@@ -86,6 +95,7 @@ def builtin_definitions(exact_model):
             tool_requirements=(
                 ToolRequirement(name="read", requirement="optional"),
                 ToolRequirement(name="grep", requirement="optional"),
+                *_CODE_TOOLS,
                 ToolRequirement(name="write", requirement="forbidden"),
                 ToolRequirement(name="edit", requirement="forbidden"),
                 ToolRequirement(name="bash", requirement="forbidden"),

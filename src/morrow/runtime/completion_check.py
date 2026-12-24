@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from morrow.core.capabilities import (
     ChangeToolFact,
+    CommandToolFact,
     ToolRunContext,
     ValidationFact,
     active_tracked_executions,
@@ -33,6 +34,23 @@ class CompletionCheck:
     validation_outcome: str
     issues: tuple[str, ...]
     evidence: tuple[str, ...]
+
+
+def completion_work_count(run: ToolRunContext) -> int:
+    """Count effects observed in the current turn that can need delivery review."""
+    return sum(
+        (
+            isinstance(fact, ChangeToolFact)
+            and fact.status not in {"failed", "rejected", "unchanged"}
+        )
+        or (
+            isinstance(fact, CommandToolFact)
+            and not fact.historical
+            and fact.may_have_workspace_effects
+        )
+        or (isinstance(fact, ValidationFact) and not fact.historical)
+        for fact in run.facts
+    )
 
 
 def check_completion(run: ToolRunContext) -> CompletionCheck:

@@ -32,14 +32,16 @@ COMMAND_MODELS = {
 
 
 class ManagementService:
-    def __init__(self, api, preferences, profile, skills) -> None:
+    def __init__(self, api, preferences, profile, skills, *, workspace_root=None) -> None:
         self.api = api
         self.preferences = preferences
         self.profile = profile
         self.skills = skills
         self.context = api.command_context
         self.workspace_id = api.workspace_id
-        self.queries = ContextManagementQueries(api, profile.project_store)
+        self.queries = ContextManagementQueries(
+            api, profile.project_store, workspace_root=workspace_root
+        )
         self.skill_queries = SkillManagementQueries(skills, api.workspace_id)
 
     def query(
@@ -50,6 +52,8 @@ class ManagementService:
         session_id=None,
         task_run_id=None,
         agent_run_id=None,
+        model_request_id=None,
+        paths=(),
         page=0,
     ):
         if not isinstance(page, int) or isinstance(page, bool) or not 0 <= page <= 100000:
@@ -58,8 +62,19 @@ class ManagementService:
             raise ApplicationError(ApplicationErrorCode.INVALID, "management scope is invalid")
         if kind == "context":
             return self.queries.resolved(
-                session_id=session_id, task_run_id=task_run_id, agent_run_id=agent_run_id
+                session_id=session_id,
+                task_run_id=task_run_id,
+                agent_run_id=agent_run_id,
+                model_request_id=model_request_id,
+                page=page,
             )
+        if kind == "context-explain":
+            try:
+                return self.queries.provenance.explain(paths)
+            except ValueError as exc:
+                raise ApplicationError(
+                    ApplicationErrorCode.INVALID, "context preview is unavailable"
+                ) from exc
         if kind == "preferences":
             return self.queries.preferences(scope)
         if kind == "profile":
@@ -83,6 +98,14 @@ class ManagementService:
         except ApplicationError:
             raise
         except Exception as exc:
+            from morrow.services.profile_configuration import ProfilePublicationError
+
+            if isinstance(exc, ProfilePublicationError):
+                raise ApplicationError(
+                    ApplicationErrorCode.NEEDS_RECOVERY,
+                    str(exc),
+                    details={"publication": exc.publication, "revision": exc.revision},
+                ) from None
             # Domain errors can contain user values: expose only a stable status.
             code = str(getattr(exc, "code", "invalid")).casefold()
             if "stale" in code or "stale" in str(exc).casefold():

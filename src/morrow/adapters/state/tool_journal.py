@@ -76,6 +76,13 @@ def _optional_unix(value: datetime | None) -> int | None:
     return _unix(value) if value is not None else None
 
 
+# Ordinals restart at each Assistant message. Use its durable position within
+# the session, then break ties by execution identity.
+_EXECUTION_ORDER = """(SELECT conversation_position FROM conversation_records r
+    WHERE r.record_id=tool_executions.assistant_record_id AND r.session_id=tool_executions.session_id),
+    created_at_unix,ordinal,tool_execution_id"""
+
+
 class SqliteToolJournal:
     """Bounded tool execution repository sharing one outer transaction backend."""
 
@@ -130,17 +137,34 @@ class SqliteToolJournal:
     ) -> tuple[DurableToolExecution, ...]:
         rows = self.backend.read_all(
             f"SELECT {_EXECUTION_COLUMNS} FROM tool_executions "
-            "WHERE workspace_id = ? AND agent_run_id = ? ORDER BY ordinal ASC",
+            "WHERE workspace_id = ? AND agent_run_id = ? ORDER BY " + _EXECUTION_ORDER,
             (workspace_id, agent_run_id),
         )
         return tuple(_execution_from_row(row) for row in rows)
+
+    def awaiting_approval_runs(self, workspace_id, agent_run_ids):
+        if not agent_run_ids:
+            return set()
+        return {
+            row[0]
+            for row in self.backend.read_all(
+                "SELECT DISTINCT agent_run_id FROM tool_executions "
+                "WHERE workspace_id=? AND state=? "
+                "AND agent_run_id IN (SELECT value FROM json_each(?))",
+                (
+                    workspace_id,
+                    ToolExecutionState.AWAITING_APPROVAL,
+                    json.dumps(sorted(agent_run_ids)),
+                ),
+            )
+        }
 
     def list_executions_for_grant(
         self, workspace_id: str, grant_id: str
     ) -> tuple[DurableToolExecution, ...]:
         rows = self.backend.read_all(
             f"SELECT {_EXECUTION_COLUMNS} FROM tool_executions "
-            "WHERE workspace_id = ? AND grant_id = ? ORDER BY created_at_unix ASC, ordinal ASC",
+            "WHERE workspace_id = ? AND grant_id = ? ORDER BY " + _EXECUTION_ORDER,
             (workspace_id, grant_id),
         )
         return tuple(_execution_from_row(row) for row in rows)
@@ -151,7 +175,7 @@ class SqliteToolJournal:
         rows = self.backend.read_all(
             f"SELECT {_EXECUTION_COLUMNS} FROM tool_executions "
             "WHERE workspace_id = ? AND session_id = ? "
-            "ORDER BY created_at_unix ASC, ordinal ASC",
+            "ORDER BY " + _EXECUTION_ORDER,
             (workspace_id, session_id),
         )
         return tuple(_execution_from_row(row) for row in rows)
@@ -162,7 +186,7 @@ class SqliteToolJournal:
         rows = self.backend.read_all(
             f"SELECT {_EXECUTION_COLUMNS} FROM tool_executions "
             "WHERE workspace_id = ? AND task_run_id = ? "
-            "ORDER BY created_at_unix ASC, ordinal ASC, tool_execution_id ASC",
+            "ORDER BY " + _EXECUTION_ORDER,
             (workspace_id, task_run_id),
         )
         return tuple(_execution_from_row(row) for row in rows)
@@ -278,6 +302,7 @@ class SqliteToolJournal:
             owner_id=execution.tool_execution_id,
             references=execution.artifact_refs,
             created_at=execution.created_at,
+            previous_references=existing.artifact_refs,
         )
         loaded = self.get_execution(workspace_id, execution.tool_execution_id)
         if loaded is None or loaded.row_version != execution.row_version:
@@ -394,6 +419,46 @@ class SqliteToolJournal:
             (tool_execution_id, workspace_id),
         )
         return _approval_from_row(row) if row is not None else None
+
+    def pending_approval_sessions(self, workspace_id, session_ids):
+        """Find page Sessions that own a pending direct or isolated-node approval."""
+        if not session_ids:
+            return set()
+        rows = self.backend.read_all(
+            """
+            WITH page AS (SELECT value AS session_id FROM json_each(?))
+            SELECT DISTINCT p.session_id FROM page p
+            JOIN tool_executions e ON e.session_id=p.session_id
+            JOIN approvals a ON a.tool_execution_id=e.tool_execution_id
+            WHERE e.workspace_id=? AND e.state='awaiting_approval' AND a.resolution='pending'
+            UNION
+            SELECT DISTINCT p.session_id FROM page p
+            JOIN task_runs t ON t.session_id=p.session_id AND t.workspace_id=?
+            JOIN workflow_runs r ON r.root_task_run_id=t.task_run_id AND r.workspace_id=t.workspace_id
+            JOIN workflow_node_segments n
+              ON n.workflow_run_id=r.workflow_run_id AND n.workspace_id=r.workspace_id
+            JOIN tool_executions e ON e.agent_run_id=n.agent_run_id AND e.workspace_id=n.workspace_id
+            JOIN approvals a ON a.tool_execution_id=e.tool_execution_id
+            WHERE e.state='awaiting_approval' AND a.resolution='pending'
+            """,
+            (json.dumps(sorted(session_ids)), workspace_id, workspace_id),
+        )
+        return {row[0] for row in rows}
+
+    def pending_approval_entries(self, workspace_id):
+        columns = _EXECUTION_COLUMNS.split(", ")
+        qualified = ", ".join(f"e.{column}" for column in columns)
+        rows = self.backend.read_all(
+            f"SELECT {qualified}, {_APPROVAL_SELECT} FROM tool_executions e "
+            "JOIN approvals a ON a.tool_execution_id=e.tool_execution_id "
+            "WHERE e.workspace_id=? AND e.state=? AND a.resolution=? "
+            "ORDER BY e.created_at_unix,e.ordinal,e.tool_execution_id",
+            (workspace_id, ToolExecutionState.AWAITING_APPROVAL, ApprovalResolution.PENDING),
+        )
+        size = len(columns)
+        return tuple(
+            (_approval_from_row(row[size:]), _execution_from_row(row[:size])) for row in rows
+        )
 
     def save_approval(
         self,
@@ -658,6 +723,7 @@ class SqliteToolJournal:
             owner_id=execution.tool_execution_id,
             references=execution.artifact_refs,
             created_at=execution.created_at,
+            previous_references=(),
         )
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import secrets
 import stat
@@ -54,6 +55,8 @@ class CleanupCandidate:
     inode: int | None
     mode: int | None
     links: int | None
+    size: int | None = None
+    mtime_ns: int | None = None
 
     def matches(self, info: os.stat_result) -> bool:
         return (
@@ -63,6 +66,8 @@ class CleanupCandidate:
             and stat.S_ISREG(info.st_mode)
             and info.st_nlink == 1
             and stat.S_IMODE(info.st_mode) == FILE_MODE
+            and (self.size is None or info.st_size == self.size)
+            and (self.mtime_ns is None or info.st_mtime_ns == self.mtime_ns)
         )
 
     @property
@@ -230,6 +235,7 @@ class TrustedArtifactLayout:
         target: CleanupCandidate,
         *,
         on_moved: Callable[[QuarantinedTarget], None],
+        retirement_name: str | None = None,
     ) -> QuarantineAttempt:
         self.assert_stable()
         parent = self._parent(target.parent)
@@ -242,7 +248,7 @@ class TrustedArtifactLayout:
         if not target.matches(current):
             return QuarantineAttempt("target_changed")
 
-        name, descriptor, info = self._create_quarantine(parent)
+        name, descriptor, info = self._create_quarantine(parent, retirement_name)
         quarantine = QuarantinedTarget(target, name, info.st_dev, info.st_ino)
         moved = False
         try:
@@ -278,12 +284,82 @@ class TrustedArtifactLayout:
         finally:
             self._close_quietly(descriptor)
 
+    @staticmethod
+    def retirement_name(artifact_id: str) -> str:
+        artifact_id = validate_prefixed_id(artifact_id, ARTIFACT_ID_PREFIX)
+        return f"{_QUARANTINE_PREFIX}expired-{artifact_id}{_QUARANTINE_SUFFIX}"
+
+    def retry_retired_payload(self, metadata: ArtifactMetadata) -> bool:
+        """Resume removal of a retired artifact using its exact recorded digest."""
+        self.assert_stable()
+        parent = self.artifacts
+        name = self.retirement_name(metadata.artifact_id)
+        try:
+            os.stat(name, dir_fd=parent.descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        directory, info = self._open_directory(name, dir_fd=parent.descriptor)
+        try:
+            self._validate_private_directory(info)
+            try:
+                payload = os.stat(_QUARANTINE_PAYLOAD, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                empty = QuarantinedTarget(
+                    CleanupCandidate(
+                        FINAL_PARENT,
+                        metadata.filename,
+                        metadata.artifact_id,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    name,
+                    info.st_dev,
+                    info.st_ino,
+                )
+                return self._remove_empty_quarantine(parent, empty)
+            target = CleanupCandidate(
+                FINAL_PARENT,
+                metadata.filename,
+                metadata.artifact_id,
+                payload.st_dev,
+                payload.st_ino,
+                payload.st_mode,
+                payload.st_nlink,
+                size=payload.st_size,
+                mtime_ns=payload.st_mtime_ns,
+            )
+            if not target.is_private_regular_file or payload.st_size != metadata.byte_size:
+                return False
+            digest = hashlib.sha256()
+            with os.fdopen(
+                self._open_payload(directory, flags=os.O_RDONLY | os.O_NONBLOCK), "rb"
+            ) as source:
+                if not target.matches(os.fstat(source.fileno())):
+                    return False
+                remaining = metadata.byte_size + 1
+                while remaining and (chunk := source.read(min(remaining, 1024 * 1024))):
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+            if remaining != 1 or digest.hexdigest() != metadata.sha256:
+                return False
+            return self.discard_retired_payload(
+                QuarantinedTarget(target, name, info.st_dev, info.st_ino)
+            )
+        finally:
+            self._close_quietly(directory)
+
     def discard_released_attachment(self, quarantine: QuarantinedTarget) -> bool:
         """Delete only a privately quarantined, exact-inode released draft payload.
 
         Generic orphan cleanup keeps its existing quarantine-only semantics.
         AttachmentService calls this only after dropping unreferenced draft metadata.
         """
+        return self.discard_retired_payload(quarantine)
+
+    def discard_retired_payload(self, quarantine: QuarantinedTarget) -> bool:
+        """Discard an exact private inode after its owner retired the byte guarantee."""
         parent = self._parent(quarantine.target.parent)
         descriptor = None
         try:
@@ -395,13 +471,20 @@ class TrustedArtifactLayout:
                     inode=info.st_ino,
                     mode=info.st_mode,
                     links=info.st_nlink,
+                    size=info.st_size,
+                    mtime_ns=info.st_mtime_ns,
                 )
             )
         return tuple(candidates)
 
-    def _create_quarantine(self, parent: _DirectoryHandle) -> tuple[str, int, os.stat_result]:
-        for _attempt in range(_QUARANTINE_NAME_ATTEMPTS):
-            name = f"{_QUARANTINE_PREFIX}{secrets.token_hex(16)}{_QUARANTINE_SUFFIX}"
+    def _create_quarantine(
+        self, parent: _DirectoryHandle, retirement_name: str | None = None
+    ) -> tuple[str, int, os.stat_result]:
+        for _attempt in range(1 if retirement_name else _QUARANTINE_NAME_ATTEMPTS):
+            name = (
+                retirement_name
+                or f"{_QUARANTINE_PREFIX}{secrets.token_hex(16)}{_QUARANTINE_SUFFIX}"
+            )
             try:
                 os.mkdir(name, DIRECTORY_MODE, dir_fd=parent.descriptor)
             except FileExistsError:

@@ -9,6 +9,8 @@ from pathlib import Path
 
 from morrow.application.project_instructions import (
     DEFAULT_PROJECT_INSTRUCTION_FILENAMES,
+    PROJECT_INSTRUCTION_RESOLVER_VERSION,
+    PROJECT_INSTRUCTION_RESOLVER_VERSIONS,
     PROJECT_INSTRUCTION_SOURCE_VERSION,
     ProjectInstructionError,
     ProjectInstructionResolution,
@@ -17,6 +19,7 @@ from morrow.application.project_instructions import (
 )
 from morrow.core.domain import canonical_json_bytes, sha256_digest
 from morrow.core.models import SystemMessage, ToolDefinition
+from morrow.core.project_context import InstructionTarget
 from morrow.core.prompt import (
     PromptProfileEvidence,
     PromptProjection,
@@ -45,12 +48,6 @@ DIRECT_CODING_PROTOCOL = (
     "没有值得告知的新信息时，可以直接调用工具；"
     "区分计划执行、已经执行和已经验证，表述与实际工具结果一致。"
 )
-_LEGACY_CLEANUP_V3 = "创建完成任务所需的文件，并在交付前清理临时产物。"
-_CLEANUP_V4 = (
-    "创建完成任务所需的文件；仅清理由本任务产生且确认不属于交付物的临时产物，"
-    "保留任务要求的文件、服务和运行环境。"
-)
-DIRECT_CODING_PROTOCOL_V3 = DIRECT_CODING_PROTOCOL.replace(_CLEANUP_V4, _LEGACY_CLEANUP_V3)
 
 
 class PromptAssemblyError(ValueError):
@@ -119,13 +116,48 @@ class DirectCodingPromptAssembler:
     def digest(self) -> str:
         return self.profile.digest
 
-    def prepare_for_task(self) -> PromptProjection:
+    def prepare_for_task(
+        self, *, paths: Sequence[str | InstructionTarget] = ()
+    ) -> PromptProjection:
         resolution = (
-            self.resolver.resolve() if self.resolver is not None else self._empty_resolution()
+            self.resolver.resolve_for_paths(paths)
+            if self.resolver is not None
+            else self._empty_resolution()
         )
+        if paths and self.resolver is None:
+            raise ProjectInstructionError("workspace_unavailable")
         return self._projection(resolution)
 
-    def rehydrate(self, evidence: PromptProfileEvidence) -> PromptProjection:
+    def prepare_for_user_input(self, user_input: str) -> PromptProjection:
+        from morrow.application.project_scope import explicit_targets
+
+        targets = explicit_targets(self.resolver, user_input) if self.resolver is not None else ()
+        return self.prepare_for_task(paths=targets)
+
+    def revise(
+        self, evidence: PromptProfileEvidence, *, paths: Sequence[str | InstructionTarget] = ()
+    ) -> PromptProjection:
+        """Explicit current-body projection with NEW evidence; caller owns revision lineage."""
+        self._verify_profile_evidence(evidence)
+        if self.resolver is None:
+            return self.rehydrate(evidence)
+        resolution = self.resolver.resolve_for_paths(paths)
+        refreshed = evidence.model_copy(
+            update={
+                "project_instruction_sources": resolution.references,
+                "project_instruction_selection_digest": resolution.selection_digest,
+            }
+        )
+        projection = self._projection(resolution, evidence=refreshed)
+        self.verify_projection(projection)
+        return projection
+
+    def rehydrate(
+        self,
+        evidence: PromptProfileEvidence,
+        *,
+        paths: Sequence[str | InstructionTarget] | None = None,
+    ) -> PromptProjection:
         """Reload current startup context without blocking on stale instruction files."""
         self._verify_profile_evidence(evidence)
         if self.resolver is None:
@@ -133,12 +165,27 @@ class DirectCodingPromptAssembler:
                 raise ProjectInstructionError("workspace_unavailable")
             resolution = ProjectInstructionResolution(
                 sources=(),
-                resolver_version=evidence.project_instruction_resolver_version or "v1",
+                resolver_version=evidence.project_instruction_resolver_version
+                or PROJECT_INSTRUCTION_RESOLVER_VERSION,
                 selection_digest=evidence.project_instruction_selection_digest or _empty_digest(),
             )
         else:
-            resolution = self.resolver.rehydrate(evidence)
-        return self._projection(resolution, evidence=evidence)
+            resolution = self.resolver.rehydrate(evidence, paths=paths)
+        current = evidence
+        if self.resolver is not None:
+            current = evidence.model_copy(
+                update={
+                    "project_instruction_sources": resolution.references,
+                    "project_instruction_selection_digest": resolution.selection_digest,
+                }
+            )
+        projection = self._projection(resolution, evidence=current)
+        if current != evidence:
+            from dataclasses import replace
+
+            projection = replace(projection, previous_evidence=evidence)
+        self.verify_projection(projection)
+        return projection
 
     def evidence_for(
         self, resolution: ProjectInstructionResolution | None = None
@@ -172,27 +219,37 @@ class DirectCodingPromptAssembler:
 
         messages = [
             SystemMessage(content=render_system_boundary(tools)),
-            SystemMessage(content=self._protocol_for(projection.evidence)),
+            SystemMessage(content=self.profile.coding_protocol),
         ]
         if projection.role_prompt:
             messages.append(
                 SystemMessage(content="以下是可选角色工作指导：\n" + projection.role_prompt)
             )
         for item in projection.project_instructions:
-            messages.append(SystemMessage(content=render_project_instruction_block((item,))))
+            messages.append(
+                SystemMessage(
+                    content=render_project_instruction_block(
+                        (item,), bindings=projection.project_instruction_bindings
+                    )
+                )
+            )
+        if not projection.project_instructions_complete:
+            diagnostics = [
+                item.model_dump(mode="json", exclude_none=True)
+                for item in projection.project_instruction_diagnostics
+                if not item.scope_complete
+            ]
+            messages.append(
+                SystemMessage(
+                    content="项目指令选择不完整：\n"
+                    + canonical_json_bytes(diagnostics).decode("utf-8")
+                )
+            )
         return tuple(messages)
 
     def verify_projection(self, projection: PromptProjection) -> None:
         """Public verification seam used by fresh admission and recovery."""
         self._verify_projection(projection)
-
-    def _protocol_for(self, evidence: PromptProfileEvidence) -> str:
-        if (
-            evidence.profile_version == "v3"
-            and self.profile.version == DIRECT_CODING_PROFILE_VERSION
-        ):
-            return DIRECT_CODING_PROTOCOL_V3
-        return self.profile.coding_protocol
 
     def _projection(
         self,
@@ -205,12 +262,17 @@ class DirectCodingPromptAssembler:
             role_prompt=self.role_prompt,
             project_instructions=resolution.sources,
             provenance=self._provenance,
+            project_instruction_bindings=resolution.bindings,
+            project_instruction_diagnostics=resolution.diagnostics,
+            project_instruction_targets=resolution.targets,
         )
 
     def _empty_resolution(self) -> ProjectInstructionResolution:
         return ProjectInstructionResolution(
             sources=(),
-            resolver_version="v1",
+            resolver_version=self.resolver.version
+            if self.resolver is not None
+            else PROJECT_INSTRUCTION_RESOLVER_VERSION,
             selection_digest=_empty_digest(),
         )
 
@@ -273,8 +335,17 @@ class DirectCodingPromptAssembler:
         if total_bytes > max_total_bytes:
             raise PromptAssemblyError("project instruction content exceeds its byte budget")
         if self.resolver is not None:
-            if projection.evidence.project_instruction_resolver_version != self.resolver.version:
+            version = projection.evidence.project_instruction_resolver_version
+            if version not in PROJECT_INSTRUCTION_RESOLVER_VERSIONS:
                 raise PromptAssemblyError("project instruction resolver version drifted")
+            bindings = projection.project_instruction_bindings
+            if tuple(binding.reference_digest for binding in bindings) != tuple(
+                ref.digest for ref in refs
+            ) or any(
+                (binding.path, binding.scope) != (ref.path, ref.scope)
+                for binding, ref in zip(bindings, refs, strict=True)
+            ):
+                raise PromptAssemblyError("project instruction bindings drifted")
             if tuple(item.reference for item in projection.project_instructions) != tuple(
                 projection.evidence.project_instruction_sources
             ):
@@ -291,23 +362,17 @@ class DirectCodingPromptAssembler:
             raise PromptAssemblyError("prompt profile evidence has an invalid type")
         if evidence.profile_id != self.profile.profile_id:
             raise PromptAssemblyError("prompt profile ID drifted")
-        legacy = (
-            self.profile.profile_id == DIRECT_CODING_PROFILE_ID
-            and self.profile.version == DIRECT_CODING_PROFILE_VERSION
-            and self.profile.coding_protocol == DIRECT_CODING_PROTOCOL
-            and evidence.profile_version == "v3"
-            and evidence.profile_digest
-            == DirectCodingProfile(version="v3", coding_protocol=DIRECT_CODING_PROTOCOL_V3).digest
-        )
-        if evidence.profile_version != self.profile.version and not legacy:
+        if evidence.profile_version != self.profile.version:
             raise PromptAssemblyError("prompt profile version drifted")
-        if evidence.profile_digest != self.profile.digest and not legacy:
+        if evidence.profile_digest != self.profile.digest:
             raise PromptAssemblyError("prompt profile digest drifted")
         expected_role_digest = sha256_digest(self.role_prompt) if self.role_prompt else None
         if evidence.role_prompt_digest != expected_role_digest:
             raise PromptAssemblyError("role prompt evidence drifted")
-        expected_resolver_version = self.resolver.version if self.resolver is not None else None
-        if evidence.project_instruction_resolver_version != expected_resolver_version:
+        supported_versions = (
+            PROJECT_INSTRUCTION_RESOLVER_VERSIONS if self.resolver is not None else (None,)
+        )
+        if evidence.project_instruction_resolver_version not in supported_versions:
             raise PromptAssemblyError("project instruction resolver evidence drifted")
         if self.resolver is None and evidence.project_instruction_sources:
             raise PromptAssemblyError("project instruction workspace is unavailable")

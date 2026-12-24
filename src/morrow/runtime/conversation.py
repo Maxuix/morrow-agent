@@ -14,6 +14,7 @@ from morrow.core.models import (
     AssistantMessage,
     FinishReason,
     Message,
+    OutputLimitCause,
     ProtocolModel,
     ToolMessage,
     ToolVisualRef,
@@ -32,6 +33,7 @@ class TurnTerminalRecord(ProtocolModel):
     interrupted_call_ids: tuple[str, ...] = ()
     stop_code: AgentStopCode | None = None
     turn_id: str | None = None
+    output_limit_cause: OutputLimitCause | None = None
 
     @field_validator("interrupted_call_ids")
     @classmethod
@@ -51,6 +53,11 @@ class TurnTerminalRecord(ProtocolModel):
             self.stop_code not in INTERRUPT_STOP_CODES
         ):
             raise ValueError("an interrupted terminal records a resumable stop code")
+        if (
+            self.output_limit_cause is not None
+            and self.stop_code is not AgentStopCode.MODEL_OUTPUT_LIMIT
+        ):
+            raise ValueError("output limit cause requires a model output limit stop code")
         return self
 
 
@@ -376,6 +383,7 @@ class ConversationLog:
         interrupted_call_ids: tuple[str, ...] = (),
         stop_code: AgentStopCode | None = None,
         turn_id: str | None = None,
+        output_limit_cause: OutputLimitCause | None = None,
     ) -> ConversationAppend:
         if not self._active:
             raise ConversationLogError("no active turn")
@@ -400,6 +408,7 @@ class ConversationLog:
                 interrupted_call_ids=interrupted_call_ids,
                 stop_code=stop_code,
                 turn_id=turn_id,
+                output_limit_cause=output_limit_cause,
             ),
         )
 

@@ -1,23 +1,36 @@
 """Task-plan start: compile without publishing, then admit onto the unique Scheduler."""
 
-from dataclasses import dataclass
-from datetime import timedelta
+from dataclasses import dataclass, replace
 
 from morrow.application.tasks import TaskService
+from morrow.application.workflows import planning_features
 from morrow.application.workflows.artifacts import ensure_workflow_payload
 from morrow.application.workflows.compiler import WorkflowCompilationError
+from morrow.application.workflows.patching import workflow_past_node_ids
+from morrow.application.workflows.planning_features import current_task_access, require_node_access
 from morrow.application.workflows.queries import node_execution_wire, project_node_execution
-from morrow.application.workflows.session_ownership import SessionWorkflowOwnership
-from morrow.application.workflows.start import WorkflowStartResult
+from morrow.application.workflows.run_authority import RunAuthority, WorkflowRunAuthority
+from morrow.application.workflows.session_ownership import (
+    SessionWorkflowOwnership,
+    run_origin_session,
+)
+from morrow.application.workflows.start import (
+    WorkflowStartResult,
+    require_workflow_agent_admission,
+)
+from morrow.application.workflows.transitions import available_run_actions, run_can_be_repaired
 from morrow.core.application import (
     ApplicationCommandReceipt,
     ApplicationError,
     ApplicationErrorCode,
 )
 from morrow.core.domain import (
+    DurableSession,
+    DurableTaskRun,
     TaskRunPurpose,
     TaskRunStatus,
     canonical_json_bytes,
+    derived_command_id,
     session_can_start_work,
     sha256_digest,
 )
@@ -29,7 +42,11 @@ from morrow.core.workflows.contracts import (
     TaskContract,
     workflow_input_artifact_id,
 )
-from morrow.core.workflows.definitions import WorkflowRevision, compiled_content_hash
+from morrow.core.workflows.definitions import (
+    WorkflowRevision,
+    compiled_content_hash,
+    workflow_admission_deadline,
+)
 from morrow.core.workflows.drafts import WorkflowDraftStatus
 from morrow.core.workflows.planning import (
     FrozenNodeSelection,
@@ -108,17 +125,30 @@ class TaskPlanAdmissionService:
         self.context = context
         self.journal = context.journal
         self.workspace_id = context.workspace_id
+        self.run_authority = WorkflowRunAuthority(
+            context.application, self.journal, context.api.artifacts, self.workspace_id
+        )
         self.ownership = SessionWorkflowOwnership(context.journal, context.workspace_id)
 
     @property
     def planning(self):
         return self.context.chat.planning
 
-    def preview(self, session_id, *, draft_id=None, draft_version=None) -> AdmissionPreview:
-        self.planning._session(session_id)
-        binding = self.planning.repo.binding(self.workspace_id, session_id)
+    def preview(
+        self, session_id, *, draft_id=None, draft_version=None, raise_access_conflict=False
+    ) -> AdmissionPreview:
+        self.planning.require_active_session(session_id)
+        binding = (
+            self.planning.repo.binding_for_draft(self.workspace_id, session_id, draft_id)
+            if draft_id is not None
+            else self.planning.repo.binding(self.workspace_id, session_id)
+        )
         empty = AdmissionPreview(False, None, None, None, (), ("plan_missing",), None, None, None)
-        if binding is None or binding.status != "active" or not binding.current_draft_id:
+        if binding is None or not binding.current_draft_id:
+            return empty
+        if self.planning.repo.binding_has_started(self.workspace_id, binding.planning_binding_id):
+            return replace(empty, blockers=("plan_already_started",))
+        if binding.status != "active":
             return empty
         draft = self.planning.drafts.get(binding.current_draft_id).draft
         version = self.planning.repo.version(self.workspace_id, draft.draft_id, draft.row_version)
@@ -143,36 +173,85 @@ class TaskPlanAdmissionService:
                 version=version,
             )
         try:
-            settings, settings_digest = self.planning._settings(session_id)
+            parent = None
+            if binding.mode == "initial":
+                authority = self._initial_draft_authority(binding, version)
+            else:
+                parent = self.journal.workflows.get_run(self.workspace_id, binding.parent_run_id)
+                if parent is None:
+                    raise ApplicationError(ApplicationErrorCode.STALE, "Parent Workflow is missing")
+                authority = self.resolve_run_authority(
+                    parent, frozen_constraints=binding.context_ref.constraints
+                )
+            constraints = authority.constraints
+            task_access = authority.access_mode
+            task_contract = TaskContract.model_validate(
+                {
+                    **authority.task.model_dump(),
+                    "constraints": tuple(
+                        dict.fromkeys((*authority.task.constraints, *constraints))
+                    ),
+                }
+            )
+            past = (
+                workflow_past_node_ids(self.journal, parent)
+                if parent is not None and binding.mode == "change"
+                else ()
+            )
+            require_node_access(
+                (node for node in version.source.nodes if node.node_id not in past), task_access
+            )
+            require_workflow_agent_admission(
+                self.journal,
+                self.workspace_id,
+                (n for n in version.source.nodes if n.node_id not in past),
+            )
+            settings, settings_digest = self.context.chat.settings.resolve_for_planning(session_id)
             live = binding.context_ref.model_copy(
                 update={
                     "model": settings.model,
                     "generation": settings.generation,
                     "settings_digest": settings_digest,
+                    "constraints": constraints,
+                    "task_access_mode": task_access,
                 }
             )
-            selections = self.planning._selections(
-                version.source, live, version.node_metadata, session_id
-            )
-            frozen = self._frozen(version.source, selections)
+            if binding.mode == "change":
+                frozen = self._change_selections(version, parent, past, binding)
+            else:
+                selections = self.planning.resolve_selections(
+                    version.source, live, version.node_metadata, session_id
+                )
+                frozen = self._frozen(version.source, selections)
             publication = self.planning.drafts.management.workflow_publication
-            result = publication.validate(version.source, active_model=frozen[0].resolved_model)
+            result = publication.validate(
+                version.source,
+                active_model=live.model,
+                node_models={item.node_id: item.resolved_model for item in frozen},
+            )
             if result.candidate is None:
                 raise WorkflowCompilationError(result.diagnostics)
-            nodes = []
-            by_id = {item.node_id: item for item in frozen}
-            for node in result.candidate.nodes:
-                item = by_id[node.node_id]
-                nodes.append(node.model_copy(update={"resolved_model_ref": item.resolved_model}))
-            candidate = result.candidate.model_copy(update={"nodes": tuple(nodes)})
-        except (ApplicationError, WorkflowCompilationError, ValueError, StaleRowVersionError):
+            candidate = result.candidate
+        except ApplicationError as exc:
+            if raise_access_conflict and isinstance(exc, planning_features.ReadOnlyNodeConflict):
+                raise
+            blockers = (exc.code.value,)
+        except WorkflowCompilationError as exc:
+            blockers = tuple(dict.fromkeys(item.code for item in exc.diagnostics))
+        except StaleRowVersionError:
+            blockers = ("stale_plan",)
+        except ValueError:
+            blockers = ("execution_selection_incompatible",)
+        else:
+            blockers = ()
+        if blockers:
             return AdmissionPreview(
                 False,
                 None,
                 draft.draft_id,
                 draft.row_version,
                 (),
-                ("execution_selection_incompatible",),
+                blockers,
                 draft.source_hash,
                 None,
                 None,
@@ -197,14 +276,12 @@ class TaskPlanAdmissionService:
             settings_digest,
             context_digest,
             candidate=candidate,
-            contract=TaskContract(
-                objective=version.source.name, constraints=binding.context_ref.constraints
-            ),
+            contract=task_contract,
             binding=binding,
             version=version,
         )
 
-    def start(self, request: StartWorkflowPlanRequest) -> WorkflowStartResult:
+    def start(self, request: StartWorkflowPlanRequest, *, isolated=False, consume=None):
         digest = sha256_digest(canonical_json_bytes(request.model_dump(mode="json")))
         replay = self._replay(self.journal, request.command_id, digest)
         if replay is not None:
@@ -216,36 +293,20 @@ class TaskPlanAdmissionService:
             request.session_id, draft_id=request.draft_id, draft_version=request.draft_version
         )
         if not prepared.allowed:
-            code = (
-                ApplicationErrorCode.STALE
-                if "execution_selection_incompatible" in prepared.blockers
-                else ApplicationErrorCode.INVALID
-            )
+            code = {
+                "execution_selection_incompatible": ApplicationErrorCode.STALE,
+                "plan_already_started": ApplicationErrorCode.CONFLICT,
+            }.get(prepared.blockers[0] if prepared.blockers else None, ApplicationErrorCode.INVALID)
             raise ApplicationError(code, prepared.blockers[0] if prepared.blockers else "invalid")
         if request.execution_digest != prepared.digest:
             raise ApplicationError(ApplicationErrorCode.STALE, "execution digest changed")
         if request.action_source not in {"button", "chat_command"} or not request.interaction_id:
             raise ApplicationError(ApplicationErrorCode.INVALID, "Start requires a user action")
-        if prepared.binding is not None and getattr(prepared.binding, "mode", None) == "repair":
-            root = (
-                TaskService(
-                    journal=self.journal,
-                    workspace_id=self.workspace_id,
-                    id_source=self.context.application.id_source,
-                )
-                .new_task(request.session_id, command_id=request.command_id + "_root")
-                .task
-            )
-        else:
-            root = self._select_root(request)
         artifact_id = workflow_input_artifact_id(request.command_id)
-        ensure_workflow_payload(
-            self.context.api.artifacts,
-            prepared.contract,
-            session_id=request.session_id,
-            task_run_id=root.task_run_id,
-            artifact_id=artifact_id,
-        )
+        execution_id = request.session_id
+        if isolated:
+            key = sha256_digest(canonical_json_bytes([self.workspace_id, request.command_id]))
+            execution_id = f"ses_workflow_{key}"
         revision_id = self.context.application.id_source.new_id("wrev")
         decision_id = self.context.application.id_source.new_id("wdec")
         run_id = self.context.application.id_source.new_id("wrun")
@@ -259,6 +320,8 @@ class TaskPlanAdmissionService:
             current = self.preview(
                 request.session_id, draft_id=request.draft_id, draft_version=request.draft_version
             )
+            if "plan_already_started" in current.blockers:
+                raise ApplicationError(ApplicationErrorCode.CONFLICT, "plan_already_started")
             if (
                 not current.allowed
                 or current.digest != request.execution_digest
@@ -266,24 +329,65 @@ class TaskPlanAdmissionService:
                 or current.draft_version != request.draft_version
             ):
                 raise ApplicationError(ApplicationErrorCode.STALE, "execution digest changed")
-            session = txn.get_session(self.workspace_id, request.session_id)
+            if current.binding.mode == "change":
+                raise ApplicationError(
+                    ApplicationErrorCode.INVALID, "Apply change instead of starting it"
+                )
+            repairing = current.binding.mode == "repair"
+            if repairing and txn.workflows.has_active_repair(
+                self.workspace_id, current.binding.parent_run_id
+            ):
+                raise ApplicationError(ApplicationErrorCode.CONFLICT, "Repair is already active")
+            if isolated:
+                if any(node.conversation_scope != "isolated" for node in current.candidate.nodes):
+                    raise ApplicationError(
+                        ApplicationErrorCode.INVALID, "Draft needs isolated node execution"
+                    )
+                stamp = txn.now()
+                root = DurableTaskRun(
+                    workspace_id=self.workspace_id,
+                    session_id=execution_id,
+                    task_run_id=f"task_workflow_{key}",
+                    created_at=stamp,
+                    updated_at=stamp,
+                )
+                txn.create_session(
+                    DurableSession(
+                        workspace_id=self.workspace_id,
+                        session_id=execution_id,
+                        created_at=stamp,
+                        updated_at=stamp,
+                    ),
+                    task=root,
+                )
+            else:
+                root = self._select_root(request, new=repairing)
+            session = txn.get_session(self.workspace_id, execution_id)
             bound = txn.get_task_run(self.workspace_id, root.task_run_id)
             if (
                 session is None
                 or not session_can_start_work(session.lifecycle, session.health)
                 or bound is None
-                or bound.session_id != request.session_id
+                or bound.session_id != execution_id
                 or bound.purpose is not TaskRunPurpose.USER
                 or bound.status is not TaskRunStatus.OPEN
                 or bound.row_version != root.row_version
                 or self._root_used(txn, bound.task_run_id)
                 or txn.workflows.active_for_root(self.workspace_id, bound.task_run_id)
-                or txn.has_open_turn_submission(self.workspace_id, request.session_id)
-                or txn.has_nonterminal_agent_run(self.workspace_id, request.session_id)
+                or txn.has_open_turn_submission(self.workspace_id, execution_id)
+                or txn.has_nonterminal_agent_run(self.workspace_id, execution_id)
             ):
                 raise ApplicationError(
                     ApplicationErrorCode.CONFLICT, "Session or root task cannot start this plan"
                 )
+            require_workflow_agent_admission(txn, self.workspace_id, current.candidate.nodes)
+            ensure_workflow_payload(
+                self.context.api.artifacts,
+                current.contract,
+                session_id=execution_id,
+                task_run_id=bound.task_run_id,
+                artifact_id=artifact_id,
+            )
             started_at = txn.now()
             revision = WorkflowRevision(
                 **current.candidate.model_dump(),
@@ -313,7 +417,6 @@ class TaskPlanAdmissionService:
                 result_id=run_id,
                 created_at=started_at,
             )
-            repairing = getattr(current.binding, "mode", None) == "repair"
             provenance = TaskPlanProvenance(
                 workspace_id=self.workspace_id,
                 workflow_revision_id=revision_id,
@@ -322,6 +425,9 @@ class TaskPlanAdmissionService:
                 draft_id=request.draft_id,
                 draft_version=request.draft_version,
                 plan_decision_id=decision_id,
+                planning_operation_ids=txn.workflows.planning.operation_ids(
+                    self.workspace_id, current.binding.planning_binding_id
+                ),
                 root_task_run_id=bound.task_run_id,
                 context_digest=current.context_digest,
                 settings_digest=current.settings_digest,
@@ -332,10 +438,14 @@ class TaskPlanAdmissionService:
                 command_id=request.command_id,
             )
             txn.workflows.planning.save_decision(decision)
-            txn.workflows.store_detached_revision(revision, provenance=provenance)
-            if repairing and current.binding.status == "active":
-                # The draft is consumed by this start: a closed binding can
-                # never advertise the same plan as startable a second time.
+            txn.workflows.store_detached_revision(
+                revision,
+                provenance=provenance,
+                execution_session_id=execution_id if isolated else None,
+            )
+            if repairing or isolated:
+                # Shared-root plans remain visible for legacy review and change.
+                # Their durable Start provenance marks the binding as consumed.
                 txn.workflows.planning.save_binding(
                     current.binding.model_copy(
                         update={
@@ -350,13 +460,14 @@ class TaskPlanAdmissionService:
                 workflow_run_id=run_id,
                 workspace_id=self.workspace_id,
                 workflow_revision_id=revision_id,
+                launch_position=None if isolated else session.conversation_position + 1,
                 root_task_run_id=bound.task_run_id,
                 budget_snapshot=revision.budget,
                 started_at=started_at,
                 admission_deadline_at=(
-                    started_at + timedelta(seconds=revision.budget.admission_timeout_seconds)
-                    if revision.budget.admission_timeout_seconds is not None
-                    else None
+                    workflow_admission_deadline(
+                        started_at, revision.budget.admission_timeout_seconds
+                    )
                 ),
                 input_artifacts=(
                     ArtifactBinding(
@@ -366,6 +477,8 @@ class TaskPlanAdmissionService:
                     ),
                 ),
                 lineage_budget_root_run_id=run_id,
+                origin_session_id=request.session_id if isolated else None,
+                origin_command_id=request.command_id if isolated else None,
             )
             nodes = tuple(
                 NodeRun(
@@ -400,52 +513,139 @@ class TaskPlanAdmissionService:
                     "status": run.status.value,
                 },
             )
+            if consume is not None:
+                return consume(txn, run)
             return WorkflowStartResult(run, receipt, False)
 
-        started = self.journal.transact(work)
-        self._ensure_driver(started.run.workflow_run_id)
+        started = self.context.api.artifacts.transact_workflow_publication((artifact_id,), work)
+        if not isolated:
+            self._ensure_driver(started.run.workflow_run_id)
         return started
 
     def _generation_in_flight(self, session_id) -> bool:
-        return any(
-            operation.status in {"running", "queued"}
-            for operation in self.planning.repo.operations(self.workspace_id, session_id)
-        )
+        return bool(self.planning.repo.active_operations(self.workspace_id, session_id))
 
-    def view(self, session_id):
+    def queue_control(self, session_id):
+        interactions = getattr(self.context.chat, "interactions", None)
+        records = getattr(interactions, "records", None)
+        return (records or self.journal.interactions).control(session_id)
+
+    def summary(self, session_id, *, queue=None):
+        """Current control facts and a cheap invalidation key for the review view."""
+        session = self.context.chat.require_session(session_id)
+        repo = self.planning.repo
+        ws = self.workspace_id
+        bindings = repo.active_bindings(ws, session_id)
+        active = repo.active_operations(ws, session_id)
+        operations, _ = repo.operation_page(ws, session_id, limit=1)
+        latest = operations[0] if operations else None
+        binding = bindings[0] if len(bindings) == 1 else None
+        run = self._planning_view_run(session_id, binding)
+        workflows = self.journal.workflows
+        root = self.journal.get_task_run(ws, run.root_task_run_id) if run else None
+        pause = (
+            workflows.execution_pause.latest_pause_point(
+                ws, owner="workflow_run", owner_id=run.workflow_run_id
+            )
+            if run
+            else None
+        )
+        queue = self.queue_control(session_id) if queue is None else queue
+        try:
+            _, settings = self.context.chat.settings.resolve_for_planning(session_id)
+        except ApplicationError:
+            settings = None
+        target = binding.context_ref.task_contract if binding is not None else None
+        revision = sha256_digest(
+            canonical_json_bytes(
+                {
+                    "session": (session.lifecycle, session.health),
+                    "settings": settings,
+                    "catalog": self.context.application.global_store.load().revision,
+                    "constraints": planning_features.workspace_task_constraints(
+                        self.context.application, ws
+                    ),
+                    "bindings": [(b.planning_binding_id, b.row_version) for b in bindings],
+                    "operations": repo.event_head(ws, session_id),
+                    "queue": (bool(queue["paused"]), int(queue["revision"])),
+                    "run": (
+                        run.workflow_run_id,
+                        run.row_version,
+                        workflows.node_revision_sum(ws, run.workflow_run_id),
+                    )
+                    if run
+                    else None,
+                    "pause": pause.row_version if pause else None,
+                    "root": root.row_version if root else None,
+                }
+            )
+        )
+        return {
+            "revision": revision,
+            "objective": target.objective if target else None,
+            "binding_id": binding.planning_binding_id if binding else None,
+            "draft_id": binding.current_draft_id if binding else None,
+            "generation_id": active[0].planning_operation_id if active else None,
+            "latest_operation": {
+                "planning_operation_id": latest.planning_operation_id,
+                "status": latest.status,
+                "result_draft_id": latest.result_draft_id,
+                "result_draft_version": latest.result_draft_version,
+            }
+            if latest
+            else None,
+            "run_id": run.workflow_run_id if run else None,
+            "run_status": run.status.value if run else None,
+            "run_actions": available_run_actions(self.journal, run) if run else (),
+        }
+
+    def view(self, session_id, *, include_history=True, include_usage=True):
         ownership = self.ownership.resolve(session_id)
         if ownership["role"] == "node":
             return self._node_execution_view(session_id, ownership)
-        base = self.planning.view(session_id)
+        base = self.planning.view(
+            session_id, include_history=include_history, include_usage=include_usage
+        )
         preview = self.preview(session_id)
-        run = self._current_run(session_id)
+        if base["draft_options"]:
+            preview = replace(preview, blockers=("select_plan",))
         actions = list(base["allowed_actions"])
         binding = base.get("binding")
+        run = self._planning_view_run(session_id, binding)
+        binding_started = binding is not None and self.planning.repo.binding_has_started(
+            self.workspace_id, binding.planning_binding_id
+        )
+        planning_new_run = (
+            binding is not None
+            and binding.mode == "initial"
+            and binding.status == "active"
+            and not binding_started
+        )
+        generation = base["generation"]
+        if generation is not None:
+            preview = replace(
+                preview, allowed=False, blockers=(*preview.blockers, "generation_in_flight")
+            )
         if (
             preview.allowed
-            and not self._generation_in_flight(session_id)
-            and (
-                run is None or (binding is not None and getattr(binding, "mode", None) == "repair")
-            )
+            and not binding_started
+            and getattr(binding, "mode", None) in {"initial", "repair"}
+            and (run is None or run.status.terminal)
         ):
             actions.append("start")
-        if run is not None and (
-            run.status.value in {"failed", "cancelled"} or run.result_status == "needs_revision"
-        ):
+        if run is not None and not planning_new_run and run_can_be_repaired(run):
             actions.append("repair")
         if run is not None and not run.status.terminal:
-            if not run.pause_requested:
-                actions.append("pause")
-            else:
-                actions.append("resume")
-            actions.append("change")
-            if run.status.value in {"queued", "running", "blocked", "draining"}:
-                actions.append("cancel")
+            actions.extend(available_run_actions(self.journal, run))
+            if not run.pending_terminal_intent:
+                actions.append("change")
             if (
                 base.get("binding") is not None
                 and getattr(base["binding"], "mode", None) == "change"
             ):
-                actions.extend(("save_candidate", "accept_change", "reject_change"))
+                actions.extend(("save_candidate", "reject_change"))
+                if preview.allowed and not run.pending_terminal_intent:
+                    actions.append("accept_change")
         projection = None
         if run is not None:
             projection = self.run_projection(run)
@@ -454,6 +654,7 @@ class TaskPlanAdmissionService:
         return {
             **base,
             "execution": {
+                "binding_started": binding_started,
                 "allowed": preview.allowed,
                 "digest": preview.digest,
                 "draft_id": preview.draft_id,
@@ -471,7 +672,8 @@ class TaskPlanAdmissionService:
                 run=run,
                 binding=binding,
                 preview=preview,
-                draft=base.get("draft"),
+                generation=generation,
+                planning_new_run=planning_new_run,
                 allowed_actions=allowed_actions,
             ),
             "ownership": ownership,
@@ -479,21 +681,21 @@ class TaskPlanAdmissionService:
         }
 
     def control_projection(
-        self, session_id, *, run, binding, preview, draft, allowed_actions=()
+        self, session_id, *, run, binding, preview, generation, planning_new_run, allowed_actions
     ) -> dict:
         """One state/allowed-intent projection for every control surface (D01)."""
 
         status = run.status.value if run is not None else None
         mode = getattr(binding, "mode", None)
         repair_ready = bool(preview.allowed and mode == "repair" and preview.draft_id)
-        if run is not None and status not in {"completed", "failed", "cancelled", "superseded"}:
+        if run is not None and not run.status.terminal:
             if status == "paused":
                 state = "paused"
             elif run.pause_requested or status == "draining":
                 state = "draining"
             else:
                 state = "running"
-        elif run is not None:
+        elif run is not None and not planning_new_run:
             if repair_ready:
                 state = "repair_ready"
             elif (
@@ -507,41 +709,53 @@ class TaskPlanAdmissionService:
                 state = "terminal"
         elif binding is None or binding.status != "active":
             state = "none"
+        elif generation is not None:
+            state = "generating"
         elif binding.current_draft_id is None:
             # "generating" must mean a generation is actually open (queued or
             # running): a terminal operation without a draft never produced
             # one, and projecting it as in-flight blocks retry forever (D10).
-            operations = self.planning.repo.operations(self.workspace_id, session_id)
-            live = any(op.status in {"queued", "running"} for op in operations)
-            if live:
-                state = "generating"
-            else:
-                latest = (
-                    max(operations, key=lambda op: (op.created_at, op.planning_operation_id))
-                    if operations
-                    else None
-                )
-                state = (
-                    "generate_failed"
-                    if latest is not None and latest.status in {"failed", "cancelled", "expired"}
-                    else "generating"
-                )
+            latest = self.planning.repo.latest_operation_for_binding(
+                self.workspace_id, session_id, binding.planning_binding_id
+            )
+            state = (
+                "generate_failed"
+                if latest is not None and latest.status in {"failed", "cancelled", "expired"}
+                else "generating"
+            )
         else:
             state = "draft"
+        intents = tuple(
+            intent
+            for intent in CONTROL_INTENTS_BY_STATE[state]
+            if intent not in {"start", "repair"} or intent in allowed_actions
+        )
+        if run is not None and not run.status.terminal:
+            actions = available_run_actions(self.journal, run)
+            intents = tuple(
+                intent
+                for intent in intents
+                if intent not in {"pause_run", "resume_run", "cancel_run"}
+                or intent.removesuffix("_run") in actions
+            )
         return {
             "state": state,
-            "allowed_intents": CONTROL_INTENTS_BY_STATE[state],
-            "hint": CONTROL_STATE_HINTS[state],
-            "resume_available": state in {"paused", "draining"},
-            "cancel_available": state in {"running", "draining", "paused"},
-            "start_available": state in {"draft", "repair_ready"} and bool(preview.allowed),
-            "repair_available": state == "terminal",
+            "allowed_intents": intents,
+            "hint": "原运行已结束。"
+            if state == "terminal" and "repair" not in intents
+            else CONTROL_STATE_HINTS[state],
+            "resume_available": "resume_run" in intents,
+            "cancel_available": "cancel_run" in intents,
+            "start_available": "start" in intents,
+            "repair_available": "repair" in intents,
             "target": {
                 "workflow_run_id": run.workflow_run_id if run is not None else None,
                 "run_status": status,
                 "run_row_version": run.row_version if run is not None else None,
                 "pause_requested": run.pause_requested if run is not None else False,
-                "planning_operation_id": self._live_operation_id(session_id),
+                "planning_operation_id": generation["planning_operation_id"]
+                if generation
+                else None,
                 "binding_id": binding.planning_binding_id if binding is not None else None,
                 "binding_mode": mode,
                 "draft_id": preview.draft_id,
@@ -550,12 +764,6 @@ class TaskPlanAdmissionService:
             },
             "allowed_actions": tuple(allowed_actions),
         }
-
-    def _live_operation_id(self, session_id) -> str | None:
-        for operation in self.planning.repo.operations(self.workspace_id, session_id):
-            if operation.status in {"queued", "running"}:
-                return operation.planning_operation_id
-        return None
 
     def _node_execution_view(self, session_id, ownership):
         """Read-only execution view for an isolated node conversation.
@@ -643,8 +851,39 @@ class TaskPlanAdmissionService:
         origin = self.journal.workflows.get_task_plan_provenance(
             self.workspace_id, run.workflow_revision_id
         )
-        outcomes = self.journal.list_task_outcomes(self.workspace_id, run.root_task_run_id)
-        latest = outcomes[-1] if outcomes else None
+        latest = (
+            self.journal.workflow_task_outcome(
+                self.workspace_id, run.root_task_run_id, run.workflow_run_id
+            )
+            if run.status.terminal
+            else None
+        )
+        segments_by_node = self.journal.workflows.segments_for_run(
+            self.workspace_id, run.workflow_run_id
+        )
+        node_agent_run_ids = {}
+        for node in nodes:
+            seg_runs = tuple(
+                dict.fromkeys(
+                    seg.agent_run_id
+                    for seg in segments_by_node.get(node.node_run_id, ())
+                    if seg.agent_run_id is not None
+                )
+            )
+            node_agent_run_ids[node.node_run_id] = (
+                seg_runs
+                if seg_runs
+                else ((node.agent_run_id,) if node.agent_run_id is not None else ())
+            )
+        approval_runs = self.journal.awaiting_approval_runs(
+            self.workspace_id,
+            {
+                agent_run_id
+                for node in nodes
+                if node.status.value == "running"
+                for agent_run_id in node_agent_run_ids[node.node_run_id]
+            },
+        )
         return {
             "workflow_run_id": run.workflow_run_id,
             "status": run.status.value,
@@ -663,17 +902,18 @@ class TaskPlanAdmissionService:
                     "node_id": n.node_id,
                     "status": n.status.value,
                     "inherited": n.node_id in inherited,
+                    "approval_pending": n.status.value == "running"
+                    and any(
+                        agent_run_id in approval_runs
+                        for agent_run_id in node_agent_run_ids[n.node_run_id]
+                    ),
                     "execution": node_execution_wire(
                         project_node_execution(
                             run=run,
                             node=n,
-                            segments=(
-                                self.journal.workflows.segments_for_node(
-                                    self.workspace_id, n.node_run_id
-                                )
-                                if n.node_run_id
-                                else ()
-                            ),
+                            segments=(segments_by_node[n.node_run_id][-1],)
+                            if segments_by_node.get(n.node_run_id)
+                            else (),
                             pause_point=pause_point,
                         )
                     ),
@@ -695,6 +935,62 @@ class TaskPlanAdmissionService:
             else None,
         }
 
+    def merged_constraints(self, frozen):
+        return self.run_authority.merged_constraints(frozen)
+
+    def _initial_draft_authority(self, binding, version):
+        ref = binding.context_ref
+        constraints = self.merged_constraints(ref.constraints)
+        task = ref.task_contract or TaskContract(
+            objective=version.source.name, constraints=ref.constraints
+        )
+        access = current_task_access(
+            self.context, task, constraints=constraints, frozen_access=ref.task_access_mode
+        )
+        if version.write_access_confirmed:
+            planning_features.require_confirmable_write_access(
+                self.context, task, constraints=constraints
+            )
+            access = "write"
+        return RunAuthority(task, constraints, access)
+
+    def draft_access_mode(self, binding, draft):
+        if binding.mode == "initial":
+            version = self.planning.repo.version(
+                self.workspace_id, draft.draft_id, draft.row_version
+            )
+            if version is not None:
+                try:
+                    return self._initial_draft_authority(binding, version).access_mode
+                except ApplicationError:
+                    return "read"
+        else:
+            run = self.journal.workflows.get_run(self.workspace_id, binding.parent_run_id)
+            if run is not None:
+                try:
+                    return self.change_task_access(run, binding.context_ref.constraints)
+                except ApplicationError:
+                    return "read"
+            return "read"
+        return binding.context_ref.task_access_mode
+
+    def check_change_access(self, binding, run, source):
+        past = workflow_past_node_ids(self.journal, run)
+        future = tuple(
+            node
+            for node in source.nodes
+            if node.node_id not in past and node.access_mode == "write"
+        )
+        if future:
+            access = self.change_task_access(run, binding.context_ref.constraints)
+            require_node_access(future, access, code=ApplicationErrorCode.STALE)
+
+    def change_task_access(self, run, frozen_constraints=()):
+        return self.resolve_run_authority(run, frozen_constraints=frozen_constraints).access_mode
+
+    def resolve_run_authority(self, run, *, frozen_constraints=()) -> RunAuthority:
+        return self.run_authority.resolve(run, frozen_constraints=frozen_constraints)
+
     def candidate_projection(self, binding, run):
         if (
             binding is None
@@ -706,36 +1002,105 @@ class TaskPlanAdmissionService:
         draft = (
             self.planning.drafts.get(binding.current_draft_id) if binding.current_draft_id else None
         )
-        past = self._past_node_ids(run) if getattr(binding, "mode", None) == "change" else ()
+        past = (
+            tuple(sorted(workflow_past_node_ids(self.journal, run)))
+            if getattr(binding, "mode", None) == "change"
+            else ()
+        )
         source_hash = draft.draft.source_hash if draft else None
+        revision = self.journal.workflows.get_revision(self.workspace_id, run.workflow_revision_id)
+        version = (
+            self.planning.repo.version(
+                self.workspace_id, draft.draft.draft_id, draft.draft.row_version
+            )
+            if draft is not None
+            else None
+        )
+        node_models = (
+            {
+                node_id: ModelRef.model_validate(selection["model"])
+                for node_id, selection in version.execution_selections.items()
+                if node_id not in past and selection.get("model") is not None
+            }
+            if version is not None
+            else {}
+        )
+        if revision is not None:
+            node_models.update(
+                (node.node_id, node.resolved_model_ref)
+                for node in revision.nodes
+                if node.node_id in past
+                and draft is not None
+                and any(item.node_id == node.node_id for item in draft.draft.source.nodes)
+            )
         digest = (
             change_candidate_digest(
                 source_hash=source_hash,
                 past_node_ids=past,
                 parent_revision_id=run.workflow_revision_id,
                 parent_row_version=run.row_version,
+                node_models=node_models,
+                draft_version=draft.draft.row_version,
+                execution_selections=version.execution_selections if version else {},
             )
             if source_hash
             else None
         )
-        revision = self.journal.workflows.get_revision(self.workspace_id, run.workflow_revision_id)
         parent_ids = {node.node_id for node in revision.nodes} if revision is not None else set()
         draft_ids = (
             {node.node_id for node in draft.draft.source.nodes} if draft is not None else set()
         )
         changed = []
+        added_edges = removed_edges = ()
         if draft is not None and revision is not None:
-            prior = {node.node_id: node for node in revision.nodes}
-            for node in draft.draft.source.nodes:
-                base = prior.get(node.node_id)
-                if (
-                    base is not None
-                    and node.node_id not in past
-                    and base.task_contract.objective != node.task_contract.objective
-                ):
-                    changed.append(node.node_id)
+            from morrow.application.workflows.replan import revision_source
+
+            current = draft.draft.source
+            baseline = revision_source(revision)
+            prior = {node.node_id: node for node in baseline.nodes}
+            baseline_models = {node.node_id: node.resolved_model_ref for node in revision.nodes}
+            changed = [
+                node.node_id
+                for node in current.nodes
+                if node.node_id in prior
+                and node.node_id not in past
+                and (
+                    node != prior[node.node_id]
+                    or (
+                        node.node_id in node_models
+                        and node_models[node.node_id] != baseline_models[node.node_id]
+                    )
+                )
+            ]
+            if version is not None:
+                from morrow.application.workflows.frozen_selections import revision_selections
+
+                previous = {
+                    item.node_id: item for item in revision_selections(self.journal, revision)
+                }
+                for key, row in version.execution_selections.items():
+                    if key in past or key not in prior or key in changed:
+                        continue
+                    old = previous.get(key)
+                    if row.get("generation") != (old.resolved_generation if old else None) or (
+                        old and row.get("generation_source") != old.generation_source
+                    ):
+                        changed.append(key)
+            before = {(edge.from_node_id, edge.to_node_id) for edge in baseline.edges}
+            after = {(edge.from_node_id, edge.to_node_id) for edge in current.edges}
+            added_edges, removed_edges = (
+                tuple(sorted(after - before)),
+                tuple(sorted(before - after)),
+            )
         events = self.planning.repo.events(self.workspace_id, binding.session_id)
-        replan = next((item for item in reversed(events) if item.get("replan")), None)
+        replan = next(
+            (
+                item
+                for item in reversed(events)
+                if item.get("replan") and item.get("parent_run_id") == binding.parent_run_id
+            ),
+            None,
+        )
         reason = None
         if replan is not None:
             if replan.get("review_blocking"):
@@ -744,6 +1109,14 @@ class TaskPlanAdmissionService:
                 reason = "多个调整信号存在矛盾，请核对待生效的差异"
             else:
                 reason = "节点发现新证据，建议调整尚未开始的工作"
+        handoff_wait = None
+        if run.status.value != "paused" or not run.pause_requested:
+            handoff_wait = "draining"
+        elif any(
+            node.status.value in {"running", "blocked"}
+            for node in self.journal.workflows.list_nodes(self.workspace_id, run.workflow_run_id)
+        ):
+            handoff_wait = "suspended_node"
         return {
             "parent_run_id": binding.parent_run_id,
             "base_revision_id": binding.parent_revision_id,
@@ -752,20 +1125,61 @@ class TaskPlanAdmissionService:
             "added_node_ids": tuple(sorted(draft_ids - parent_ids)),
             "removed_node_ids": tuple(sorted(parent_ids - draft_ids)),
             "changed_node_ids": tuple(changed),
+            "added_edges": added_edges,
+            "removed_edges": removed_edges,
             "origin": "replan" if replan is not None else "user",
             "reason": reason,
             "review_blocking": bool(replan and replan.get("review_blocking")),
             "source_hash": source_hash,
             "settings_digest": binding.context_ref.settings_digest,
-            "stable": run.status.value == "paused" and run.pause_requested,
+            "stable": handoff_wait is None,
+            "handoff_wait": handoff_wait,
             "digest": digest,
+            "node_models": node_models,
         }
 
-    def _past_node_ids(self, run):
-        runtime = getattr(self.context, "runtime", None)
-        if runtime is None or getattr(runtime, "patches", None) is None:
-            return ()
-        return tuple(sorted(runtime.patches._past_node_ids(run)))
+    def _change_selections(self, version, parent, past, binding):
+        """Validate the exact reviewed version. Preference edits do not rewrite it."""
+        revision = self.journal.workflows.get_revision(
+            self.workspace_id, parent.workflow_revision_id
+        )
+        if revision is None:
+            raise ValueError("parent revision missing")
+        original = {n.node_id: n for n in revision.nodes}
+        from morrow.application.workflows.frozen_selections import revision_selections
+
+        history = {item.node_id: item for item in revision_selections(self.journal, revision)}
+        rows = version.execution_selections
+        if any(not rows.get(node.node_id, {}).get("model") for node in version.source.nodes):
+            raise ValueError("incomplete change selections")
+        result = []
+        for item in self._frozen(version.source, rows):
+            if item.node_id in past:
+                prior = original[item.node_id]
+                result.append(
+                    history.get(item.node_id)
+                    or item.model_copy(
+                        update={
+                            "resolved_model": prior.resolved_model_ref,
+                            "resolved_generation": None,
+                            "generation_source": "adapter_default",
+                        }
+                    )
+                )
+                continue
+            model = item.resolved_model
+            if not self.planning.drafts.model_available(model):
+                raise ValueError("model unavailable")
+            caps = self.planning.workspace.capabilities(model)
+            if item.resolved_generation and item.resolved_generation not in caps.reasoning_efforts:
+                raise ValueError("unsupported effort")
+            self.context.chat.attachments.validate(
+                binding.session_id,
+                binding.context_ref.attachments,
+                image_supported="image" in caps.input_types,
+            )
+            result.append(item)
+        return tuple(result)
 
     def _frozen(self, source, selections):
         items = []
@@ -800,11 +1214,11 @@ class TaskPlanAdmissionService:
             )
         return WorkflowStartResult(run, receipt, True)
 
-    def _select_root(self, request):
+    def _select_root(self, request, *, new=False):
         session = self.journal.get_session(self.workspace_id, request.session_id)
         if session is None:
             raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Session is missing")
-        if request.root_task_run_id:
+        if request.root_task_run_id and not new:
             root = self.journal.get_task_run(self.workspace_id, request.root_task_run_id)
             if (
                 root is None
@@ -829,20 +1243,26 @@ class TaskPlanAdmissionService:
             if session.current_task_run_id
             else None
         )
+        if current is not None and self.journal.workflows.active_for_root(
+            self.workspace_id, current.task_run_id
+        ):
+            raise ApplicationError(ApplicationErrorCode.CONFLICT, "Root task is owned by Workflow")
         if (
-            current is not None
+            not new
+            and current is not None
             and current.purpose is TaskRunPurpose.USER
             and current.status is TaskRunStatus.OPEN
             and not self._root_used(self.journal, current.task_run_id)
         ):
             return current
+        command_id = derived_command_id(request.command_id, "root")
         return (
             TaskService(
                 journal=self.journal,
                 workspace_id=self.workspace_id,
                 id_source=self.context.application.id_source,
             )
-            .new_task(request.session_id, command_id=request.command_id + "_root")
+            .new_task(request.session_id, command_id=command_id)
             .task
         )
 
@@ -855,27 +1275,82 @@ class TaskPlanAdmissionService:
             is not None
         )
 
+    def require_owned_target(self, session_id, run: WorkflowRun) -> None:
+        self.context.chat.require_session(session_id)
+        root = self.journal.get_task_run(self.workspace_id, run.root_task_run_id)
+        if root is None or run_origin_session(run, root.session_id) != session_id:
+            raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "Workflow run is missing")
+
+    def run_for_receipt(self, session_id, run_id, requested_run_id) -> WorkflowRun:
+        run = self.journal.workflows.get_run(self.workspace_id, run_id or "")
+        if run is None:
+            raise ApplicationError(
+                ApplicationErrorCode.NEEDS_RECOVERY, "Workflow receipt target is missing"
+            )
+        self.require_owned_target(session_id, run)
+        if requested_run_id != run_id:
+            raise ApplicationError(
+                ApplicationErrorCode.CONFLICT, "command ID was reused with a different target"
+            )
+        return run
+
+    def require_current_target(self, session_id, run: WorkflowRun) -> None:
+        self.require_owned_target(session_id, run)
+        self.planning.require_active_session(session_id)
+        current = self._current_run(session_id)
+        if current is None or current.workflow_run_id != run.workflow_run_id:
+            raise ApplicationError(
+                ApplicationErrorCode.STALE, "Workflow run target changed; refresh and retry"
+            )
+        if run.status.terminal:
+            raise ApplicationError(
+                ApplicationErrorCode.INVALID,
+                "a terminal Workflow cannot be controlled; generate a repair plan instead",
+            )
+
     def _current_run(self, session_id):
-        for decision in self.planning.repo.decisions(self.workspace_id, session_id):
-            if decision.decision in {"start", "accept_change"} and decision.result_id:
-                run = self.journal.workflows.get_run(self.workspace_id, decision.result_id)
-                if run is not None:
-                    return run
-        # Direct runs (explicit_workflow) never had a planning decision; they
-        # resolve from the Session root instead. Exactly one active run is
-        # unambiguous — zero or several stay unresolved rather than guessing
-        # or fabricating a planning binding (BUG-GUI-001).
+        identity = self.planning.repo.current_run_id(self.workspace_id, session_id)
+        if identity is not None:
+            return self.journal.workflows.get_run(self.workspace_id, identity)
+        # Direct runs resolve from the active Session root.
         active = self.journal.workflows.active_runs_for_root_session(self.workspace_id, session_id)
         if len(active) == 1:
             return active[0]
+        if not active:
+            # Published chat launches carry durable origin ownership and have no draft decision.
+            runs = self.journal.workflows.list_runs(
+                self.workspace_id, session_id=session_id, newest_first=True, limit=1
+            )
+            if runs and runs[0].origin_session_id == session_id and run_can_be_repaired(runs[0]):
+                return runs[0]
         return None
+
+    def repair_fallback(self, session_id, run):
+        if run is None or (run.status.terminal and not run_can_be_repaired(run)):
+            return (
+                self.journal.workflows.latest_origin_repair_run(
+                    self.workspace_id, session_id, after_run_id=run.workflow_run_id if run else None
+                )
+                or run
+            )
+        return run
+
+    def _planning_view_run(self, session_id, binding):
+        run = self._current_run(session_id)
+        if binding is None or (
+            binding.mode == "initial"
+            and self.planning.repo.binding_has_started(
+                self.workspace_id, binding.planning_binding_id
+            )
+        ):
+            return self.repair_fallback(session_id, run)
+        if binding.mode == "repair" and (run is None or run.status.terminal):
+            return self.journal.workflows.get_run(self.workspace_id, binding.parent_run_id) or run
+        return run
 
     def _ensure_driver(self, workflow_run_id):
         runtime = getattr(self.context, "runtime", None)
         supervisor = getattr(self.context, "supervisor", None)
         if runtime is None or supervisor is None:
             raise ApplicationError(ApplicationErrorCode.UNAVAILABLE, "Workflow runtime is missing")
-        supervisor.ensure_driver(
-            workflow_run_id,
-            lambda: runtime.scheduler.run(workflow_run_id, cancelled_is_user=False),
-        )
+        self.journal.after_commit(lambda: self.context.workflow_drivers.reconcile(workflow_run_id))

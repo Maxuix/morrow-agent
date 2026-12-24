@@ -1,10 +1,9 @@
-"""Deterministic patch preview: structural diff plus C8 risk classification.
+"""Deterministic patch preview with structural diff and risk classification.
 
 Both sides are pure compiled-graph comparisons — the frozen base Revision
 against the compiled candidate — with no IO and no catalog access, so the CLI
-and the Core API render identical previews. Classification follows the C8
-dimensions in ``docs/decisions/stage-8-runtime-contracts.md``: any listed
-elevation or anything not classifiable is not low risk.
+and the Core API render identical previews. The classification below treats
+known elevations and changes it cannot classify as elevated risk.
 """
 
 from __future__ import annotations
@@ -13,6 +12,7 @@ from dataclasses import dataclass
 
 from morrow.core.workflows.contracts import NodeOutputBinding
 from morrow.core.workflows.definitions import AgentNode, CompiledWorkflow, WorkflowDefinitionSource
+from morrow.core.workflows.topology import stable_topological_order
 
 REPORT_KINDS = frozenset({"TestReport", "ReviewReport"})
 
@@ -45,21 +45,7 @@ def _writers_in_order(workflow: CompiledWorkflow) -> tuple[str, ...]:
     """Relative writer order from the DAG's stable topological sort."""
 
     writers = {node.node_id for node in workflow.nodes if node.access_mode == "write"}
-    incoming = {node.node_id: 0 for node in workflow.nodes}
-    consumers: dict[str, list[str]] = {node.node_id: [] for node in workflow.nodes}
-    for edge in workflow.edges:
-        incoming[edge.to_node_id] += 1
-        consumers[edge.from_node_id].append(edge.to_node_id)
-    ready = sorted(node_id for node_id in incoming if incoming[node_id] == 0)
-    order: list[str] = []
-    while ready:
-        node_id = ready.pop(0)
-        order.append(node_id)
-        for follower in sorted(consumers[node_id]):
-            incoming[follower] -= 1
-            if incoming[follower] == 0:
-                ready.append(follower)
-        ready.sort()
+    order = stable_topological_order((node.node_id for node in workflow.nodes), workflow.edges)
     return tuple(node_id for node_id in order if node_id in writers)
 
 
@@ -118,6 +104,65 @@ def diff_compiled(
     )
 
 
+def _collect_node_risks(old: AgentNode, new: AgentNode, reasons: list[str]) -> None:
+    if not set(old.task_contract.constraints) <= set(new.task_contract.constraints):
+        reasons.append("explicit_constraint_removed")
+    if old.task_contract.source_refs != new.task_contract.source_refs:
+        reasons.append("unclassified_change")
+    if (
+        "write" in {old.access_mode, new.access_mode}
+        and old.task_contract.objective != new.task_contract.objective
+    ):
+        reasons.append("task_objective_changed")
+    if old.task_contract.scope != new.task_contract.scope:
+        reasons.append("task_scope_changed")
+    known_fields = {
+        "agent_definition_ref",
+        "resolved_model_ref",
+        "conversation_scope",
+        "access_mode",
+        "resolved_tool_requirements",
+        "tool_requirements",
+        "output_contracts",
+        "input_bindings",
+        "max_agent_generation_requests",
+        "declared_node_max_agent_generation_requests",
+        "task_contract",
+    }
+    if any(
+        getattr(old, field) != getattr(new, field)
+        for field in AgentNode.model_fields.keys() - known_fields
+    ):
+        reasons.append("unclassified_change")
+    if old.agent_definition_ref != new.agent_definition_ref:
+        reasons.append("role_replaced")
+    if old.resolved_model_ref != new.resolved_model_ref:
+        reasons.append("provider_model_boundary_changed")
+    if old.conversation_scope != new.conversation_scope:
+        reasons.append("conversation_scope_changed")
+    if old.access_mode != new.access_mode and new.access_mode == "write":
+        reasons.append("permission_widened")
+    if not _tool_floor(new) <= _tool_floor(old):
+        reasons.append("permission_widened")
+    if old.output_contracts != new.output_contracts:
+        reasons.append("output_contract_relaxed")
+    if _report_binding_sources(old) - _report_binding_sources(new):
+        reasons.append("report_dependency_removed")
+    # Generic TextResult can carry review/test evidence too. Keeping its
+    # control edge does not preserve the input delivered to the consumer.
+    # Additive bindings retain the old evidence; removal/retargeting needs
+    # approval when no stronger frozen semantic proof exists.
+    if set(old.input_bindings) - set(new.input_bindings):
+        reasons.append("input_dependency_removed")
+    if _cap_relaxed(
+        old.max_agent_generation_requests, new.max_agent_generation_requests
+    ) or _cap_relaxed(
+        old.declared_node_max_agent_generation_requests,
+        new.declared_node_max_agent_generation_requests,
+    ):
+        reasons.append("cap_or_deadline_relaxed")
+
+
 def classify_patch_risk(base: CompiledWorkflow, candidate: CompiledWorkflow) -> PatchRiskPreview:
     """C8 risk dimensions; unknown change classes never classify as low."""
 
@@ -155,57 +200,7 @@ def classify_patch_risk(base: CompiledWorkflow, candidate: CompiledWorkflow) -> 
         new = candidate_nodes[node_id]
         if old == new:
             continue
-        if not set(old.task_contract.constraints) <= set(new.task_contract.constraints):
-            reasons.append("explicit_constraint_removed")
-        if old.task_contract.source_refs != new.task_contract.source_refs:
-            reasons.append("unclassified_change")
-        if old.task_contract.scope != new.task_contract.scope:
-            reasons.append("task_scope_changed")
-        known_fields = {
-            "agent_definition_ref",
-            "resolved_model_ref",
-            "conversation_scope",
-            "access_mode",
-            "resolved_tool_requirements",
-            "tool_requirements",
-            "output_contracts",
-            "input_bindings",
-            "max_agent_generation_requests",
-            "declared_node_max_agent_generation_requests",
-            "task_contract",
-        }
-        if any(
-            getattr(old, field) != getattr(new, field)
-            for field in AgentNode.model_fields.keys() - known_fields
-        ):
-            reasons.append("unclassified_change")
-        if old.agent_definition_ref != new.agent_definition_ref:
-            reasons.append("role_replaced")
-        if old.resolved_model_ref != new.resolved_model_ref:
-            reasons.append("provider_model_boundary_changed")
-        if old.conversation_scope != new.conversation_scope:
-            reasons.append("conversation_scope_changed")
-        if old.access_mode != new.access_mode and new.access_mode == "write":
-            reasons.append("permission_widened")
-        if not _tool_floor(new) <= _tool_floor(old):
-            reasons.append("permission_widened")
-        if old.output_contracts != new.output_contracts:
-            reasons.append("output_contract_relaxed")
-        if _report_binding_sources(old) - _report_binding_sources(new):
-            reasons.append("report_dependency_removed")
-        # Generic TextResult can carry review/test evidence too. Keeping its
-        # control edge does not preserve the input delivered to the consumer.
-        # Additive bindings retain the old evidence; removal/retargeting needs
-        # approval when no stronger frozen semantic proof exists.
-        if set(old.input_bindings) - set(new.input_bindings):
-            reasons.append("input_dependency_removed")
-        if _cap_relaxed(
-            old.max_agent_generation_requests, new.max_agent_generation_requests
-        ) or _cap_relaxed(
-            old.declared_node_max_agent_generation_requests,
-            new.declared_node_max_agent_generation_requests,
-        ):
-            reasons.append("cap_or_deadline_relaxed")
+        _collect_node_risks(old, new, reasons)
 
     base_providers = {node.resolved_model_ref.provider_id for node in base.nodes}
     if {node.resolved_model_ref.provider_id for node in candidate.nodes} - base_providers:

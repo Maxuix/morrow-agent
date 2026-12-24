@@ -2,7 +2,7 @@
 import { createRoot, type Root } from 'react-dom/client'
 import { act, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiClient } from '../../api/client'
 import type { ManagedSkill, SkillDraft } from '../../api/management'
 import { NavigationStore } from '../../state/navigation'
@@ -109,6 +109,51 @@ describe('WorkspaceToolsPage skills and MCP', () => {
   afterEach(() => {
     act(() => root.unmount())
     container.remove()
+  })
+
+  it('loads the Core tool catalog, filters Chinese/English terms, expands raw definitions, and keeps a single tab switcher', async () => {
+    const user = userEvent.setup()
+    const onNavigate = vi.fn()
+    const sampleTools = [
+      { name: 'read', description: 'Read the contents of a file. Truncated after 2000 lines or 50KB.' },
+      { name: 'bash', description: 'Execute a bash command in the workspace directory with timeout and output bounds.' },
+      { name: 'edit', description: 'Edit an existing file by replacing exact text.' },
+      { name: 'custom_probe', description: 'Custom diagnostic probe tool without preset label.' },
+    ]
+    const api = new ApiClient({baseUrl:'', token:'', fetchImpl: async input => {
+      if (!String(input).endsWith('/catalog/tools')) throw new Error('unexpected route')
+      return Response.json({ tools: sampleTools })
+    }})
+    await act(async () => root.render(<WorkspaceToolsPage client={api} section="catalog" connected
+      onNavigate={onNavigate} onBack={() => {}} />))
+    expect(await screen.findByText('bash')).toBeDefined()
+    expect(screen.getByText('读取文件内容')).toBeDefined()
+    expect(screen.getByText('在终端中执行 Shell 命令')).toBeDefined()
+    // Single navigation location: duplicate top Skills/MCP shortcut buttons are removed.
+    expect(screen.queryByRole('button', { name: '管理 Skills' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '管理 MCP 服务' })).toBeNull()
+    // Does not fabricate runtime grants for unknown tools.
+    expect(screen.getByText('权限要求见完整定义与当前会话策略')).toBeDefined()
+
+    // Full English definition is collapsible and preserved verbatim for maintainers.
+    const bashItem = screen.getByText('bash').closest('li')!
+    const details = bashItem.querySelector('details')!
+    expect(details.open).toBe(false)
+    await user.click(details.querySelector('summary')!)
+    expect(details.open).toBe(true)
+    expect(bashItem.textContent).toContain(sampleTools[1].description)
+
+    // Search matches both Chinese purpose and technical name.
+    await user.type(screen.getByRole('searchbox'), 'Shell')
+    expect(screen.getByText('bash')).toBeDefined()
+    expect(screen.queryByText('read')).toBeNull()
+    await user.clear(screen.getByRole('searchbox'))
+    await user.type(screen.getByRole('searchbox'), 'read')
+    expect(screen.getByText('read')).toBeDefined()
+    expect(screen.queryByText('bash')).toBeNull()
+
+    await user.click(screen.getByRole('button', { name: 'Skills' }))
+    expect(onNavigate).toHaveBeenCalledWith('skills')
   })
 
   it('binds a version and enables a skill without ID lookup or raw JSON', async () => {

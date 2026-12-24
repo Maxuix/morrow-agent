@@ -233,6 +233,12 @@ def operation_routes(host, parse):
                 result = c.api.resolve_recovery_by_id(body.report_id, **values)
             c.chat.interactions.records.pause(body.session_id)
             c.chat.streams.changed(body.session_id)
+            from morrow.application.workflows.session_ownership import SessionWorkflowOwnership
+
+            ownership = SessionWorkflowOwnership(c.journal, c.workspace_id).resolve(body.session_id)
+            origin = ownership["origin_session_id"]
+            if origin is not None and origin != body.session_id:
+                c.chat.streams.changed(origin)
             return {
                 "report": result.value.model_dump(mode="json"),
                 "disposition": result.receipt.disposition.value,

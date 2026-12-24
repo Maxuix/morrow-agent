@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { ApiError, type ApiClient } from '../api/client'
+import type { TaskAcceptanceCandidate } from '../api/chat'
 import type { TaskRunStatus, TaskRunWire } from '../api/types'
 import { commandId } from './lib/editor'
 
@@ -28,14 +29,29 @@ export function taskOutcomeActions(status: TaskRunStatus): TaskOutcomeAction[] {
 
 type ActionTask = Pick<TaskRunWire, 'task_run_id' | 'row_version' | 'status'>
 
+export function selectedAcceptanceTask(candidates: TaskAcceptanceCandidate[], selectedId: string | null) {
+  return selectedId === null
+    ? candidates.length === 1 ? candidates[0] : undefined
+    : candidates.find(({task}) => task.task_run_id === selectedId)
+}
+
+export function applyTaskOutcomeAction(client: ApiClient, task: ActionTask, kind: TaskOutcomeAction['kind']) {
+  const id = commandId(kind === 'accept' ? 'task_accept' : 'task_resume')
+  return kind === 'accept'
+    ? client.acceptTask(task.task_run_id, task.row_version, id)
+    : client.resumeTask(task.task_run_id, task.row_version, id)
+}
+
 /** Shared task-result action surface used by the Inspector. */
 export function TaskOutcomeActions({
   client,
   task,
+  disabledReason = null,
   onChanged,
 }: {
   client: ApiClient
   task: ActionTask | null
+  disabledReason?: string | null
   onChanged?: (task: TaskRunWire) => void
 }) {
   const [pendingAction, setPendingAction] = useState<TaskOutcomeAction['kind'] | null>(null)
@@ -45,12 +61,11 @@ export function TaskOutcomeActions({
   if (actions.length === 0) return null
 
   const run = async (kind: TaskOutcomeAction['kind']) => {
+    if (disabledReason) return
     setPendingAction(kind)
     setActionError(null)
     try {
-      const updated = kind === 'accept'
-        ? await client.acceptTask(task.task_run_id, task.row_version, commandId('task_accept'))
-        : await client.resumeTask(task.task_run_id, task.row_version, commandId('task_resume'))
+      const updated = await applyTaskOutcomeAction(client, task, kind)
       onChanged?.(updated)
     } catch (error) {
       setActionError(error instanceof ApiError ? error.message : '操作失败，请重试。')
@@ -68,8 +83,8 @@ export function TaskOutcomeActions({
           <button
             key={action.kind}
             type="button"
-            disabled={pendingAction !== null}
-            title={action.hint}
+            disabled={pendingAction !== null || Boolean(disabledReason)}
+            title={disabledReason || action.hint}
             onClick={() => void run(action.kind)}
             className={`rounded-[8px] border px-3 py-1.5 text-sm transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-55 ${
               action.kind === 'accept'
@@ -81,6 +96,7 @@ export function TaskOutcomeActions({
           </button>
         ))}
       </div>
+      {disabledReason && <p role="status" className="mt-2 text-xs text-secondary">{disabledReason}</p>}
       {actionError !== null && <p role="alert" className="mt-2 text-xs text-failed">{actionError}</p>}
     </div>
   )

@@ -13,6 +13,7 @@ export type TaskPlanPhase =
   | 'idle'
   | 'generating'
   | 'needs_input'
+  | 'select_plan'
   | 'invalid'
   | 'ready'
   | 'error'
@@ -32,11 +33,9 @@ export function runIsTerminal(status: WorkflowStatus): boolean {
   return RUN_TERMINAL.has(status)
 }
 
-/** Last operation by creation order; the wire keeps the page sorted by id/time. */
+/** The server returns the latest page in insertion order. */
 export function latestOperation(view: TaskPlanViewWire): PlanningOperationWire | null {
-  const items = view.operations
-  if (items.length === 0) return null
-  return items.reduce((last, item) => (item.created_at >= last.created_at ? item : last))
+  return view.operations.at(-1) ?? null
 }
 
 /** Phase derived exclusively from the current server control projection. */
@@ -57,7 +56,7 @@ const CONTROL_PHASE: Record<TaskPlanViewWire['control']['state'], TaskPlanPhase>
 
 export function taskPlanPhase(view: TaskPlanViewWire | null): TaskPlanPhase {
   if (view === null) return 'idle'
-  if (view.binding === null) return 'idle'
+  if (view.binding === null) return view.draft_options?.length ? 'select_plan' : 'idle'
   const phase = CONTROL_PHASE[view.control.state]
   if (phase === 'ready') {
     // A draft that is present but not admissible is needs_input/invalid.
@@ -71,12 +70,13 @@ const PHASE_LABELS: Record<TaskPlanPhase, string> = {
   idle: '未生成计划',
   generating: '正在生成计划…',
   needs_input: '计划需补充后才能开始',
+  select_plan: '选择要查看的计划',
   invalid: '计划无效，需修复',
   ready: '计划就绪',
   error: '生成失败',
   running: '计划执行中',
   pausing: '正在暂停…',
-  paused: '已暂停',
+  paused: '已暂停，可继续',
   completed: '计划已结束',
 }
 
@@ -143,7 +143,9 @@ export function blockerText(blockers: string[]): string {
           ? '模型或工具与可用执行设置不兼容，请调整后重试'
           : code === 'plan_missing'
             ? '尚无当前计划草稿'
-            : code,
+            : code === 'generation_in_flight'
+              ? '请等待当前计划生成完成'
+              : code,
     )
     .join('；')
 }
@@ -211,20 +213,10 @@ export function agentSelectionLabel(agent: string): string {
  */
 export function planRunTopologyDefault(view: TaskPlanViewWire | null): boolean {
   if (view === null || view.run === null) return false
+  if (view.draft !== null && view.execution?.binding_started === false) return false
   if (view.binding?.mode === 'change' || view.binding?.mode === 'repair') return false
   if (view.candidate !== null) return false
   return true
-}
-
-/**
- * Conservative client-side matcher for explicit start phrasing, used only to
- * enforce the shared unsaved-edit guard in the chat path. The server remains
- * the final authority on every start request (version + digest re-checked).
- */
-export function looksLikeStartCommand(text: string): boolean {
-  const trimmed = text.trim()
-  if (trimmed === '') return false
-  return /^(开始|启动|start\b|run\b|go\b)/i.test(trimmed) || /开始执行|开始吧|启动吧/.test(trimmed)
 }
 
 /** Model resolution provenance → display label. */
@@ -243,58 +235,7 @@ export const RESPONSIBILITY_LABELS: Record<string, string> = {
   general: '通用',
 }
 
-/**
- * One-line durable receipt label for a control input. The status is the
- * server's own acceptance outcome (D06/D07) — never a local guess.
- */
-export function controlReceiptLabel(receipt: {
-  status: string
-  message?: string | null
-  error_code?: string | null
-}): string {
-  switch (receipt.status) {
-    case 'accepted': return '发送中 · 已接纳，等待处理'
-    case 'executed': return '已执行'
-    case 'acknowledged': return receipt.message ?? '无需操作'
-    case 'answered': return receipt.message ?? '已回答'
-    case 'needs_choice': return receipt.message ?? '需要明确选择'
-    case 'unresolved': return receipt.message ?? '无操作'
-    case 'steer': return '已作为运行中纠正发送'
-    case 'failed': return `处理失败${receipt.error_code ? ` · ${receipt.error_code}` : ''}`
-    default: return receipt.message ?? '已接纳'
-  }
-}
-
-/**
- * Client-side mirror of Core's pure continue words. Used only to route a
- * paused *chat queue* continuation away from workflow resume (S2.6/S4.6);
- * the server remains the authority for every workflow control decision.
- */
-export function isPureContinueCommand(text: string): boolean {
-  const value = text.trim().toLowerCase()
-  if (!value) return false
-  if (/(别|不要|先不|取消|暂停|stop|cancel|don'?t|do not|如果|若|一旦|除非|\?|？|吗)/.test(value)) return false
-  if (!/(继续|接着|恢复|continue|resume)/.test(value)) return false
-  const remainder = value.replace(/继续|接着|恢复|continue|resume|执行|运行|下去|吧|了|一下|现在|请|。|！|，|!|,|\.|\s/g, '')
-  return remainder === ''
-}
-
-/**
- * Client-side mirror of Core's tightened `classify_pause_request`
- * (BUG-GUI-001): an unqualified pause word with no negation, no change
- * wording, no condition/question/reference, no explanation request and no
- * backtick code reference. Routing-only — the server re-validates every
- * control text against durable facts.
- */
-export function isExplicitPauseCommand(text: string): boolean {
-  const value = text.trim().toLowerCase()
-  if (!value) return false
-  if (value.includes('`')) return false
-  if (/(别|不要|不用|先不|取消|cancel|abort|don'?t|do not)/.test(value)) return false
-  if (/(改|修改|修复|增加|加一|删|加上|调整|换|change|edit|add|remove|update)/.test(value)) return false
-  if (/(如果|若|一旦|只要|除非|先[\s\S]{0,16}再|等[\s\S]{0,16}再|(完成|做完|改完|改好)再|再开始|\b(if|when|after|until|once|then)\b)/.test(value)) return false
-  if (/(？|\?|吗|呢|能不能|是否|可不可以|好不好)/.test(value)) return false
-  if (/(他说|她说|资料显示|文档里|文档中|引用|据说|quoted|according to)/.test(value)) return false
-  if (/(解释|说明|什么是|什么意思|原理|含义|explain|what is)/.test(value)) return false
-  return /(暂停|先停|停一下|pause|hold)/.test(value)
+export function runHasChangeDraft(view: TaskPlanViewWire | null, runId: string) {
+  return view?.binding?.status === 'active' && view.binding.parent_run_id === runId &&
+    view.binding.mode === 'change'
 }

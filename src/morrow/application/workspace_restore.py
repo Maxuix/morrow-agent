@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import json
 import os
 from collections import defaultdict
 from datetime import timedelta
-from difflib import unified_diff
 from pathlib import Path
 
 from morrow.adapters.local.filesystem import FileSystemMutationError
 from morrow.adapters.local.restore import RestorePublisher, identity
 from morrow.application.restore_hunks import HunkConflict, HunkPlan, enabled
 from morrow.application.task_artifacts import TaskArtifactsService
+from morrow.application.text_diff import unified_text_lines
 from morrow.application.workspace_changes import WorkspaceChangeRecorder, equivalent, manifest
 from morrow.core.application import ApplicationError, ApplicationErrorCode
 from morrow.core.artifacts import ArtifactError, ArtifactErrorCode, ArtifactRetention
 from morrow.core.domain import canonical_json_bytes, refuse_secret_material, sha256_digest
+from morrow.core.execution import EffectClass
+from morrow.core.store import StorageError
 from morrow.core.workspace_changes import (
     MAX_SNAPSHOT_BYTES,
     RestoreItem,
@@ -79,6 +82,7 @@ class WorkspaceRestoreService:
         root: Path,
         workspace_id: str,
         *,
+        excluded_roots: tuple[Path, ...] = (),
         workflow_queries=None,
         busy=None,
         writable=None,
@@ -104,7 +108,9 @@ class WorkspaceRestoreService:
             workflow_queries=workflow_queries,
             workspace_id=workspace_id,
         )
-        mutation = WorkspaceMutationService(WorkspaceFileService(WorkspacePathResolver(root)))
+        mutation = WorkspaceMutationService(
+            WorkspaceFileService(WorkspacePathResolver(root, excluded_roots=excluded_roots))
+        )
         self.reader = WorkspaceChangeRecorder(
             journal, artifacts, mutation, workspace_id=workspace_id
         )
@@ -129,7 +135,7 @@ class WorkspaceRestoreService:
             rows.append(row)
         return sorted(rows, key=lambda r: r.workspace_sequence)
 
-    def bytes(self, value):
+    def bytes(self, value, *, retained=False):
         if not value.exists:
             return None
         if not value.snapshot_id:
@@ -138,12 +144,18 @@ class WorkspaceRestoreService:
             metadata = self.artifacts.get(value.snapshot_id)
             if metadata is None:
                 fail("snapshot_missing", ApplicationErrorCode.UNAVAILABLE)
+            if metadata.state.value == "expired":
+                fail(
+                    "snapshot_expired：过期快照已释放，无法再固定；请重新读取当前文件",
+                    ApplicationErrorCode.UNAVAILABLE,
+                )
             if (
-                metadata.retention is not ArtifactRetention.PINNED
+                not retained
+                and metadata.retention is not ArtifactRetention.PINNED
                 and metadata.created_at + timedelta(days=30) <= self.clock()
             ):
                 fail(
-                    "snapshot_expired：快照已超出保留期，请固定后重新预览",
+                    "snapshot_expired：快照已超出保留期，请用「固定恢复快照」或 morrow changes pin 固定后重新预览",
                     ApplicationErrorCode.UNAVAILABLE,
                 )
             raw = self.artifacts.read_workspace_snapshot(value.snapshot_id)
@@ -244,13 +256,11 @@ class WorkspaceRestoreService:
                     manifest(desired, current.mode), item.desired
                 ):
                     raise HunkConflict("当前文件已变化，请重新预览")
-                before = raw.decode("utf-8-sig").splitlines(keepends=True)
-                after = desired.decode("utf-8-sig").splitlines(keepends=True)
                 parts = []
                 remaining = 32 * 1024
-                for line in unified_diff(before, after, fromfile="C", tofile="D"):
-                    if not line.endswith("\n"):
-                        line += "\n\\ No newline at end of file\n"
+                for line in unified_text_lines(
+                    raw.decode("utf-8-sig"), desired.decode("utf-8-sig"), "C", "D"
+                ):
                     parts.append(line[:remaining])
                     remaining -= len(line)
                     if remaining < 0:
@@ -380,16 +390,7 @@ class WorkspaceRestoreService:
         after = 0
 
         def revision(bound):
-            ids = scope.task_ids
-            if not ids:
-                return 0
-            row = self.records.backend.read_one(
-                "SELECT COALESCE(SUM(row_version),0) FROM workspace_changes WHERE workspace_id=? AND workspace_sequence<=? AND task_run_id IN ("
-                + ",".join("?" for _ in ids)
-                + ")",
-                (self.workspace_id, bound, *ids),
-            )
-            return int(row[0])
+            return self.records.listing_revision(self.workspace_id, scope.task_ids, bound)
 
         if cursor:
             try:
@@ -418,7 +419,7 @@ class WorkspaceRestoreService:
         for row in page:
             required = row.before.byte_size + row.after.byte_size * 2
             if required > read_budget:
-                support, reason = "unavailable", "完整性检查待预览时进行"
+                support, reason = "deferred", "完整性检查待预览时进行"
             else:
                 support, reason = self.capability(row)
                 read_budget -= required
@@ -429,12 +430,22 @@ class WorkspaceRestoreService:
                     "restore_reason": reason,
                 }
             )
-        commands = [
-            e
+        executions = [
+            execution
             for task in scope.task_ids
-            for e in self.journal.list_task_executions(self.workspace_id, task)
-            if e.tool_name in {"bash", "run_command"}
+            for execution in self.journal.list_task_executions(self.workspace_id, task)
         ]
+        commands = [e for e in executions if e.tool_name in {"bash", "run_command"}]
+        empty_message = None
+        if not items and not cursor:
+            if commands or any(
+                execution.intent.effect_class is EffectClass.RECONCILEABLE_FILE_WRITE
+                and execution.executing_at is not None
+                for execution in executions
+            ):
+                empty_message = "此选区有执行记录，未捕获可审阅的文件修改"
+            else:
+                empty_message = "此选区没有记录到文件修改"
         next_cursor = (
             base64.urlsafe_b64encode(
                 canonical_json_bytes(
@@ -452,13 +463,22 @@ class WorkspaceRestoreService:
         return {
             "schema_version": 1,
             "items": items,
+            "scope": {
+                "task_run_id": scope.task.task_run_id if scope.task else None,
+                "task_ids": list(scope.task_ids),
+                "workflow_run_ids": [run.workflow_run_id for run in scope.runs],
+                "node_run_ids": [node.node_run_id for node in scope.nodes],
+            },
             "next_cursor": next_cursor,
             "view_digest": digest([(r.change_id, r.row_version) for r in page]),
             "uncovered_commands": len(commands),
+            "observed_commands": sum(
+                bool(e.facts and any(f.observation for f in e.facts.commands)) for e in commands
+            ),
             "coverage_message": "命令的文件影响未完整捕获"
             if commands
             else "受控文本写入与支持的结构操作具备恢复保障；命令写入不自动归属",
-            "legacy_message": "旧任务或未启用捕获的修改没有恢复快照" if not items else None,
+            "empty_message": empty_message,
         }
 
     def detail(
@@ -484,16 +504,19 @@ class WorkspaceRestoreService:
                 fail("中间存在其他修改，请查看修改时间线")
         if offset < 0 or not 1 <= limit <= 128 * 1024:
             fail("Diff 读取范围无效", ApplicationErrorCode.INVALID)
-        from morrow.services.files import _complete_diff
-
         a = b = None
         if row.coverage == "complete":
             a, b = self.bytes(chain[0].before), self.bytes(row.after)
         if row.destination_path:
             text = f"--- a/{row.path}\n+++ b/{row.destination_path}\n"
         elif row.coverage == "complete":
-            text = _complete_diff(
-                (a or b"").decode("utf-8-sig"), (b or b"").decode("utf-8-sig"), row.path
+            text = "".join(
+                unified_text_lines(
+                    (a or b"").decode("utf-8-sig"),
+                    (b or b"").decode("utf-8-sig"),
+                    f"a/{row.path}" if a is not None else "/dev/null",
+                    f"b/{row.path}" if b is not None else "/dev/null",
+                )
             )
         else:
             text = ""
@@ -514,7 +537,18 @@ class WorkspaceRestoreService:
                 hunks = HunkPlan(row, a, b).descriptions()
             except HunkConflict as exc:
                 hunk_reason = str(exc)
+
+        def text_metadata(raw):
+            if raw is None:
+                return None
+            return {
+                "utf8_bom": raw.startswith(codecs.BOM_UTF8),
+                "ends_with_newline": raw.endswith(b"\n"),
+            }
+
         return {
+            "text_before": text_metadata(a),
+            "text_after": text_metadata(b),
             "hunks": hunks,
             "hunk_reason": hunk_reason,
             "change": row.model_dump(mode="json"),
@@ -563,8 +597,8 @@ class WorkspaceRestoreService:
                     fail("请从原恢复操作核对文件与保全材料")
                 if row.root_identity != identity(self.root):
                     fail("工作区身份已变化", ApplicationErrorCode.STALE)
-                self.bytes(row.before)
-                self.bytes(row.after)
+                self.bytes(row.before, retained=True)
+                self.bytes(row.after, retained=True)
                 self.reader.finish(row, succeeded=False)
         return tuple(self.records.get(self.workspace_id, row.change_id) for row in rows)
 
@@ -581,6 +615,12 @@ class WorkspaceRestoreService:
                     try:
                         raw = self.artifacts.read_workspace_snapshot(value.snapshot_id)
                     except ArtifactError:
+                        metadata = self.artifacts.get(value.snapshot_id)
+                        if metadata is not None and metadata.state.value == "expired":
+                            fail(
+                                "snapshot_expired：原文已释放，无法再固定",
+                                ApplicationErrorCode.UNAVAILABLE,
+                            )
                         fail("snapshot_missing_or_corrupt", ApplicationErrorCode.UNAVAILABLE)
                     if sha256_digest(raw) != value.sha256:
                         fail("snapshot_corrupt", ApplicationErrorCode.UNAVAILABLE)
@@ -602,12 +642,15 @@ class WorkspaceRestoreService:
         if self.busy():
             fail("workspace_busy：工作区写入尚未结束", ApplicationErrorCode.BUSY)
 
-    def preview(self, session_id, ids, *, command_id, selectors=None, hunk_ids=()):
+    def preview(self, session_id, ids, *, command_id, selectors=None, hunk_ids=(), versions=None):
         selectors = selectors or {}
         hunk_ids = tuple(hunk_ids)
-        request = digest(
-            [session_id, ids, selectors, hunk_ids] if hunk_ids else [session_id, ids, selectors]
-        )
+        material = [session_id, ids, selectors]
+        if hunk_ids or versions is not None:
+            material.append(hunk_ids)
+        if versions is not None:
+            material.append(versions)
+        request = digest(material)
         if self.records.operation(self.workspace_id, apply_command_id=command_id):
             fail("同一 command_id 已用于执行恢复")
         previous = self.records.operation(self.workspace_id, command_id=command_id)
@@ -617,8 +660,13 @@ class WorkspaceRestoreService:
             return previous
         self._write_allowed()
         if self.records.pending(self.workspace_id):
-            fail("operation_in_progress：请先核对未完成恢复", ApplicationErrorCode.BUSY)
+            fail(
+                "operation_in_progress：请用「核对中断结果」或 morrow changes restore-reconcile 核对未完成恢复",
+                ApplicationErrorCode.BUSY,
+            )
         rows = self.selected(session_id, ids, selectors)
+        if versions is not None and versions != {row.change_id: row.row_version for row in rows}:
+            fail("预览选区的修改记录版本已变化", ApplicationErrorCode.STALE)
         if hunk_ids and (len(rows) != 1 or len(hunk_ids) != len(set(hunk_ids))):
             fail("修改块必须选自同一次修改，且不能重复", ApplicationErrorCode.INVALID)
         groups = defaultdict(list)
@@ -635,6 +683,8 @@ class WorkspaceRestoreService:
         operation_id = self.artifacts.id_source.new_id("rst")
         items = []
         total = 0
+        stamp = self.clock()
+        expires_at = stamp + timedelta(minutes=5)
         for index, (path, chain) in enumerate(sorted(groups.items())):
             first, last = chain[0], chain[-1]
             structural = structure(last)
@@ -657,8 +707,14 @@ class WorkspaceRestoreService:
                 if row.effect_state != "applied" or row.coverage != "complete":
                     support, reason = "unsupported", "缺少完整修改材料"
                 if row.coverage == "complete":
-                    self.bytes(row.before)
-                    self.bytes(row.after)
+                    for value in (row.before, row.after):
+                        self.bytes(value)
+                        if value.snapshot_id:
+                            metadata = self.artifacts.get(value.snapshot_id)
+                            if metadata.retention is not ArtifactRetention.PINNED:
+                                expires_at = min(
+                                    expires_at, metadata.created_at + timedelta(days=30)
+                                )
             expected, desired = last.after, first.before
             file_identity = None
             if hunk_ids:
@@ -729,7 +785,11 @@ class WorkspaceRestoreService:
             )
         if total > 128 * 1024 * 1024:
             fail("恢复字节预算超限，请拆批", ApplicationErrorCode.INVALID)
-        stamp = self.clock()
+        if expires_at <= self.clock():
+            fail(
+                "snapshot_expired：快照已超出保留期，请用「固定恢复快照」或 morrow changes pin 固定后重新预览",
+                ApplicationErrorCode.STALE,
+            )
         op = RestoreOperation(
             operation_id=operation_id,
             workspace_id=self.workspace_id,
@@ -742,7 +802,7 @@ class WorkspaceRestoreService:
             root_identity=identity(self.root),
             items=tuple(items),
             created_at=stamp,
-            expires_at=stamp + timedelta(minutes=5),
+            expires_at=expires_at,
         )
         op = op.model_copy(update={"preview_digest": digest(op.model_dump(mode="json"))})
         return self.records.put_operation(op, new=True)
@@ -771,7 +831,10 @@ class WorkspaceRestoreService:
             fail("此预览已经执行，请查询原操作")
         self._write_allowed()
         if self.records.pending(self.workspace_id):
-            fail("operation_in_progress：请先核对未完成恢复", ApplicationErrorCode.BUSY)
+            fail(
+                "operation_in_progress：请用「核对中断结果」或 morrow changes restore-reconcile 核对未完成恢复",
+                ApplicationErrorCode.BUSY,
+            )
         if (
             op.state != "previewed"
             or self.clock() >= op.expires_at
@@ -797,6 +860,7 @@ class WorkspaceRestoreService:
             fail("预览后的修改记录已变化", ApplicationErrorCode.STALE)
         # All prechecks before the first effect. Exact selected versions stay bound.
         prepared_items = []
+        snapshots = None
         for item in op.items:
             last = self.records.get(self.workspace_id, item.change_ids[-1])
             if not item.hunk_ids and self._has_later_change(last):
@@ -825,39 +889,50 @@ class WorkspaceRestoreService:
                 ):
                     fail("修改块预览已失效，请重新预览", ApplicationErrorCode.STALE)
                 if item.state == "pending":
-                    try:
-                        captured = [
-                            self.artifacts.publish_workspace_snapshot(
-                                data, session_id=row.session_id, task_run_id=row.task_run_id
-                            )
-                            for data in (raw, candidate)
-                        ]
-                    except ArtifactError:
-                        fail("无法持久化修改块恢复快照", ApplicationErrorCode.UNAVAILABLE)
-                    item = item.model_copy(
-                        update={
-                            "expected": item.expected.model_copy(
-                                update={"snapshot_id": captured[0].artifact_id}
-                            ),
-                            "desired": item.desired.model_copy(
-                                update={"snapshot_id": captured[1].artifact_id}
-                            ),
-                        }
-                    )
+                    snapshots = (len(prepared_items), row, raw, candidate)
             else:
                 self.bytes(item.expected)
                 self.bytes(item.desired)
             prepared_items.append(item)
-        op = self.records.put_operation(
-            op.model_copy(
-                update={
-                    "state": "prepared",
-                    "items": tuple(prepared_items),
-                    "apply_command_id": command_id,
-                    "apply_digest": request,
-                }
+
+        def prepare(captured=()):
+            if snapshots is not None:
+                index = snapshots[0]
+                item = prepared_items[index]
+                prepared_items[index] = item.model_copy(
+                    update={
+                        "expected": item.expected.model_copy(
+                            update={"snapshot_id": captured[0].artifact_id}
+                        ),
+                        "desired": item.desired.model_copy(
+                            update={"snapshot_id": captured[1].artifact_id}
+                        ),
+                    }
+                )
+            return self.records.put_operation(
+                op.model_copy(
+                    update={
+                        "state": "prepared",
+                        "items": tuple(prepared_items),
+                        "apply_command_id": command_id,
+                        "apply_digest": request,
+                    }
+                )
             )
-        )
+
+        if snapshots is None:
+            op = prepare()
+        else:
+            _, row, raw, candidate = snapshots
+            try:
+                op = self.artifacts.publish_workspace_snapshots(
+                    (raw, candidate),
+                    session_id=row.session_id,
+                    task_run_id=row.task_run_id,
+                    commit=prepare,
+                )
+            except (ArtifactError, StorageError):
+                fail("无法持久化修改块恢复快照", ApplicationErrorCode.UNAVAILABLE)
         for index, item in enumerate(op.items):
             if item.state == "target_reached":
                 continue
@@ -917,9 +992,9 @@ class WorkspaceRestoreService:
             self.publisher.publish(
                 self.root,
                 item.path,
-                expected=self.bytes(item.expected),
+                expected=self.bytes(item.expected, retained=True),
                 expected_mode=item.expected.mode,
-                desired=self.bytes(item.desired),
+                desired=self.bytes(item.desired, retained=True),
                 desired_mode=item.desired.mode,
                 capture_name=item.capture_name,
                 temporary_name=item.temporary_name,

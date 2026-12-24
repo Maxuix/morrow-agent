@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from typing import Literal
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 
 from morrow.adapters.local.shell import PinnedShell
 from morrow.application.local_tools import _CompatibilityArguments, _tool_error
@@ -18,6 +18,7 @@ from morrow.core.capabilities import (
     ToolCallContext,
     ToolHandlerOutcome,
 )
+from morrow.core.command_observation import ObservationPaths, validate_observation_paths
 from morrow.core.execution import tool_declaration
 from morrow.core.local_tools import CommandRequest, TrackedLifecycle
 from morrow.core.runtime_policy import (
@@ -53,6 +54,8 @@ _LIFECYCLE_ONLY_START = "lifecycle=acceptance 只能用于 mode=start。"
 
 
 class BashArguments(_CompatibilityArguments):
+    observe_paths: ObservationPaths = ()
+    _observe_paths = field_validator("observe_paths")(validate_observation_paths)
     command: str = ""
     timeout: float | None = None
     mode: Literal["foreground", "start", "poll", "stop"] = "foreground"
@@ -63,6 +66,10 @@ class BashArguments(_CompatibilityArguments):
 
     @model_validator(mode="after")
     def fields_match_mode(self) -> BashArguments:
+        if self.observe_paths and self.mode != "foreground":
+            raise CuratedArgumentError(
+                "observation_not_applicable", "observe_paths 仅支持前台命令。"
+            )
         if self.mode in {"foreground", "start"}:
             if not self.command.strip():
                 raise CuratedArgumentError("missing_command", _MISSING_COMMAND)
@@ -119,6 +126,11 @@ def _bash_command_schema(*, bash: bool, maximum: float) -> dict[str, object]:
     return _object_schema(
         {
             "command": command,
+            "observe_paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional up to 32 unique literal workspace-relative file paths (max 256 characters each) to observe before/after foreground execution. No directories/globs. Metadata only, no command undo or exclusive attribution; outside paths remain unobserved.",
+            },
             "timeout": _timeout_property(maximum),
             "mode": {
                 "type": "string",
@@ -252,7 +264,12 @@ def prepare_bash(process: ProcessExecutionService, arguments: BashArguments) -> 
         else _admitted_timeout(process, arguments.timeout)
     )
     plan = process.preflight(
-        CommandRequest(shell=arguments.command, cwd=".", timeout_seconds=timeout)
+        CommandRequest(
+            shell=arguments.command,
+            cwd=".",
+            timeout_seconds=timeout,
+            observe_paths=arguments.observe_paths,
+        )
     )
     if arguments.mode == "start":
         return PreparedBash(
@@ -280,6 +297,8 @@ def _preview(process: ProcessExecutionService, prepared: PreparedBash) -> tuple[
         f"命令：{process.approval_command(plan)}",
         f"命令类别：{plan.command_class}",
     ]
+    if plan.request.observe_paths:
+        lines.append("只读观察范围：" + ", ".join(plan.request.observe_paths))
     if plan.shell is not None and process.shell.path:
         version = process.shell.version or process.shell.family
         lines.append(f"Shell：{process.shell.path} {version}")

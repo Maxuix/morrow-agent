@@ -19,6 +19,18 @@ class CoreConnectionError(RuntimeError):
     pass
 
 
+class CoreNotRunningError(CoreConnectionError):
+    """No compatible Core responded to discovery."""
+
+
+class CoreAmbiguousError(CoreConnectionError):
+    """More than one compatible Core responded to discovery."""
+
+
+class CoreRequestUncertainError(CoreConnectionError):
+    """The request may have committed without a usable response."""
+
+
 def _directory(root):
     path = Path(root) / "core-connections"
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -90,10 +102,11 @@ class CoreClient:
         self.base_url = connection["base_url"].rstrip("/")
         self.token = connection["token"]
         self.workspace_id = connection["workspace_id"]
+        self.workspace_scoped_workflows = False
         self.opener = build_opener(ProxyHandler({}), _NoRedirect())
 
     @classmethod
-    def discover(cls, root, core_workspace_id=None):
+    def discover(cls, root, core_workspace_id=None, target_workspace_id=None):
         directory = _directory(root)
         if core_workspace_id:
             validate_prefixed_id(core_workspace_id, "ws")
@@ -101,23 +114,38 @@ class CoreClient:
         else:
             candidates = list(directory.glob("*.json"))[:33]
         if len(candidates) > 32:
-            raise CoreConnectionError("Choose --core-workspace-id to identify the Core")
+            raise CoreAmbiguousError("Choose --core-workspace-id to identify the Core")
         found = []
         for path in candidates:
             try:
                 client = cls(_read(path))
                 meta = client.request("GET", "/v1/meta")
-                if meta["workspace_id"] == client.workspace_id:
-                    found.append(client)
+                if meta.get("core_workspace_id", meta["workspace_id"]) == client.workspace_id:
+                    client.workspace_scoped_workflows = (
+                        meta.get("workspace_scoped_workflows") is True
+                    )
+                    if (
+                        target_workspace_id is None
+                        or client.workspace_id == target_workspace_id
+                        or client.workspace_scoped_workflows
+                    ):
+                        found.append(client)
             except (OSError, ValueError, KeyError, CoreConnectionError):
                 continue
-        if len(found) != 1:
-            raise CoreConnectionError(
-                "Start morrow serve/gui, or select one running Core with --core-workspace-id"
+        if len(found) > 1:
+            raise CoreAmbiguousError(
+                "Multiple matching Cores are running; select one with --core-workspace-id"
             )
+        if not found:
+            message = (
+                "The Core selected with --core-workspace-id is unavailable or cannot access the target"
+                if core_workspace_id
+                else "No matching Core is running; start morrow serve/gui"
+            )
+            raise CoreNotRunningError(message)
         return found[0]
 
-    def request(self, method, path, body=None):
+    def request(self, method, path, body=None, *, timeout=30):
         if not path.startswith("/v1/") or path.startswith("//"):
             raise CoreConnectionError("Invalid Core API path")
         request = Request(
@@ -131,17 +159,19 @@ class CoreClient:
             },
         )
         try:
-            with self.opener.open(request, timeout=30) as response:
+            with self.opener.open(request, timeout=timeout) as response:
                 data = response.read(2 * 1024 * 1024 + 1)
                 if len(data) > 2 * 1024 * 1024:
-                    raise CoreConnectionError("Core response exceeds client capacity")
+                    raise CoreRequestUncertainError("Core response exceeds client capacity")
                 return json.loads(data)
         except HTTPError as exc:
+            if exc.code >= 500:
+                raise CoreRequestUncertainError(f"Core returned HTTP {exc.code}") from None
             # Do not echo request headers, URL credentials or raw error bodies.
             raise CoreConnectionError(
                 f"Core rejected this operation (HTTP {exc.code}); refresh state and retry"
             ) from None
         except (URLError, TimeoutError, OSError, ValueError):
-            raise CoreConnectionError(
+            raise CoreRequestUncertainError(
                 "Core connection unavailable; keep the same client message ID when retrying"
             ) from None

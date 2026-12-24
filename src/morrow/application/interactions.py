@@ -1,13 +1,48 @@
 """Shared structured interaction entry; execution stays in SessionOrchestrator."""
 
 import asyncio
+from typing import Literal
+
+from pydantic import Field, field_validator
 
 from morrow.application.task_continuity import chat_continuation_point
-from morrow.core.application import ApplicationError, ApplicationErrorCode
-from morrow.core.domain import canonical_json_bytes, session_can_start_work, sha256_digest
+from morrow.core.application import (
+    ApplicationCommandReceipt,
+    ApplicationError,
+    ApplicationErrorCode,
+)
+from morrow.core.domain import (
+    CLIENT_MESSAGE_ID_PATTERN,
+    COMMAND_ID_PREFIX,
+    canonical_json_bytes,
+    session_can_start_work,
+    sha256_digest,
+    validate_prefixed_id,
+)
 from morrow.core.interactions import InteractionRequest
-from morrow.core.models import AgentEvent, ChatSettings, GenerationOptions, ModelRef
+from morrow.core.models import (
+    AgentEvent,
+    ChatSettings,
+    GenerationOptions,
+    ModelRef,
+    ProtocolModel,
+)
 from morrow.core.runtime_control import RuntimeControlKind
+
+
+class InteractionControlCommand(ProtocolModel):
+    """Application-layer business parameters for session queue and active-run control."""
+
+    command_id: str = Field(min_length=1, max_length=128)
+    action: Literal["stop", "continue_queue"]
+    expected_revision: int = Field(ge=1)
+    target_agent_run_id: str | None = Field(default=None, max_length=128)
+    withdraw_pending: bool = False
+
+    @field_validator("command_id")
+    @classmethod
+    def valid_command_id(cls, value: str) -> str:
+        return validate_prefixed_id(value, COMMAND_ID_PREFIX)
 
 
 def provider_binding_digest(provider, model):
@@ -26,11 +61,15 @@ def provider_binding_digest(provider, model):
     )
 
 
+class _WithdrawnInput(Exception):
+    """The user won the race while this driver waited for execution."""
+
+
 class InteractionService:
     @staticmethod
     async def stream(orchestrator, request: InteractionRequest):
         async for event in orchestrator.stream(
-            request.text or "[附件输入]",
+            request.text if request.text.strip() else "[附件输入]",
             client_message_id=request.client_message_id,
             interpret_commands=False,
         ):
@@ -58,6 +97,17 @@ class InteractionService:
 
     def receipt(self, session_id, key, *, replay=False):
         entry = self._get(session_id, key)
+        position = next(
+            (
+                i
+                for i, row in enumerate(self.records.pending(self.workspace_id, session_id), 1)
+                if row["interaction_id"] == entry["interaction_id"]
+            ),
+            None,
+        )
+        return self._receipt_view(session_id, entry, position, replay=replay)
+
+    def _receipt_view(self, session_id, entry, position, *, replay=False):
         result = {
             name: entry[name]
             for name in (
@@ -79,14 +129,7 @@ class InteractionService:
             run = self.manager.workflows.run(entry)
             result["workflow_run_id"] = run.workflow_run_id if run else None
             result["task_run_id"] = run.root_task_run_id if run else None
-        result["queue_position"] = next(
-            (
-                i + 1
-                for i, item in enumerate(self.records.pending(self.workspace_id, session_id))
-                if item["interaction_id"] == entry["interaction_id"]
-            ),
-            None,
-        )
+        result["queue_position"] = position
         if entry["agent_run_id"]:
             terminal = self.journal.get_agent_run_terminal_metrics(
                 self.workspace_id, entry["agent_run_id"]
@@ -151,7 +194,10 @@ class InteractionService:
         )
 
     def prepare_options(self, session_id, key):
-        binding = self._get(session_id, key)["binding"]
+        entry = self._get(session_id, key)
+        if entry["status"] == "withdrawn":
+            raise _WithdrawnInput
+        binding = entry["binding"]
         model = ModelRef.model_validate(binding["model"])
         config = self.application.global_store.load().value
         provider = config.providers.get(model.provider_id) if config else None
@@ -164,12 +210,17 @@ class InteractionService:
                 ApplicationErrorCode.CONFLICT,
                 "Bound model configuration changed; withdraw and send a new input",
             )
-        request = InteractionRequest.model_validate(self._get(session_id, key)["request"])
+        request = InteractionRequest.model_validate(entry["request"])
         self._validate_attachments(session_id, request, binding)
         settings = binding["settings"]
         self.manager.settings.validate(ChatSettings.model_validate({**settings, "model": model}))
-        if not self.application.provider_service._read_credential(
-            model.provider_id, provider.credential_ref
+        # Keyring is checked by async session/run preparation, never by synchronous
+        # queue validation (which can run repeatedly for one input).
+        if (
+            self.application.credential_backend != "keyring"
+            and not self.application.provider_service._read_credential(
+                model.provider_id, provider.credential_ref
+            )
         ):
             raise ApplicationError(ApplicationErrorCode.UNAVAILABLE, "绑定的 Provider 凭据已不可用")
         point = self.journal.workflows.execution_pause.latest_pause_point(
@@ -189,9 +240,43 @@ class InteractionService:
             "permission_preset": settings["permission"],
         }
 
+    def _discard_identity(self, session_id, key):
+        digest = sha256_digest(canonical_json_bytes(["chat_discard", session_id, key]))
+        return f"cmd_chat_discard_{digest}", digest
+
+    def discard_unadmitted(self, session_id, key):
+        """Return an existing receipt or prevent a late delivery of the abandoned ID."""
+        self.manager.require_session(session_id)
+        if not CLIENT_MESSAGE_ID_PATTERN.fullmatch(key):
+            raise ApplicationError(ApplicationErrorCode.INVALID, "Invalid client message ID")
+        command_id, digest = self._discard_identity(session_id, key)
+
+        def discard(_):
+            if self.records.get(self.workspace_id, session_id, key) is not None:
+                return self.receipt(session_id, key)
+            self.journal.put_application_command_receipt_in_txn(
+                self.workspace_id,
+                ApplicationCommandReceipt(
+                    command_id=command_id,
+                    operation="chat_discard",
+                    workspace_id=self.workspace_id,
+                    session_id=session_id,
+                    request_digest=digest,
+                    created_at=self.journal.now(),
+                ),
+            )
+            return None
+
+        return self.journal.transact(discard)
+
     def submit(self, session_id, request):
         self.check_admission()
         session = self.manager.require_session(session_id)
+        origin = self.journal.workflows.execution_origin(self.workspace_id, session_id)
+        if origin is not None:
+            raise ApplicationError(
+                ApplicationErrorCode.CONFLICT, f"Continue in the originating Session {origin}"
+            )
         digest = sha256_digest(canonical_json_bytes(request.model_dump(mode="json")))
         existing = self.records.get(self.workspace_id, session_id, request.client_message_id)
         if existing is not None:
@@ -200,6 +285,10 @@ class InteractionService:
                     ApplicationErrorCode.CONFLICT, "Client message ID has a different payload"
                 )
             return self.receipt(session_id, request.client_message_id, replay=True)
+        discard_id, _ = self._discard_identity(session_id, request.client_message_id)
+        discarded = self.journal.get_application_command_receipt(self.workspace_id, discard_id)
+        if discarded is not None and discarded.operation == "chat_discard":
+            raise ApplicationError(ApplicationErrorCode.CONFLICT, "Client message ID was discarded")
         if not session_can_start_work(session.lifecycle, session.health):
             raise ApplicationError(
                 ApplicationErrorCode.NEEDS_RECOVERY, "Session must be active and healthy"
@@ -220,6 +309,19 @@ class InteractionService:
             and self.active_run(session_id) != request.target_agent_run_id
         ):
             raise ApplicationError(ApplicationErrorCode.CONFLICT, "Target run is no longer active")
+        if request.workflow_reference is not None:
+            reference = request.workflow_reference
+            revision = self.journal.workflows.get_revision(
+                self.workspace_id, reference.workflow_revision_id
+            )
+            if (
+                revision is None
+                or revision.revision <= 0
+                or revision.workflow_definition_id != reference.workflow_definition_id
+            ):
+                raise ApplicationError(
+                    ApplicationErrorCode.INVALID, "Select an exact published Workflow revision"
+                )
         continuation = chat_continuation_point(self.journal, self.workspace_id, session_id)
         if continuation is not None and request.intent != "send":
             raise ApplicationError(ApplicationErrorCode.CONFLICT, "请先继续或取消中断任务")
@@ -269,7 +371,7 @@ class InteractionService:
                 products.orchestrator.runtime_control.enqueue(
                     session_id,
                     RuntimeControlKind(request.intent),
-                    request.text or "[附件输入]",
+                    request.text if request.text.strip() else "[附件输入]",
                     client_message_id=request.client_message_id,
                 )
 
@@ -340,19 +442,37 @@ class InteractionService:
             key = entry["client_message_id"]
             try:
                 if entry["request"]["intent"] == "explicit_workflow":
-                    await self.manager.workflows.drive(entry)
+                    run = await self.manager.workflows.drive(entry)
+                    if run.status.value == "queued":
+                        # A committed start can wait for its exact Provider.
+                        return
                     self.records.update(self._get(session_id, key), status="settled")
                     continue
                 # Runtime construction restores durable state and may classify
                 # open work as interrupted. Never do that while a native
                 # Workflow owns this Session's log.
-                async with self.manager.execution_lock:
-                    model = self.prepare_options(session_id, key)["model"]
-                    products = self.manager.runtime(session_id, model)
+                gate = self.manager.execution_lock
+                isolated_workflow = self.journal.workflows.has_active_origin_run(
+                    self.workspace_id, session_id
+                )
+                model = self.prepare_options(session_id, key)["model"]
+                resolver = getattr(self.manager, "project_instruction_resolver", None)
+                if isolated_workflow and (resolver is None or resolver.root_snapshot is not None):
+                    products = await self.manager.runtime_async(session_id, model)
+                else:
+                    async with gate:
+                        if resolver is not None and resolver.root_snapshot is None:
+                            resolver.capture_root()
+                        products = await self.manager.runtime_async(session_id, model)
                 orchestrator = products.orchestrator
-                orchestrator.execution_lock = self.manager.execution_lock
+                orchestrator.execution_lock = None if isolated_workflow else gate
+                products.session.workspace_tool_gate = gate if hasattr(gate, "try_admit") else None
 
-                def pre_admission(key, products=products):
+                def pre_admission(current_key, products=products):
+                    # One stream can advance through several control inputs.
+                    # Move ownership before any fallible work for the next turn.
+                    nonlocal key
+                    key = current_key
                     # Native Workflow entry points can append through another
                     # Session while this cached runtime waits for the shared gate.
                     # Refresh only after acquiring that gate, and only when the
@@ -409,6 +529,8 @@ class InteractionService:
                                 )
                         self.on_event(session_id, event)
                 current = self._get(session_id, key)
+                if current["status"] == "withdrawn":
+                    continue
                 if current["agent_run_id"]:
                     terminal = self.journal.get_agent_run_terminal_metrics(
                         self.workspace_id, current["agent_run_id"]
@@ -437,28 +559,23 @@ class InteractionService:
                 else:
                     self.records.update(current, status="blocked", reason="execution_unavailable")
                     self.records.pause(session_id)
-            except ApplicationError as exc:
-                self.records.update(
-                    self._get(session_id, key),
-                    status="blocked",
-                    reason="settings_unavailable"
-                    if exc.code
-                    in {
-                        ApplicationErrorCode.CONFLICT,
-                        ApplicationErrorCode.UNAVAILABLE,
-                        ApplicationErrorCode.INVALID,
-                    }
-                    else "execution_unavailable",
-                )
-                self.records.pause(session_id)
+            except _WithdrawnInput:
+                continue
             except asyncio.CancelledError:
                 self.records.pause(session_id)
                 raise
-            except Exception:
-                self.records.update(
-                    self._get(session_id, key), status="blocked", reason="execution_unavailable"
+            except Exception as exc:
+                failed = self._get(session_id, key)
+                if failed["status"] == "withdrawn":
+                    continue
+                unavailable = isinstance(exc, ApplicationError) and exc.code in {
+                    ApplicationErrorCode.CONFLICT,
+                    ApplicationErrorCode.UNAVAILABLE,
+                    ApplicationErrorCode.INVALID,
+                }
+                self.records.block_and_pause(
+                    failed, "settings_unavailable" if unavailable else "execution_unavailable"
                 )
-                self.records.pause(session_id)
             finally:
                 runtime = self.manager.runtimes.get(session_id)
                 if runtime is not None:
@@ -492,11 +609,14 @@ class InteractionService:
             "active_agent_run_id": self.active_run(session_id),
             "items": [
                 {
-                    **self.receipt(session_id, item["client_message_id"]),
+                    **self._receipt_view(session_id, item, position),
                     "text": item["request"]["text"],
                     "intent": item["request"]["intent"],
+                    "attachment_count": len(item["request"].get("attachments", ())),
                 }
-                for item in self.records.pending(self.workspace_id, session_id)
+                for position, item in enumerate(
+                    self.records.pending(self.workspace_id, session_id), 1
+                )
             ],
         }
 
@@ -514,7 +634,7 @@ class InteractionService:
         self.journal.after_commit(lambda: self.on_change(session_id))
         return self.receipt(session_id, key)
 
-    def control(self, session_id, request):
+    def control(self, session_id: str, request: InteractionControlCommand):
         self.manager.require_session(session_id)
         state = self.records.control(session_id)
         if state["revision"] != request.expected_revision:
@@ -523,6 +643,10 @@ class InteractionService:
             if request.target_agent_run_id is not None:
                 raise ApplicationError(
                     ApplicationErrorCode.INVALID, "Continue queue forbids a run target"
+                )
+            if state["paused"] and self.records.unfinished_chat_run(self.workspace_id, session_id):
+                raise ApplicationError(
+                    ApplicationErrorCode.NEEDS_RECOVERY, "请先恢复中断的对话，再继续排队消息。"
                 )
             point = chat_continuation_point(self.journal, self.workspace_id, session_id)
             if point is not None:
@@ -548,7 +672,12 @@ class InteractionService:
             if pause_service is not None:
                 pause_service.resume_chat_pause(session_id, command_id=request.command_id)
             self.records.pause(session_id, False)
-            self.journal.after_commit(lambda: self.wake(session_id))
+
+            def resume():
+                self.wake(session_id)
+                self.on_change(session_id)
+
+            self.journal.after_commit(resume)
             return {"disposition": "requested", **self.queue(session_id)}
         run = self.journal.get_agent_run(self.workspace_id, request.target_agent_run_id or "")
         if run is None or run.session_id != session_id:
@@ -603,7 +732,7 @@ class InteractionService:
             ]
         }
 
-    def recover(self, session_id, request):
+    async def recover(self, session_id, request):
         from morrow.core.recovery import RecoveryResolution
 
         self.manager.require_session(session_id)
@@ -615,8 +744,25 @@ class InteractionService:
                 request.command_id,
             )
             if prepared_command[2] is not None:
-                return {"disposition": "replay", "agent_run_id": prepared_command[2].result_id}
+                replay = prepared_command[2]
+                if replay.session_id != session_id:
+                    raise ApplicationError(
+                        ApplicationErrorCode.NOT_FOUND, "Recovery target is outside this Session"
+                    )
+                if replay.operation != "chat_resume":
+                    raise ApplicationError(
+                        ApplicationErrorCode.CONFLICT,
+                        "command ID was reused with a different request",
+                    )
+                return {"disposition": "replay", "agent_run_id": replay.result_id}
         elif request.action == "resolve":
+            # Verify report ownership before reading or returning any receipt so
+            # another Session in the same workspace cannot probe or replay it.
+            target_report = self.manager.api.get_recovery(request.report_id)
+            if target_report is None or target_report.session_id != session_id:
+                raise ApplicationError(
+                    ApplicationErrorCode.NOT_FOUND, "Recovery report is outside this Session"
+                )
             # Resolve(resume) may start an owner driver after its durable
             # decision commits. Prepare before the busy guard so a lost HTTP
             # response can replay the same command while that driver is still
@@ -631,10 +777,27 @@ class InteractionService:
                 request.command_id,
             )
             if prepared_command[2] is not None:
-                report = self.manager.api.get_recovery(prepared_command[2].result_id or "")
+                replay = prepared_command[2]
+                if replay.session_id != session_id:
+                    raise ApplicationError(
+                        ApplicationErrorCode.NOT_FOUND, "Recovery report is outside this Session"
+                    )
+                if (
+                    replay.operation != "recovery_resolve"
+                    or replay.result_id != target_report.report_id
+                ):
+                    raise ApplicationError(
+                        ApplicationErrorCode.CONFLICT,
+                        "command ID was reused with a different request",
+                    )
+                report = self.manager.api.get_recovery(replay.result_id or "")
                 if report is None:
                     raise ApplicationError(
                         ApplicationErrorCode.NEEDS_RECOVERY, "recovery result is missing"
+                    )
+                if report.session_id != session_id:
+                    raise ApplicationError(
+                        ApplicationErrorCode.NOT_FOUND, "Recovery report is outside this Session"
                     )
                 return {
                     "disposition": "replay",
@@ -674,7 +837,7 @@ class InteractionService:
         # The latest input may be a Workflow, or an unconsumed/withdrawn input
         # whose model was removed. It is not the recovery authority. The
         # restored open AgentRun supplies its frozen runtime during rehydrate.
-        products = self.manager.runtime(session_id)
+        products = await self.manager.runtime_async(session_id)
         orchestrator = products.orchestrator
         orchestrator.cancelled_is_user = lambda: session_id in self.user_stops
         orchestrator.queue_enabled = lambda: not self.records.control(session_id)["paused"]
@@ -727,15 +890,16 @@ class InteractionService:
             writer=products.persistence.writer,
             close_all=resolution is RecoveryResolution.ABORT and request.item_id is None,
         )
-        self.records.pause(session_id)
-        if resolution is RecoveryResolution.RESUME and result.receipt.disposition.value != "replay":
-            entry = self.records.by_turn(self.workspace_id, report.turn_id)
-            if entry and products.persistence.current_agent_run_id:
-                self.records.rebind_run(entry, products.persistence.current_agent_run_id)
-            self.manager.ensure_driver(
-                session_id, lambda: self._resume(session_id, products), per_run_gate=True
-            )
-        self.on_change(session_id)
+        if result.receipt.disposition.value != "replay":
+            self.records.pause(session_id)
+            if resolution is RecoveryResolution.RESUME:
+                entry = self.records.by_turn(self.workspace_id, report.turn_id)
+                if entry and products.persistence.current_agent_run_id:
+                    self.records.rebind_run(entry, products.persistence.current_agent_run_id)
+                self.manager.ensure_driver(
+                    session_id, lambda: self._resume(session_id, products), per_run_gate=True
+                )
+            self.on_change(session_id)
         return {
             "report": self.report_wire(result.value),
             "disposition": result.receipt.disposition.value,

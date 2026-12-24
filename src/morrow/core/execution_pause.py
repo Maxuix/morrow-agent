@@ -36,7 +36,7 @@ __all__ = [
 ]
 
 #: Frozen owner scope of a pause intent (mirrors contracts.PauseIntentFact.owner).
-PauseOwnerKind = Literal["workflow_run", "planning_operation", "chat_turn"]
+PauseOwnerKind = Literal["workflow_run", "chat_turn"]
 
 
 class PauseIntentRequest(ProtocolModel):
@@ -91,12 +91,23 @@ class WorkflowPausePoint(ProtocolModel):
     continuation_segment_id: str | None = Field(default=None, max_length=128)
     continuation_command_id: str | None = Field(default=None, max_length=128)
     continuation_input: str | None = Field(default=None, max_length=4096)
+    continuation_target_node_run_id: str | None = Field(default=None, max_length=128)
+    continuation_previous_segment_id: str | None = Field(default=None, max_length=128)
+    continuation_user_record_id: str | None = Field(default=None, max_length=128)
     cancel_command_id: str | None = Field(default=None, max_length=128)
     cancel_reason: str | None = Field(default=None, max_length=256)
     cancelled_at: datetime | None = None
     row_version: int = Field(default=1, ge=1, strict=True)
     created_at: datetime
     updated_at: datetime
+
+    @property
+    def continuation_input_undelivered(self) -> bool:
+        return (
+            self.continuation_input is not None
+            and self.continuation_segment_id is None
+            and (self.fact.lifecycle == "resumed" or self.cancel_command_id is not None)
+        )
 
     @model_validator(mode="after")
     def pause_point_facts(self) -> WorkflowPausePoint:
@@ -105,6 +116,19 @@ class WorkflowPausePoint(ProtocolModel):
                 raise ValueError("a continuation segment implies a resumed pause cycle")
             if self.continuation_command_id is None:
                 raise ValueError("a continuation segment records the command that triggered it")
+        target = (
+            self.continuation_target_node_run_id,
+            self.continuation_previous_segment_id,
+            self.continuation_user_record_id,
+        )
+        if any(target) and (
+            not all(target)
+            or self.fact.owner != "workflow_run"
+            or self.fact.lifecycle not in {"suspended", "resumed"}
+            or self.continuation_input is None
+            or self.continuation_command_id is None
+        ):
+            raise ValueError("Targeted input requires a bound suspended Workflow cycle")
         if (self.cancel_command_id is None) != (self.cancelled_at is None):
             raise ValueError("a cancel fact records its command and timestamp together")
         return self

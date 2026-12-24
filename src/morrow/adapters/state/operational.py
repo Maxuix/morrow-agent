@@ -8,7 +8,6 @@ import sqlite3
 import stat
 import threading
 import time
-import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -42,10 +41,6 @@ _BUSY_CODES = {
     getattr(sqlite3, "SQLITE_BUSY", 5),
     getattr(sqlite3, "SQLITE_LOCKED", 6),
 }
-
-# Versions that still have a bounded data-migration path.  Older or unknown
-# catalogs remain diagnosable and require an explicit restore/rebuild choice.
-_UPGRADEABLE_SCHEMA_VERSIONS = tuple(range(42, CURRENT_SCHEMA_VERSION))
 
 
 class SystemStoreClock:
@@ -160,6 +155,34 @@ class SqliteExecutor:
         except sqlite3.Error as exc:
             raise translate_sqlite_error(exc) from exc
         return tuple(tuple(row) for row in rows)
+
+    def consume_batches(
+        self,
+        sql: str,
+        parameters: Sequence[object] = (),
+        *,
+        batch_size: int = 500,
+        consume: Callable[[Sequence[tuple[object, ...]]], None],
+    ) -> None:
+        """Execute a read statement and feed rows to ``consume`` in bounded batches."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+        cursor: sqlite3.Cursor | None = None
+        try:
+            cursor = self._connection.execute(sql, tuple(parameters))
+            while True:
+                batch = cursor.fetchmany(batch_size)
+                if not batch:
+                    break
+                consume([tuple(row) for row in batch])
+        except sqlite3.Error as exc:
+            raise translate_sqlite_error(exc) from exc
+        finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except sqlite3.Error:
+                    pass
 
 
 class OperationalMaintenanceLock:
@@ -372,9 +395,6 @@ class OperationalStore:
             with self.maintenance_lock():
                 return self._initialize_locked()
         if mode is StoreOpenMode.READ_WRITE:
-            if self.classify().schema_version in _UPGRADEABLE_SCHEMA_VERSIONS:
-                with self.maintenance_lock():
-                    self._upgrade_locked()
             with self.maintenance_lock():
                 self._reconcile_locked()
             return self._open_read_write()
@@ -507,9 +527,6 @@ class OperationalStore:
         database = self.layout.database
         if database.exists():
             classification = self.classify()
-            if classification.schema_version in _UPGRADEABLE_SCHEMA_VERSIONS:
-                self._upgrade_locked()
-                classification = self.classify()
             if classification.ok:
                 self._reconcile_locked()
                 return self._open_read_write()
@@ -570,75 +587,11 @@ class OperationalStore:
                 StorageErrorCode.UNAVAILABLE, "operational store could not be written"
             ) from exc
 
-    def _upgrade_locked(self) -> None:
-        from morrow.adapters.state.schema_upgrade import DATA_MIGRATIONS, upgrade_v42, upgrade_v43
-
-        classification = self.classify()
-        if classification.ok:
-            return
-        if (
-            classification.schema_version not in _UPGRADEABLE_SCHEMA_VERSIONS
-            or classification.error_code is not StorageErrorCode.UNSUPPORTED_SCHEMA
-        ):
-            raise StorageError(
-                classification.error_code or StorageErrorCode.NEEDS_REPAIR,
-                "operational store cannot be upgraded",
-            )
-        version = classification.schema_version
-        if version is None:
-            raise StorageError(
-                StorageErrorCode.NEEDS_REPAIR, "operational store cannot be upgraded"
-            )
-        while version < CURRENT_SCHEMA_VERSION:
-            if version == 42:
-                upgrade = upgrade_v42
-            elif version == 43:
-                upgrade = upgrade_v43
-            else:
-                upgrade = DATA_MIGRATIONS.get(version)
-            if upgrade is None:
-                raise StorageError(
-                    StorageErrorCode.UNSUPPORTED_SCHEMA,
-                    "operational store cannot be upgraded",
-                )
-            next_version = version + 1
-            # The source backup includes committed WAL content, not only the DB file.
-            self._backup_locked(
-                f"pre-v{next_version}-{uuid.uuid4().hex}.sqlite", allow_upgrade=True
-            )
-            connection = self._connect(read_only=False)
-            try:
-                _apply_session_pragmas(connection, self.retry_policy.busy_timeout_ms)
-                identity = _read_identity(connection)
-                if identity.user_version != version:
-                    raise StorageError(
-                        StorageErrorCode.BUSY, "store version changed during upgrade"
-                    )
-                upgrade(connection, before_commit=lambda: self._fail("upgrade_before_commit"))
-            except sqlite3.Error as exc:
-                raise translate_sqlite_error(exc) from exc
-            finally:
-                connection.close()
-            version = next_version
-        if not classification.ok:
-            classification = self.classify()
-        if not classification.ok:
-            raise StorageError(
-                classification.error_code or StorageErrorCode.NEEDS_REPAIR,
-                "operational store cannot be upgraded",
-            )
-
     def _reconcile_locked(self) -> None:
         """Apply safe additive schema changes while holding the maintenance lock."""
 
         classification = self.classify()
-        if not classification.present or classification.health is StoreHealth.FUTURE_SCHEMA:
-            return
-        if classification.error_code not in {None, StorageErrorCode.UNSUPPORTED_SCHEMA}:
-            return
-        if classification.schema_version is None or classification.schema_version < min(
-            _UPGRADEABLE_SCHEMA_VERSIONS
-        ):
+        if not classification.ok:
             return
         connection = None
         try:
@@ -650,6 +603,14 @@ class OperationalStore:
             preview = reconcile_schema(connection, apply=False)
             connection.close()
             connection = None
+            if any(
+                item.startswith(("index_definition:", "missing_authority:"))
+                for item in preview.pending_changes
+            ):
+                raise StorageError(
+                    StorageErrorCode.NEEDS_REPAIR,
+                    "operational store requires repair: " + ", ".join(preview.pending_changes[:5]),
+                )
             if not preview.pending_changes:
                 return
 
@@ -685,28 +646,10 @@ class OperationalStore:
                     pass
                 connection.close()
 
-    def _backup_locked(
-        self, destination_name: str | None = None, *, allow_upgrade: bool = False
-    ) -> BackupReport:
+    def _backup_locked(self, destination_name: str | None = None) -> BackupReport:
         classification = self._require_present_header()
-        upgrading = (
-            allow_upgrade
-            and classification.schema_version in _UPGRADEABLE_SCHEMA_VERSIONS
-            and classification.error_code is StorageErrorCode.UNSUPPORTED_SCHEMA
-        )
-        if (
-            not upgrading
-            and classification.error_code is not None
-            and classification.error_code
-            not in {
-                StorageErrorCode.FUTURE_SCHEMA,
-            }
-        ):
-            # Backup of a future schema is allowed as a safe copy; corrupt files are not.
-            if classification.error_code is not StorageErrorCode.FUTURE_SCHEMA:
-                raise StorageError(
-                    classification.error_code, _message_for(classification.error_code)
-                )
+        if classification.error_code not in {None, StorageErrorCode.FUTURE_SCHEMA}:
+            raise StorageError(classification.error_code, _message_for(classification.error_code))
         self.ensure_layout()
         name = _backup_name(destination_name, self.clock)
         destination = self.layout.backups_dir / name
@@ -875,64 +818,21 @@ def _pragma_int(connection: sqlite3.Connection, name: str) -> int:
 def _read_identity(connection: sqlite3.Connection) -> StoreIdentity:
     application_id = _pragma_int(connection, "application_id")
     user_version = _pragma_int(connection, "user_version")
-    fallback_name = APPLICATION_NAME if application_id == APPLICATION_ID else None
-    try:
-        row = connection.execute(
-            "SELECT application_name, schema_version FROM store_identity WHERE singleton = 1"
-        ).fetchone()
-    except sqlite3.DatabaseError as exc:
-        if is_busy_or_locked(exc):
-            raise
-        if "no such table: store_identity" not in str(exc).lower():
-            raise
-        return StoreIdentity(
-            application_id=application_id,
-            user_version=user_version,
-            application_name=fallback_name,
-            schema_version=user_version if fallback_name is not None else None,
-        )
-    if row is None:
-        return StoreIdentity(
-            application_id=application_id,
-            user_version=user_version,
-            application_name=fallback_name,
-            schema_version=user_version if fallback_name is not None else None,
-        )
-    return StoreIdentity(
-        application_id=application_id,
-        user_version=user_version,
-        application_name=str(row[0]),
-        schema_version=int(row[1]),
-    )
+    return StoreIdentity(application_id=application_id, user_version=user_version)
 
 
 def _classify_identity(identity: StoreIdentity) -> StoreClassification:
-    if (
-        identity.application_id == 0
-        and identity.application_name is None
-        and identity.user_version == 0
-        and identity.schema_version is None
-    ):
+    if identity.application_id == 0 and identity.user_version == 0:
         return StoreClassification(
             present=True,
             health=StoreHealth.NEEDS_REPAIR,
             error_code=StorageErrorCode.NEEDS_REPAIR,
         )
-    if identity.application_id != APPLICATION_ID or identity.application_name != APPLICATION_NAME:
+    if identity.application_id != APPLICATION_ID:
         return StoreClassification(
             present=True,
             health=StoreHealth.NEEDS_REPAIR,
             error_code=StorageErrorCode.IDENTITY_MISMATCH,
-            schema_version=identity.schema_version,
-            application_name=identity.application_name,
-        )
-    if identity.schema_version is None or identity.user_version != identity.schema_version:
-        return StoreClassification(
-            present=True,
-            health=StoreHealth.NEEDS_REPAIR,
-            error_code=StorageErrorCode.NEEDS_REPAIR,
-            schema_version=identity.schema_version,
-            application_name=identity.application_name,
         )
     if identity.user_version > CURRENT_SCHEMA_VERSION:
         return StoreClassification(
@@ -940,7 +840,7 @@ def _classify_identity(identity: StoreIdentity) -> StoreClassification:
             health=StoreHealth.FUTURE_SCHEMA,
             error_code=StorageErrorCode.FUTURE_SCHEMA,
             schema_version=identity.user_version,
-            application_name=identity.application_name,
+            application_name=APPLICATION_NAME,
         )
     if identity.user_version != CURRENT_SCHEMA_VERSION:
         return StoreClassification(
@@ -948,14 +848,14 @@ def _classify_identity(identity: StoreIdentity) -> StoreClassification:
             health=StoreHealth.UNSUPPORTED_SCHEMA,
             error_code=StorageErrorCode.UNSUPPORTED_SCHEMA,
             schema_version=identity.user_version,
-            application_name=identity.application_name,
+            application_name=APPLICATION_NAME,
         )
     return StoreClassification(
         present=True,
         health=StoreHealth.OK,
         error_code=None,
         schema_version=identity.user_version,
-        application_name=identity.application_name,
+        application_name=APPLICATION_NAME,
     )
 
 

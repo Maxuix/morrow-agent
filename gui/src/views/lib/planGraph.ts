@@ -9,6 +9,7 @@
  */
 import type {
   DraftVersionWire,
+  TaskPlanViewWire,
   PlanNodeWire,
   WorkflowDefinitionSourceWire,
   WorkflowDraftDiagnosticWire,
@@ -64,6 +65,24 @@ export function nodeCompletionCriteria(
 /** Dependency parents of one node from the draft source edges. */
 export function planNodeParents(source: WorkflowDefinitionSourceWire, nodeId: string): string[] {
   return source.edges.filter((edge) => edge.to_node_id === nodeId).map((edge) => edge.from_node_id)
+}
+
+/** Prefer the execution preview over the historical selections at draft-save time. */
+export function reviewVersion(view: TaskPlanViewWire | null): DraftVersionWire | null {
+  const version = view?.version
+  const execution = view?.execution
+  if (!version || !execution?.frozen_selections.length || execution.draft_version !== version.version ||
+      execution.draft_id !== version.draft_id) return version ?? null
+  const selections = {...version.execution_selections}
+  for (const row of execution.frozen_selections) {
+    const node = view?.draft?.draft.source.nodes.find(item => item.node_id === row.node_id)
+    if (!node) continue
+    selections[row.node_id] = {
+      agent_ref: node.agent_definition_ref, model: row.resolved_model, generation: row.resolved_generation,
+      model_source: row.model_source, generation_source: row.generation_source,
+    }
+  }
+  return {...version, execution_selections: selections}
 }
 
 export function buildPlanGraph(

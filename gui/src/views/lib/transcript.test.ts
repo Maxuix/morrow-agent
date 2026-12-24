@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import type { ActivityItem } from '../../api/activity'
-import type { StageFrame, TimelineItem } from '../../api/chat'
-import type { ApprovalWire, ControlReceiptWire } from '../../api/types'
+import type { StageFrame, TimelineItem, WorkflowOperation } from '../../api/chat'
+import type { ApprovalWire } from '../../api/types'
 import type { ActivityRun } from '../../state/activity'
-import { buildTranscript, type WorkflowCardView } from './transcript'
+import { buildTranscript } from './transcript'
+import type { WorkflowCardView } from '../../api/chat'
 
 // P10.1/P10.2: the unified mixed transcript — one ordered entry list, no
 // separately appended blocks, plans/results anchored at their task message.
@@ -37,32 +38,26 @@ const card = (over: Partial<WorkflowCardView> = {}): WorkflowCardView => ({
   workflow: {workflow_definition_id: 'wfd', workflow_revision_id: 'wrev'},
   ...over,
 })
-const receipt = (over: Partial<ControlReceiptWire> = {}): ControlReceiptWire => ({
-  command_id: `cmd_${++seq}`,
-  client_message_id: null,
-  session_id: 'ses',
-  text: '继续',
-  state: null,
-  intent: 'resume',
-  status: 'executed',
-  disposition: null,
-  message: null,
-  result_kind: null,
-  result_id: null,
-  error_code: null,
-  outcome: {},
-  revision: 1,
-  created_at: '2026-09-09T12:00:00Z',
-  updated_at: '2026-09-09T12:00:00Z',
-  ...over,
-})
 const approval = (id: string): ApprovalWire => ({approval_id: id, tool_name: 'bash', task_run_id: 'task_1'} as ApprovalWire)
 const stage = (wf: string): StageFrame => ({
   workflow_run_id: wf, node_run_id: `node_${wf}`, stage: 'awaiting_model',
 })
-const base = {items: [], runs: [], stageFrames: [], busy: false, receipts: [], cards: [], draft: null, approvals: [], acceptReady: false}
+const base = {items: [], runs: [], stageFrames: [], busy: false, cards: [], draft: null, approvals: []}
 
 describe('unified transcript merge (P10.1)', () => {
+  it('places operations with unloaded source messages above the loaded transcript', () => {
+    const user = item({source: {record_id: 'shown'}})
+    const operation = (id: string, origin?: string): WorkflowOperation => ({
+      command_id: id, revision: 1, action: 'pause', target_id: 'run', state: 'pending',
+      origin_user_record_id: origin,
+    })
+    const transcript = buildTranscript({...base, items: [user],
+      operations: [operation('historical', 'older'), operation('attached', 'shown'), operation('panel')]})
+    expect(transcript.entries.map(entry => entry.id)).toEqual([
+      'operation:historical', user.item_id, 'operation:attached', 'operation:panel',
+    ])
+  })
+
   it('anchors execution regions right after their host user message', () => {
     const user = item({source: {turn_id: 't1'}})
     const reply = item({kind: 'assistant_message', source: {turn_id: 't1'}})
@@ -94,13 +89,6 @@ describe('unified transcript merge (P10.1)', () => {
     expect(transcript.entries.map(e => e.kind)).toEqual(['item', 'card', 'region', 'region'])
   })
 
-  it('appends durable control receipts in their accepted order after the spine', () => {
-    const late = receipt({command_id: 'cmd_late', created_at: '2026-09-09T12:02:00Z'})
-    const early = receipt({command_id: 'cmd_early', created_at: '2026-09-09T12:01:00Z'})
-    const transcript = buildTranscript({...base, items: [item()], receipts: [late, early]})
-    expect(transcript.entries.map(e => e.kind)).toEqual(['item', 'receipt', 'receipt'])
-    expect(transcript.entries[1].kind === 'receipt' && transcript.entries[1].receipt.command_id).toBe('cmd_early')
-  })
 
   it('never renders a duplicate trailing region: orphan stages once, pending only when truly idle', () => {
     const orphan = buildTranscript({...base, items: [item()], stageFrames: [stage('wrun_orphan')]})
@@ -130,11 +118,11 @@ describe('unified transcript merge (P10.1)', () => {
     expect(committed.entries.some(e => e.kind === 'draft')).toBe(false)
   })
 
-  it('keeps approval cards and the acceptance entry at the tail', () => {
+  it('keeps unanchored approval cards at the tail', () => {
     const transcript = buildTranscript({
-      ...base, items: [item()], approvals: [approval('ap1'), approval('ap2')], acceptReady: true,
+      ...base, items: [item()], approvals: [approval('ap1'), approval('ap2')],
     })
-    expect(transcript.entries.map(e => e.kind)).toEqual(['item', 'approval', 'approval', 'acceptance'])
+    expect(transcript.entries.map(e => e.kind)).toEqual(['item', 'approval', 'approval'])
   })
 
   it('anchors a task approval after its originating user message and deduplicates projections', () => {
@@ -154,7 +142,6 @@ describe('transcript empty state (P10.2)', () => {
   it('is empty only when no source produced anything', () => {
     expect(buildTranscript(base).empty).toBe(true)
     expect(buildTranscript({...base, approvals: [approval('ap1')]}).empty).toBe(false)
-    expect(buildTranscript({...base, receipts: [receipt()]}).empty).toBe(false)
     expect(buildTranscript({...base, cards: [card()]}).empty).toBe(false)
     expect(buildTranscript({...base, draft: {message_id: 'd', text: 'x'}}).empty).toBe(false)
     expect(buildTranscript({...base, items: [item()]}).empty).toBe(false)

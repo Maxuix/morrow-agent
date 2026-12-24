@@ -25,8 +25,7 @@ from morrow.core.capabilities import (
 from morrow.core.computer_use import (
     COMPUTER_TOOL_NAMES,
     SHELL_TOOL_NAMES,
-    ComputerUseScope,
-    decode_computer_use_scope,
+    SelectedWindowScope,
 )
 from morrow.core.domain import (
     AGENT_RUN_ID_PREFIX,
@@ -161,7 +160,7 @@ def _enforce_permission_schema(
     schema_version: int,
     policy_version: str,
     capabilities: tuple[CapabilityName, ...],
-    computer_use_scope: ComputerUseScope | None,
+    computer_use_scope: SelectedWindowScope | None,
     workspace_id: str,
     task_run_id: str,
     agent_run_id: str,
@@ -206,7 +205,7 @@ class CapabilityGrant(LocalCapabilityModel):
     preview_digest: str
     policy_version: str = PERMISSION_POLICY_VERSION
     schema_version: int = Field(default=PERMISSION_SCHEMA_VERSION, ge=1)
-    computer_use_scope: ComputerUseScope | None = None
+    computer_use_scope: SelectedWindowScope | None = None
     created_at: datetime = Field(default_factory=utc_now)
     expires_at: datetime
     revoked_at: datetime | None = None
@@ -337,7 +336,7 @@ class PermissionSnapshot(LocalCapabilityModel):
     permission_profile_digest: str
     policy_version: str = PERMISSION_POLICY_VERSION
     schema_version: int = Field(default=PERMISSION_SCHEMA_VERSION, ge=1)
-    computer_use_scope: ComputerUseScope | None = None
+    computer_use_scope: SelectedWindowScope | None = None
     source_revisions: tuple[SourceRevisionRef, ...] = ()
     grant_id: str | None = None
     grant_digest: str | None = None
@@ -581,7 +580,7 @@ def encode_capability_payload(
     *,
     schema_version: int,
     capabilities: tuple[CapabilityName, ...],
-    computer_use_scope: ComputerUseScope | None,
+    computer_use_scope: SelectedWindowScope | None,
 ) -> str:
     """Encode capabilities into the existing JSON column.
 
@@ -610,7 +609,7 @@ def decode_capability_payload(
     raw: object,
     *,
     schema_version: int,
-) -> tuple[tuple[CapabilityName, ...], ComputerUseScope | None]:
+) -> tuple[tuple[CapabilityName, ...], SelectedWindowScope | None]:
     parsed = json.loads(raw) if isinstance(raw, str) else raw
     if schema_version == PERMISSION_SCHEMA_VERSION:
         if not isinstance(parsed, list):
@@ -625,7 +624,7 @@ def decode_capability_payload(
         scope_raw = parsed["computer_use_scope"]
         if not isinstance(names, list) or not isinstance(scope_raw, Mapping):
             raise ValueError("computer-use scope is missing")
-        return tuple(CapabilityName(str(item)) for item in names), decode_computer_use_scope(
-            scope_raw
+        return tuple(CapabilityName(str(item)) for item in names), (
+            SelectedWindowScope.model_validate(scope_raw)
         )
     raise ValueError("unsupported permission evidence schema version")

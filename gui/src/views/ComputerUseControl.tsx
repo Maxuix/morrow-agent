@@ -35,8 +35,6 @@ export function ComputerUseControl({client, workspace, session, modelKey, permis
         if (request === ticket.current) {setView(next); setError('')}
       }).catch(() => {if (request === ticket.current) setError('桌面设置读取失败')})
     }
-    // Compatibility with clients used by older embedded surfaces.
-    if (typeof client.computerUseSettings !== 'function') return
     setView(null); load()
     window.addEventListener('focus', load)
     return () => {ticket.current = Math.max(ticket.current, current) + 1; window.removeEventListener('focus', load)}

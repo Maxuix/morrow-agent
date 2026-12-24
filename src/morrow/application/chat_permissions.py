@@ -5,7 +5,14 @@ from morrow.core.application import ApplicationError, ApplicationErrorCode
 
 
 def permissions_view(
-    context, session_id, *, run_id=None, run_cursor=None, grant_cursor=None, scope_cursor=""
+    context,
+    session_id,
+    *,
+    run_id=None,
+    run_cursor=None,
+    grant_cursor=None,
+    scope_cursor="",
+    scope_approval_id=None,
 ):
     context.chat.require_session(session_id)
     api, journal, wid = context.api, context.journal, context.workspace_id
@@ -78,6 +85,21 @@ def permissions_view(
         "next_grant_cursor": next_grant,
         "session_scopes": journal.session_scopes.list(wid, session_id, cursor=scope_cursor),
     }
+    if scope_approval_id is not None:
+        approval = journal.get_approval(wid, scope_approval_id)
+        execution = journal.get_execution(wid, approval.tool_execution_id) if approval else None
+        if (
+            not execution
+            or execution.session_id != session_id
+            or not (approval.granted_scope or "").startswith("session:")
+        ):
+            raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "该会话授权不存在")
+        result["scope_authority"] = {
+            "approval_id": scope_approval_id,
+            "active": approval.revoked_at is None
+            and journal.session_scopes.active(wid, session_id, approval),
+            "revision": journal.session_scopes.revision(session_id, approval.granted_scope),
+        }
     if any(grant.get("computer_use") is not None for grant in grants):
         result["desktop_runtime"] = computer_runtime_summary(
             context.computer_use, journal, wid, run_id

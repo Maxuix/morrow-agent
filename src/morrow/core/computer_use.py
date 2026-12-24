@@ -12,9 +12,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Annotated, Literal
+from typing import Literal
 
-from pydantic import Field, TypeAdapter, field_validator, model_serializer, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from morrow.core.capabilities import LocalCapabilityModel
 from morrow.core.domain import (
@@ -75,7 +75,6 @@ class ComputerUseModel(LocalCapabilityModel):
 
 class ComputerUseWindowBoundary(StrEnum):
     WINDOW = "window"
-    EXPLICIT_DESKTOP_DIAGNOSTIC = "explicit_desktop_diagnostic"
 
 
 class ComputerUseOperation(StrEnum):
@@ -171,17 +170,19 @@ class ComputerUseWindowIdentity(ComputerUseModel):
         return validate_prefixed_id(value, COMPUTER_WINDOW_ID_PREFIX)
 
 
-class _ComputerUseScope(ComputerUseModel):
-    """Shared fields for historical evidence and selected-window runtime scopes."""
+class SelectedWindowScope(ComputerUseModel):
+    """The only runtime and persisted scope: a nonempty, canonical set of concrete windows."""
 
-    schema_version: int
+    schema_version: Literal[2] = 2
     generation: int = Field(ge=1)
     workspace_id: str
     task_run_id: str
     agent_run_id: str
     apps: tuple[ComputerUseAppIdentity, ...]
-    windows: tuple[ComputerUseWindowIdentity, ...] = ()
-    window_boundary: ComputerUseWindowBoundary
+    windows: tuple[ComputerUseWindowIdentity, ...] = Field(
+        min_length=1, max_length=MAX_DISCOVERED_TARGETS
+    )
+    window_boundary: Literal[ComputerUseWindowBoundary.WINDOW] = ComputerUseWindowBoundary.WINDOW
     operations: tuple[ComputerUseOperation, ...]
     delivery: ComputerUseDelivery
     image_share: ComputerUseImageShare
@@ -259,7 +260,7 @@ class _ComputerUseScope(ComputerUseModel):
         return value
 
     @model_validator(mode="after")
-    def enforce_range(self) -> _ComputerUseScope:
+    def enforce_range(self) -> SelectedWindowScope:
         if not 1 <= len(self.apps) <= MAX_APPS:
             raise ValueError("app_bounds")
         if len({item.bundle_id for item in self.apps}) != len(self.apps):
@@ -267,39 +268,6 @@ class _ComputerUseScope(ComputerUseModel):
         if not self.operations:
             raise ValueError("empty_operations")
         return self
-
-
-class AppWindowScope(_ComputerUseScope):
-    """Historical app-wide evidence. Device requests cannot contain this type."""
-
-    schema_version: Literal[1] = 1
-    windows: tuple[()] = ()
-
-    @model_serializer(mode="wrap")
-    def serialize_scope(self, handler):
-        payload = handler(self)
-        # Preserve historical scope JSON and permission digests byte-for-byte.
-        payload.pop("windows", None)
-        return payload
-
-    @model_validator(mode="after")
-    def reject_desktop_actions(self) -> AppWindowScope:
-        if (
-            self.window_boundary is ComputerUseWindowBoundary.EXPLICIT_DESKTOP_DIAGNOSTIC
-            and ComputerUseOperation.ACTION in self.operations
-        ):
-            raise ValueError("desktop_action_rejected")
-        return self
-
-
-class SelectedWindowScope(_ComputerUseScope):
-    """The only runtime scope: a nonempty, canonical set of concrete windows."""
-
-    schema_version: Literal[2] = 2
-    windows: tuple[ComputerUseWindowIdentity, ...] = Field(
-        min_length=1, max_length=MAX_DISCOVERED_TARGETS
-    )
-    window_boundary: Literal[ComputerUseWindowBoundary.WINDOW] = ComputerUseWindowBoundary.WINDOW
 
     @model_validator(mode="after")
     def enforce_windows(self) -> SelectedWindowScope:
@@ -312,24 +280,12 @@ class SelectedWindowScope(_ComputerUseScope):
         return self
 
 
-ComputerUseScope = Annotated[
-    AppWindowScope | SelectedWindowScope, Field(discriminator="schema_version")
-]
-_SCOPE_EVIDENCE = TypeAdapter(ComputerUseScope)
-
-
-def decode_computer_use_scope(payload: object) -> ComputerUseScope:
-    """Decode persisted evidence; callers must narrow before preparing a new run."""
-
-    return _SCOPE_EVIDENCE.validate_python(payload)
-
-
 def restrict_scope(
-    scope: ComputerUseScope,
+    scope: SelectedWindowScope,
     *,
     operations: tuple[ComputerUseOperation, ...] | None = None,
     image_share: ComputerUseImageShare | None = None,
-) -> ComputerUseScope:
+) -> SelectedWindowScope:
     """Drop operations or image share. Adding apps, delivery, or generation is rejected."""
 
     if operations is not None and any(item not in scope.operations for item in operations):
@@ -347,10 +303,10 @@ def restrict_scope(
     payload["operations"] = [item.value for item in selected]
     if image_share is not None:
         payload["image_share"] = image_share.value
-    return type(scope).model_validate(payload)
+    return SelectedWindowScope.model_validate(payload)
 
 
-def reject_scope_expansion(current: ComputerUseScope, proposed: ComputerUseScope) -> None:
+def reject_scope_expansion(current: SelectedWindowScope, proposed: SelectedWindowScope) -> None:
     """A wider app, operation, delivery, subject, or generation needs a new AgentRun."""
 
     if (
@@ -371,22 +327,12 @@ def reject_scope_expansion(current: ComputerUseScope, proposed: ComputerUseScope
         and proposed.image_share is not ComputerUseImageShare.NONE
     ):
         raise ComputerUseContractError("scope_expansion")
-    if (
-        current.window_boundary is ComputerUseWindowBoundary.WINDOW
-        and proposed.window_boundary is not ComputerUseWindowBoundary.WINDOW
+    allowed_windows = {(item.app.bundle_id, item.window_identity) for item in current.windows}
+    if any(
+        (item.app.bundle_id, item.window_identity) not in allowed_windows
+        for item in proposed.windows
     ):
         raise ComputerUseContractError("scope_expansion")
-    # A selected-window grant is not an app-wide grant. Downgrade and any window
-    # outside the current set are expansion; dropping windows is a restriction.
-    if isinstance(current, SelectedWindowScope) and isinstance(proposed, AppWindowScope):
-        raise ComputerUseContractError("scope_expansion")
-    if isinstance(current, SelectedWindowScope) and isinstance(proposed, SelectedWindowScope):
-        allowed_windows = {(item.app.bundle_id, item.window_identity) for item in current.windows}
-        if any(
-            (item.app.bundle_id, item.window_identity) not in allowed_windows
-            for item in proposed.windows
-        ):
-            raise ComputerUseContractError("scope_expansion")
 
 
 def scope_grants_window(
@@ -399,7 +345,7 @@ def scope_grants_window(
     )
 
 
-def images_allowed(settings: ComputerUseSettings, scope: ComputerUseScope) -> bool:
+def images_allowed(settings: ComputerUseSettings, scope: SelectedWindowScope) -> bool:
     return (
         settings.enabled
         and settings.mode is ComputerUseMode.HYBRID
@@ -885,46 +831,3 @@ def computer_use_intent(tool_name: str) -> ComputerUseIntentSpec:
             requires_approval=True,
         )
     raise ComputerUseContractError("unknown_computer_use_tool")
-
-
-_LAZY_EXPORTS = {
-    "PostconditionSelector": "morrow.core.computer_actions",
-    "ElementPostconditionTarget": "morrow.core.computer_actions",
-    "ElementExistsPostcondition": "morrow.core.computer_actions",
-    "AttributeEqualsPostcondition": "morrow.core.computer_actions",
-    "TextAppearsPostcondition": "morrow.core.computer_actions",
-    "Postcondition": "morrow.core.computer_actions",
-    "ClickAction": "morrow.core.computer_actions",
-    "TypeTextAction": "morrow.core.computer_actions",
-    "ScrollAction": "morrow.core.computer_actions",
-    "PressKeyAction": "morrow.core.computer_actions",
-    "HotkeyAction": "morrow.core.computer_actions",
-    "ComputerUseAction": "morrow.core.computer_actions",
-    "parse_computer_action": "morrow.core.computer_actions",
-    "ActionOutcome": "morrow.core.computer_actions",
-    "ComputerActionResult": "morrow.core.computer_actions",
-    "outcome_for_rejection": "morrow.core.computer_actions",
-    "PreparedComputerAction": "morrow.core.computer_actions",
-    "ExecuteRequest": "morrow.core.computer_actions",
-    "prepare_execute_request": "morrow.core.computer_actions",
-    "EDITABLE_ROLES": "morrow.core.computer_actions",
-    "AdmittedDiscover": "morrow.core.computer_admission",
-    "AdmittedObserve": "morrow.core.computer_admission",
-    "AdmittedExecute": "morrow.core.computer_admission",
-    "admit_discover": "morrow.core.computer_admission",
-    "admit_observe": "morrow.core.computer_admission",
-    "admit_execute": "morrow.core.computer_admission",
-    "ComputerUseSessionPort": "morrow.core.computer_admission",
-    "ComputerUseLifecyclePort": "morrow.core.computer_admission",
-}
-
-
-def __getattr__(name: str):
-    module_name = _LAZY_EXPORTS.get(name)
-    if module_name is None:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    import importlib
-
-    value = getattr(importlib.import_module(module_name), name)
-    globals()[name] = value
-    return value

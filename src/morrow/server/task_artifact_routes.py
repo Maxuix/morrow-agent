@@ -6,7 +6,7 @@ from starlette.routing import Route
 
 from morrow.application.task_artifacts import TaskArtifactsService
 from morrow.application.workspace_files import content_disposition
-from morrow.core.application import ApplicationError, ApplicationErrorCode
+from morrow.server.workspaces import request_workspace
 
 
 def _download_name(name: str) -> str:
@@ -20,18 +20,7 @@ def _download_name(name: str) -> str:
 
 def task_artifact_routes(host):
     def context(request):
-        workspace_id = request.path_params.get("workspace_id", host.context.workspace_id)
-        registry = host.context.workspaces
-        if registry is not None:
-            current = registry.get(workspace_id)
-            if current is None:
-                raise ApplicationError(
-                    ApplicationErrorCode.CROSS_WORKSPACE, "Unknown workspace scope"
-                )
-            return current
-        if workspace_id != host.context.workspace_id:
-            raise ApplicationError(ApplicationErrorCode.CROSS_WORKSPACE, "Unknown workspace scope")
-        return host.context
+        return request_workspace(host, request)
 
     def service(request):
         current = context(request)
@@ -41,6 +30,14 @@ def task_artifact_routes(host):
             workflow_queries=getattr(current.runtime, "queries", None),
             workspace_id=current.workspace_id,
         )
+
+    async def read(request, query):
+        async def checked_query():
+            value = await query()
+            context(request)
+            return value
+
+        return await host.execute_preparation(checked_query)
 
     def selectors(request):
         return {
@@ -52,23 +49,24 @@ def task_artifact_routes(host):
     async def listing(request):
         sid = request.path_params["session_id"]
 
-        def query():
-            return service(request).view(sid, **selectors(request)).model_dump(mode="json")
+        async def query():
+            view = await service(request).view_async(sid, **selectors(request))
+            return view.model_dump(mode="json")
 
-        return JSONResponse(await host.execute_query(query))
+        return JSONResponse(await read(request, query))
 
     async def content(request):
         sid = request.path_params["session_id"]
         artifact_id = request.path_params["artifact_id"]
 
-        def query():
-            return service(request).read_content(
+        async def query():
+            return await service(request).read_content_async(
                 sid,
                 artifact_id,
                 **selectors(request),
             )
 
-        return JSONResponse(await host.execute_query(query))
+        return JSONResponse(await read(request, query))
 
     async def download(request: Request):
         """历史 Artifact 的受控下载；作用域校验与正文读取完全一致。"""
@@ -76,12 +74,10 @@ def task_artifact_routes(host):
         sid = request.path_params["session_id"]
         artifact_id = request.path_params["artifact_id"]
 
-        def query():
-            return service(request).download(sid, artifact_id, **selectors(request))
+        async def query():
+            return await service(request).download_async(sid, artifact_id, **selectors(request))
 
-        # Scope checks and the bounded byte read both touch Core-owned state:
-        # they stay on the owner loop, exactly like the content route above.
-        data, name, mime = await host.execute_query(query)
+        data, name, mime = await read(request, query)
         return Response(
             data,
             media_type=mime,

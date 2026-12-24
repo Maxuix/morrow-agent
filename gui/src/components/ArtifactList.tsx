@@ -1,5 +1,5 @@
 import type { ArtifactWire } from '../api/types'
-import { formatTimestamp, shortId } from '../views/lib/labels'
+import { formatBytes, formatTimestamp, shortId } from '../views/lib/labels'
 import { EmptyState } from './EmptyState'
 
 const ARTIFACT_STATE_LABELS: Record<ArtifactWire['state'], string> = {
@@ -12,12 +12,6 @@ const ARTIFACT_STATE_LABELS: Record<ArtifactWire['state'], string> = {
 const RETENTION_LABELS: Record<string, string> = {
   standard: '标准保留',
   pinned: '已固定保留',
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
 }
 
 /**

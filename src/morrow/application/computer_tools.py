@@ -17,9 +17,9 @@ from morrow.core.capabilities import (
     ToolCallContext,
     ToolHandlerOutcome,
 )
+from morrow.core.computer_actions import ComputerUseAction
 from morrow.core.computer_use import (
     COMPUTER_ACTION_TOOL,
-    ComputerUseAction,
     ComputerUseContractError,
 )
 from morrow.core.domain import (

@@ -9,16 +9,17 @@ into the local Activity view; local fact headers remain private.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Protocol
 
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
+from morrow.core.command_observation import CommandObservation
 from morrow.core.domain import ArtifactReference
-from morrow.core.models import ProtocolModel, ToolEffect, ToolVisualRef
+from morrow.core.models import FunctionToolCall, ProtocolModel, ToolEffect, ToolVisualRef
 from morrow.core.runtime_policy import COMMAND_DURATION_MAX_MS
 
 _LOCAL_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -307,6 +308,7 @@ class ChangeToolFact(ToolFactHeader):
 
 class CommandToolFact(ToolFactHeader):
     kind: Literal["command"] = "command"
+    observation: CommandObservation | None = None
     command_class: str
     status: str = Field(min_length=1, max_length=32)
     exit_code: int | None = Field(default=None, ge=0, le=255)
@@ -319,6 +321,12 @@ class CommandToolFact(ToolFactHeader):
     # Observed evidence that does not cover the current workspace version (a
     # re-read, or an execution predating later changes or validations).
     historical: bool = False
+
+    read_only_observation: bool = False
+
+    @property
+    def may_have_workspace_effects(self) -> bool:
+        return not self.read_only_observation or self.execution_id is not None
 
     @field_validator("command_class", "status")
     @classmethod
@@ -394,7 +402,11 @@ def validation_evidence_stale(facts: tuple[ToolFact, ...], index: int) -> bool:
     validator_calls = {fact.call_id for fact in later if isinstance(fact, ValidationFact)}
     return any(
         (isinstance(fact, ChangeToolFact) and fact.status not in {"failed", "rejected"})
-        or (isinstance(fact, CommandToolFact) and fact.call_id not in validator_calls)
+        or (
+            isinstance(fact, CommandToolFact)
+            and fact.may_have_workspace_effects
+            and fact.call_id not in validator_calls
+        )
         for fact in later
     )
 
@@ -426,6 +438,16 @@ class RunMetricsSnapshot(LocalCapabilityModel):
     goal_verification: Literal["verified", "unverified"] = "unverified"
 
 
+class ToolCycleGuard(Protocol):
+    """Process-local preflight and progress checks for an active tool cycle."""
+
+    def block(self, call: FunctionToolCall) -> str | None: ...
+
+    def observe(self, call: FunctionToolCall, *, ok: bool, envelope: str) -> None: ...
+
+    def finish_cycle(self) -> str | None: ...
+
+
 @dataclass
 class ToolRunContext:
     """Mutable only for ordered, process-local accumulation of sanitized facts."""
@@ -442,6 +464,11 @@ class ToolRunContext:
     _timeout_count: int = field(default=0, repr=False)
     _cancellation_count: int = field(default=0, repr=False)
     owner_task_id: str | None = None
+    workspace_busy_calls: frozenset[str] = frozenset()
+    tool_guard: ToolCycleGuard | None = field(default=None, repr=False, compare=False)
+    before_handler: Callable[[ToolCallContext], None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if not self.run_id.strip() or not self.session_id.strip():
@@ -566,6 +593,7 @@ class ToolCallContext:
     truncation_max_bytes: int = 8 * 1024
     truncation_max_lines: int = 400
     grep_max_line_chars: int = 512
+    prepared_file_write: bool | None = None
 
     def __post_init__(self) -> None:
         if not self.call_id.strip() or not self.tool_name.strip():
@@ -592,6 +620,7 @@ class ToolHandlerOutcome:
     visual_refs: tuple[ToolVisualRef, ...] = ()
     artifact_content: bytes | None = field(default=None, repr=False, compare=False)
     completion: Literal["not_started", "completed", "unknown"] | None = None
+    reported_failure: bool = False
 
     def __post_init__(self) -> None:
         if self.completion is not None and self.completion not in {

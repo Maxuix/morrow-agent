@@ -1,7 +1,6 @@
-import { useEffect, useState } from 'react'
-import { ApiError, type ApiClient } from '../api/client'
+import { useRef, useState } from 'react'
+import type { ApiClient } from '../api/client'
 import type {
-  RecoveryEligibilityWire,
   RerunResultWire,
   RunViewWire,
   TaskRunStatus,
@@ -9,7 +8,8 @@ import type {
   WorkflowRunWire,
   WorkflowStatus,
 } from '../api/types'
-import { commandId } from './lib/editor'
+import { commandId, commandWasRejected } from './lib/editor'
+import { workflowPhaseLabel } from './lib/execution'
 
 /**
  * Run-control action row for the selected run.
@@ -21,7 +21,7 @@ import { commandId } from './lib/editor'
  * refetched here.
  */
 
-export type RunActionId = 'continue' | 'pause' | 'resume' | 'cancel' | 'retry' | 'rerun'
+export type RunActionId = 'pause' | 'resume' | 'cancel' | 'retry' | 'rerun'
 
 export interface RunActionState {
   enabled: boolean
@@ -34,7 +34,7 @@ export type RunActionStates = Record<RunActionId, RunActionState>
 const disabled = (reason: string): RunActionState => ({ enabled: false, reason })
 const enabledState: RunActionState = { enabled: true, reason: null }
 
-const RERUN_TERMINAL_STATUSES: ReadonlySet<WorkflowStatus> = new Set([
+const TERMINAL_RUN_STATUSES: ReadonlySet<WorkflowStatus> = new Set([
   'failed',
   'cancelled',
   'completed',
@@ -43,13 +43,9 @@ const RERUN_TERMINAL_STATUSES: ReadonlySet<WorkflowStatus> = new Set([
 
 /**
  * Enablement matrix mirroring the server semantics:
- * - continue: a failed run may take the restricted "从中断处继续" recovery;
- *   the server re-validates the eligibility inside the command, and a
- *   fetched assessment disables the button with its concrete reason;
- * - pause: running/draining without a pending pause request;
- * - resume: only a settled paused run (draining must settle first);
- * - cancel: running/draining; a paused run must be resumed first (server
- *   refuses cancelling it);
+ * - pause and cancel use the server's state rules when the event stream
+ *   invalidates the last action projection;
+ * - resume while draining needs an authoritative pause-point assessment;
  * - retry: failed parent with the root task row loaded (partial rerun — a
  *   NEW child run, never a continuation of the failed one);
  * - rerun: any terminal parent (failed/cancelled/completed/superseded — a
@@ -59,83 +55,47 @@ const RERUN_TERMINAL_STATUSES: ReadonlySet<WorkflowStatus> = new Set([
 export function runControlActions(
   run: WorkflowRunWire,
   rootTaskStatus: TaskRunStatus | null,
-  recovery: Pick<RecoveryEligibilityWire, 'eligible' | 'reasons'> | null = null,
 ): RunActionStates {
   const { status, pause_requested: pauseRequested } = run
-  const rootLoaded = rootTaskStatus !== null
 
-  const continueAction: RunActionState = (() => {
-    if (status !== 'failed') {
-      return disabled('仅失败的运行可从中断处继续')
-    }
-    if (recovery !== null) {
-      if (recovery.eligible) return enabledState
-      return disabled(recovery.reasons[0] ?? '该失败不满足受限恢复条件')
-    }
-    // The assessment has not loaded yet; the server owns the final verdict.
-    return enabledState
-  })()
-
-  let pause: RunActionState
-  if (status !== 'running' && status !== 'draining') {
-    pause = disabled('仅运行中或正在暂停时可请求暂停')
-  } else if (pauseRequested) {
-    pause = disabled('已请求暂停，等待落定')
-  } else {
-    pause = enabledState
+  const canPause = status === 'queued' || status === 'running' || status === 'blocked'
+  const cancelling = run.pending_terminal_intent === 'user_cancel'
+  const projected = (action: 'pause' | 'resume' | 'cancel', fallback: RunActionState) => {
+    if (cancelling) return disabled('已请求取消，等待落定')
+    if (run.allowed_actions === undefined) return fallback
+    return run.allowed_actions.includes(action)
+      ? enabledState
+      : disabled(run.unavailable_actions?.[action] ?? '当前无法执行此操作')
   }
-
-  const resume: RunActionState =
-    status === 'paused' ? enabledState : disabled('仅已暂停的运行可恢复')
-
-  let cancel: RunActionState
-  if (status === 'paused') {
-    cancel = disabled('已暂停的运行需先恢复才能取消')
-  } else if (status !== 'running' && status !== 'draining') {
-    cancel = disabled('仅运行中或正在暂停时可取消')
-  } else {
-    cancel = enabledState
-  }
+  const pause = projected('pause', canPause && !pauseRequested ? enabledState :
+    disabled(canPause ? '已请求暂停，等待落定' : '当前状态无法暂停'))
+  const resume = projected('resume', status === 'paused' ? enabledState : disabled('当前状态无法继续'))
+  const cancel = projected('cancel', TERMINAL_RUN_STATUSES.has(status)
+    ? disabled('仅未结束的运行可取消') : enabledState)
 
   let retry: RunActionState
   if (status !== 'failed') {
     retry = disabled('仅运行失败后可重跑失败节点')
-  } else if (!rootLoaded) {
-    retry = disabled('根任务未加载，无法重试')
+  } else if (rootTaskStatus === 'accepted' || rootTaskStatus === 'abandoned' || rootTaskStatus === 'cancelled') {
+    retry = disabled('原任务已关闭')
   } else {
     retry = enabledState
   }
 
   let rerun: RunActionState
-  if (!RERUN_TERMINAL_STATUSES.has(status)) {
+  if (!TERMINAL_RUN_STATUSES.has(status)) {
     rerun = disabled('运行结束（失败/取消/完成/被取代）后可完整重跑')
-  } else if (!rootLoaded) {
-    rerun = disabled('根任务未加载，无法完整重跑')
+  } else if (rootTaskStatus === 'accepted' || rootTaskStatus === 'abandoned' || rootTaskStatus === 'cancelled') {
+    rerun = disabled('原任务已关闭')
   } else {
     rerun = enabledState
   }
 
-  return { continue: continueAction, pause, resume, cancel, retry, rerun }
-}
-
-/**
- * The runtime only creates a rerun child against an OPEN root task, so any
- * non-open root (failed/cancelled/ready_for_acceptance) takes the explicit
- * root-resume step first (roadmap §13, same as the CLI rerun flow).
- */
-export function rootResumeRequired(rootTaskStatus: TaskRunStatus): boolean {
-  // The resumable non-open statuses; accepted/abandoned roots are rejected by
-  // the server with its own message.
-  return (
-    rootTaskStatus === 'failed' ||
-    rootTaskStatus === 'cancelled' ||
-    rootTaskStatus === 'ready_for_acceptance'
-  )
+  return { pause, resume, cancel, retry, rerun }
 }
 
 /** Inline banner text: ApiError messages pass through as-is (e.g. OCC conflicts). */
 export function actionErrorMessage(error: unknown): string {
-  if (error instanceof ApiError) return error.message
   if (error instanceof Error) return error.message
   return String(error)
 }
@@ -183,54 +143,43 @@ export function RunControls({
   runView,
   client,
   rootTask,
+  hideLiveControls = false,
   onEditPending,
+  hasPendingReplan = false,
 }: {
   run: WorkflowRunWire
   runView: RunViewWire | null
   client: ApiClient
   rootTask: TaskRunWire | null
+  hideLiveControls?: boolean
   onEditPending?: () => void
+  hasPendingReplan?: boolean
 }) {
+  const rerunIntent = useRef<{ runId: string; full: boolean; commandId: string } | null>(null)
   const [pendingAction, setPendingAction] = useState<RunActionId | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
-  const [confirmCancel, setConfirmCancel] = useState(false)
-  const [recovery, setRecovery] = useState<RecoveryEligibilityWire | null>(null)
+  const [cancelTarget, setCancelTarget] = useState<
+    Pick<WorkflowRunWire, 'workflow_run_id' | 'row_version'> | null
+  >(null)
+  const detailRun = runView?.run.workflow_run_id === run.workflow_run_id ? runView.run : null
+  const currentRun = detailRun !== null && detailRun.row_version >= run.row_version ? detailRun : run
+  const { workflow_run_id: runId, row_version: runVersion, status } = currentRun
+  const confirmCancel = cancelTarget?.workflow_run_id === runId && cancelTarget.row_version === runVersion
+  const actions = runControlActions(currentRun, rootTask?.status ?? null)
+  const cancelling = !TERMINAL_RUN_STATUSES.has(status) &&
+    (pendingAction === 'cancel' || currentRun.pending_terminal_intent === 'user_cancel')
+  const pausing = status === 'draining' || ((status === 'running' || status === 'queued') &&
+    (pendingAction === 'pause' || currentRun.pause_requested))
+  const feedback = workflowPhaseLabel(cancelling ? 'stopping' : pausing ? 'pausing' : null) ?? success
+  const busy = pendingAction !== null || cancelling
 
-  // A stale two-step cancel confirmation is confusing once the run moved on.
-  useEffect(() => {
-    setConfirmCancel(false)
-  }, [run.status, run.row_version])
-
-  // A failed run's "从中断处继续" availability comes from the same server
-  // eligibility the resume command re-validates in its transaction.
-  useEffect(() => {
-    setRecovery(null)
-    if (run.status !== 'failed') return
-    let cancelled = false
-    client
-      .recoveryEligibility(run.workflow_run_id)
-      .then((assessment) => {
-        if (!cancelled) setRecovery(assessment)
-      })
-      .catch(() => {
-        // Without an assessment the server-side verdict still guards the click.
-        if (!cancelled) setRecovery(null)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [client, run.status, run.workflow_run_id])
-
-  const actions = runControlActions(run, rootTask?.status ?? null, recovery)
-  const busy = pendingAction !== null
-
-  async function perform(action: RunActionId, work: () => Promise<string>): Promise<void> {
+  async function perform(action: RunActionId, work: () => Promise<string | void>): Promise<void> {
     setPendingAction(action)
     setError(null)
     setSuccess(null)
     try {
-      setSuccess(await work())
+      setSuccess((await work()) ?? null)
     } catch (err) {
       setError(actionErrorMessage(err))
     } finally {
@@ -239,89 +188,69 @@ export function RunControls({
   }
 
   const handlePause = () =>
-    void perform('pause', () =>
-      client
-        .pauseRun(run.workflow_run_id, commandId('pause'))
-        .then(() => '已请求暂停，正在落定'),
-    )
-
-  // "从中断处继续" is the failed-run primary action: the same resume command
-  // performs the restricted recovery first, then the ordinary resume flow.
-  // A refused recovery surfaces the concrete reasons through the error banner.
-  const handleContinue = () =>
-    void perform('continue', () =>
-      client
-        .resumeRun(run.workflow_run_id, commandId('continue'))
-        .then(() => '已从中断处继续；同一运行正在恢复执行'),
-    )
+    void perform('pause', async () => {
+      await client.pauseRun(runId, commandId('pause'), runVersion)
+    })
 
   const handleResume = () =>
-    void perform('resume', () =>
-      client
-        .resumeRun(run.workflow_run_id, commandId('resume'))
-        .then(() => '已恢复运行'),
-    )
+    void perform('resume', async () => {
+      await client.resumeRun(runId, commandId('resume'), runVersion)
+    })
 
   const handleCancel = () => {
     if (!confirmCancel) {
-      setConfirmCancel(true)
+      setCancelTarget({ workflow_run_id: runId, row_version: runVersion })
       setSuccess(null)
       return
     }
-    void perform('cancel', () =>
-      client
-        .cancelRun(run.workflow_run_id, commandId('cancel'))
-        .then(() => '已请求取消'),
-    )
-  }
-
-  // Retry (partial) and full rerun share the explicit root-resume pre-step.
-  const createRerun = (full: boolean) => {
-    const action: RunActionId = full ? 'rerun' : 'retry'
-    void perform(action, async () => {
-      if (rootTask !== null && rootResumeRequired(rootTask.status)) {
-        await client.resumeTask(
-          rootTask.task_run_id,
-          rootTask.row_version,
-          commandId('task_resume'),
-        )
-      }
-      const result = await client.rerunRun(run.workflow_run_id, full, commandId('rerun'))
-      return rerunResultMessage(result)
+    setCancelTarget(null)
+    void perform('cancel', async () => {
+      await client.cancelRun(runId, commandId('cancel'), runVersion)
     })
   }
 
-  const editPendingEnabled = run.status === 'paused' && runView !== null
+  const createRerun = (full: boolean) => {
+    const action: RunActionId = full ? 'rerun' : 'retry'
+    if (busy) return
+    const previous = rerunIntent.current
+    const command = previous?.runId === runId && previous.full === full ? previous.commandId : commandId('rerun')
+    rerunIntent.current = { runId, full, commandId: command }
+    void perform(action, async () => {
+      try {
+        const result = await client.rerunRun(runId, full, command)
+        rerunIntent.current = null
+        return rerunResultMessage(result)
+      } catch (error) {
+        if (commandWasRejected(error)) rerunIntent.current = null
+        throw error
+      }
+    })
+  }
+
+  const editPendingEnabled = detailRun !== null
 
   return (
     <div className="mt-3">
       <div className="flex flex-wrap items-center gap-1.5">
-        <ActionButton
-          action={actions.continue}
-          label="从中断处继续"
-          description="复用已有结果，从中断处继续"
-          pending={busy}
-          onClick={handleContinue}
-        />
-        <ActionButton
+        {!hideLiveControls && <><ActionButton
           action={actions.pause}
-          label="暂停"
+          label="暂停工作流"
           pending={busy}
           onClick={handlePause}
         />
         <ActionButton
           action={actions.resume}
-          label="恢复"
+          label="继续执行"
           pending={busy}
           onClick={handleResume}
         />
         <ActionButton
           action={actions.cancel}
-          label={confirmCancel ? '确认取消？' : '取消'}
+          label={confirmCancel ? '确认取消此运行？' : '停止并取消'}
           pending={busy}
           onClick={handleCancel}
           confirm={confirmCancel}
-        />
+        /></>}
         {(actions.retry.enabled || actions.rerun.enabled) && <details><summary className="editor-button cursor-pointer">重跑</summary><div className="flex flex-col gap-2 p-2">
         <ActionButton
           action={actions.retry}
@@ -338,33 +267,31 @@ export function RunControls({
           onClick={() => createRerun(true)}
         />
         </div></details>}
+        {status === 'paused' && hasPendingReplan && (
+          <span className="rounded-[8px] border border-blocked px-2 py-0.5 text-xs text-blocked">有待审阅的计划调整</span>
+        )}
         {onEditPending !== undefined && editPendingEnabled && (
           <button
             type="button"
             disabled={!editPendingEnabled || busy}
             onClick={onEditPending}
-            title={
-              run.status !== 'paused'
-                ? '仅暂停后可编辑待定节点'
-                : runView === null
-                  ? '运行详情未加载'
-                  : undefined
-            }
+            title={runView === null ? '运行详情未加载' : undefined}
             className="rounded-[8px] border border-subtle bg-base px-2.5 py-1 text-xs text-accent transition-colors duration-150 hover:border-accent disabled:cursor-not-allowed disabled:opacity-45"
           >
-            编辑待定节点
+            {status === 'paused' && !currentRun.pending_terminal_intent ? '修改后续计划' : '查看运行计划'}
           </button>
         )}
       </div>
 
-      {run.status === 'failed' && !actions.continue.enabled && actions.continue.reason && <details className="mt-2 text-xs text-secondary"><summary>无法继续的原因</summary><p>{actions.continue.reason}</p></details>}
+      {currentRun.status === 'draining' && !actions.resume.enabled && actions.resume.reason &&
+        <p className="mt-2 text-xs text-secondary">{actions.resume.reason}</p>}
       {error !== null && (
         <div role="alert" className="mt-2 rounded-[8px] border border-blocked px-2 py-1 text-xs text-failed">
           {error}
         </div>
       )}
-      {success !== null && (
-        <p className="mt-2 font-mono text-xs text-secondary">{success}</p>
+      {feedback !== null && (
+        <p role="status" className="mt-2 font-mono text-xs text-secondary">{feedback}</p>
       )}
     </div>
   )

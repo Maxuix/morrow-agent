@@ -15,6 +15,7 @@ from morrow.application.workspace_files import (
 )
 from morrow.core.application import ApplicationError, ApplicationErrorCode
 from morrow.server.protocol import CommandRequest
+from morrow.server.workspaces import WorkspaceFileBinding
 
 
 class WorkspaceFileWriteRequest(CommandRequest):
@@ -28,17 +29,27 @@ def workspace_file_routes(host, parse):
     def registry():
         return host.context.workspaces
 
+    def excluded_roots() -> tuple[Path, ...]:
+        return (host.context.application.data_root.root,)
+
     def service(request: Request) -> WorkspaceFilesApplicationService:
         wid = request.path_params["workspace_id"]
         identity = registry().require_identity(wid)
-        return WorkspaceFilesApplicationService(Path(identity.path), wid)
+        return WorkspaceFilesApplicationService(
+            Path(identity.path), wid, excluded_roots=excluded_roots()
+        )
 
-    def service_for(identity, wid: str) -> WorkspaceFilesApplicationService:
-        return WorkspaceFilesApplicationService(Path(identity.path), wid)
+    def service_for(
+        identity, wid: str, *, excluded: tuple[Path, ...] = ()
+    ) -> WorkspaceFilesApplicationService:
+        return WorkspaceFilesApplicationService(Path(identity.path), wid, excluded_roots=excluded)
 
     async def resolve_identity(request: Request):
         return await host.execute_query(
-            lambda: registry().require_identity(request.path_params["workspace_id"])
+            lambda: (
+                WorkspaceFileBinding.capture(registry(), request.path_params["workspace_id"]),
+                excluded_roots(),
+            )
         )
 
     async def tree(request: Request):
@@ -48,25 +59,29 @@ def workspace_file_routes(host, parse):
             raise ApplicationError(
                 ApplicationErrorCode.INVALID, "query page size is invalid"
             ) from None
-        identity = await resolve_identity(request)
+        identity, excluded = await resolve_identity(request)
         wid = request.path_params["workspace_id"]
         value = await host.execute_query(
-            lambda: service_for(identity, wid).tree(
+            lambda: service_for(identity, wid, excluded=excluded).tree(
                 request.query_params.get("path", "."),
                 limit=limit,
                 after=request.query_params.get("after"),
             ),
             blocking=True,
         )
+        await host.execute_query(lambda: identity.check(registry()))
         return JSONResponse(value)
 
     async def info(request: Request):
-        identity = await resolve_identity(request)
+        identity, excluded = await resolve_identity(request)
         wid = request.path_params["workspace_id"]
         value = await host.execute_query(
-            lambda: service_for(identity, wid).info(request.query_params.get("path", "")),
+            lambda: service_for(identity, wid, excluded=excluded).info(
+                request.query_params.get("path", "")
+            ),
             blocking=True,
         )
+        await host.execute_query(lambda: identity.check(registry()))
         return JSONResponse(
             {
                 "schema_version": 1,
@@ -76,12 +91,15 @@ def workspace_file_routes(host, parse):
         )
 
     async def content(request: Request):
-        identity = await resolve_identity(request)
+        identity, excluded = await resolve_identity(request)
         wid = request.path_params["workspace_id"]
         value = await host.execute_query(
-            lambda: service_for(identity, wid).content(request.query_params.get("path", "")),
+            lambda: service_for(identity, wid, excluded=excluded).content(
+                request.query_params.get("path", "")
+            ),
             blocking=True,
         )
+        await host.execute_query(lambda: identity.check(registry()))
         return JSONResponse(
             {
                 "schema_version": 1,
@@ -97,16 +115,17 @@ def workspace_file_routes(host, parse):
         被同源页面当作可直接执行的文档加载（GUI 只用它的字节建对象 URL）。
         """
 
-        identity = await resolve_identity(request)
+        identity, excluded = await resolve_identity(request)
         wid = request.path_params["workspace_id"]
         raw_path = request.query_params.get("path", "")
         disposition = (
             "attachment" if request.query_params.get("disposition") == "attachment" else "inline"
         )
         data, media_type = await host.execute_query(
-            lambda: service_for(identity, wid).download(raw_path),
+            lambda: service_for(identity, wid, excluded=excluded).download(raw_path),
             blocking=True,
         )
+        await host.execute_query(lambda: identity.check(registry()))
         filename = PurePosixPath(raw_path).name or "download"
         return Response(
             data,

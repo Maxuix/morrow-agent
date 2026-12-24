@@ -9,7 +9,7 @@ import {
   type NodeEditBuffer,
   type NodeServerValues,
 } from './PlanNodeInspector'
-import { DeleteImpactPreview, PlanReviewFooter } from './PlanReviewWorkspace'
+import { DeleteImpactPreview, PlanReviewFooter } from './DraftPlanReview'
 
 function source() {
   // a → b → d, a → c → d diamond with d as final delivery (same shape as the

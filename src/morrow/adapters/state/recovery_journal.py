@@ -102,17 +102,28 @@ class SqliteRecoveryJournal:
         )
         return tuple(_report_from_row(row) for row in rows)
 
-    def save_report(self, workspace_id: str, report: RecoveryReport) -> RecoveryReport:
+    def save_report(
+        self,
+        workspace_id: str,
+        report: RecoveryReport,
+        *,
+        expected_report: RecoveryReport | None = None,
+    ) -> RecoveryReport:
         if report.workspace_id != workspace_id:
             raise StorageError(
                 StorageErrorCode.UNAVAILABLE, "operational recovery report is outside the workspace"
             )
 
         def work() -> RecoveryReport:
-            if self.get_report(workspace_id, report.report_id) is None:
+            existing = self.get_report(workspace_id, report.report_id)
+            if existing is None:
                 raise StorageError(
                     StorageErrorCode.NOT_FOUND, "operational recovery report is missing"
                 )
+            if expected_report is not None and canonical_json_bytes(
+                existing.model_dump(mode="json")
+            ) != canonical_json_bytes(expected_report.model_dump(mode="json")):
+                raise StorageError(StorageErrorCode.UNAVAILABLE, "stale recovery report")
             payload = canonical_json_bytes(report.model_dump(mode="json"))
             self.backend.executor().execute(
                 """

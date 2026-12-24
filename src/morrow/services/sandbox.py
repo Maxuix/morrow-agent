@@ -219,8 +219,8 @@ class SandboxSnapshotService:
             set(session.baseline) | set(current), key=lambda value: (value.casefold(), value)
         )
         changes: list[SandboxChange] = []
-        truncated = len(paths) > MAX_PROMOTION_FILES * 4
-        for relative in paths[: MAX_PROMOTION_FILES * 4]:
+        truncated = False
+        for relative in paths:
             self._check_cancelled(cancel_event)
             before = session.baseline.get(relative)
             after = current.get(relative)
@@ -236,9 +236,12 @@ class SandboxSnapshotService:
                 operation = "created"
             else:
                 operation = "deleted"
+            if len(changes) >= MAX_PROMOTION_FILES * 4:
+                truncated = True
+                break
             changes.append(self._change(relative, operation, before, after))
-        changes, paired = self._pair_moves(changes)
-        truncated = truncated or paired > MAX_PROMOTION_FILES
+        changes, _ = self._pair_moves(changes)
+        truncated = truncated or len(changes) > MAX_PROMOTION_FILES
         return SandboxChangeSet(
             session.change_set_id,
             tuple(changes[:MAX_PROMOTION_FILES]),
@@ -341,6 +344,8 @@ class SandboxSnapshotService:
             if entry.name in _EXCLUDED_NAMES:
                 continue
             source_path = Path(entry.path)
+            if self.files.resolver.is_excluded(source_path):
+                continue
             destination_path = destination / entry.name
             try:
                 mode = entry.stat(follow_symlinks=False)
@@ -407,6 +412,8 @@ class SandboxSnapshotService:
         try:
             target = (source.parent / os.readlink(source)).resolve(strict=False)
             target.relative_to(self.files.resolver.root)
+            if self.files.resolver.is_excluded(target):
+                return
             link = os.readlink(source)
             destination.symlink_to(link)
         except (OSError, ValueError):
@@ -479,6 +486,8 @@ class SandboxSnapshotService:
             if entry.name in _EXCLUDED_NAMES:
                 continue
             path = Path(entry.path)
+            if self.files.resolver.is_excluded(path):
+                continue
             try:
                 mode = entry.stat(follow_symlinks=False)
             except OSError as exc:
@@ -530,7 +539,11 @@ class SandboxSnapshotService:
         diff_truncated = False
         content: str | None = None
         eligible = False
-        if is_text and (after_raw is not None or before_raw is not None):
+        if (
+            is_text
+            and (before is None or before_raw is not None)
+            and (after is None or after_raw is not None)
+        ):
             try:
                 before_text = (before_raw or b"").decode("utf-8")
                 after_text = (after_raw or b"").decode("utf-8")

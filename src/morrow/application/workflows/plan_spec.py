@@ -1,5 +1,6 @@
 """Deterministic PlanSpec lowering into the existing Compiler's source language."""
 
+from morrow.application.workflows.planning_features import task_access_ceiling
 from morrow.core.agent_presets import PRESET_ROLE_BY_ID
 from morrow.core.domain import canonical_json_bytes, sha256_digest
 from morrow.core.workflows.contracts import (
@@ -30,8 +31,11 @@ def selection_key(entry):
     return f"preset:{role}" if role else f"custom:{identity}"
 
 
-def normalize(spec, task, binding_id, entries, *, constraints=()):
+def normalize(
+    spec, task, binding_id, entries, *, constraints=(), saved_access_mode=None, scope_task=None
+):
     catalog = {selection_key(e): e for e in entries}
+    task_access = task_access_ceiling(scope_task or task, (*constraints, *task.constraints))
     nodes, edges, required, metadata = [], [], [], {}
     merged = tuple(dict.fromkeys((*task.constraints, *constraints, LEAF_CONSTRAINT)))
     # TaskContract.constraints is max_length=32 and each node then appends one
@@ -48,7 +52,11 @@ def normalize(spec, task, binding_id, entries, *, constraints=()):
         review = responsibility == "review"
         access = (
             "read"
-            if review or item.agent == "preset:explore"
+            if (
+                review
+                or item.agent == "preset:explore"
+                or "read" in {task_access, saved_access_mode}
+            )
             else entry.version.source.access_mode_ceiling
         )
         outputs = [OutputContract(slot="result")]
@@ -110,21 +118,10 @@ def pin_past(base, candidate, past_ids):
     past_ids = set(past_ids)
     past_nodes = tuple(node for node in base.nodes if node.node_id in past_ids)
     future_nodes = tuple(node for node in candidate.nodes if node.node_id not in past_ids)
-    seen, edges = set(), []
-    for edge in (*base.edges, *candidate.edges):
-        key = (edge.from_node_id, edge.to_node_id)
-        if key in seen:
-            continue
-        if edge.to_node_id in past_ids:
-            if edge.from_node_id in past_ids and any(
-                item.from_node_id == edge.from_node_id and item.to_node_id == edge.to_node_id
-                for item in base.edges
-            ):
-                seen.add(key)
-                edges.append(edge)
-            continue
-        seen.add(key)
-        edges.append(edge)
+    edges = (
+        *(edge for edge in base.edges if edge.to_node_id in past_ids),
+        *(edge for edge in candidate.edges if edge.to_node_id not in past_ids),
+    )
     required = tuple(item for item in candidate.required_outputs if item.node_id not in past_ids)
     if not required:
         required = tuple(item for item in base.required_outputs if item.node_id in past_ids)

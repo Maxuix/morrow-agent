@@ -7,15 +7,30 @@ from typing import Literal
 from pydantic import Field
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route, WebSocketRoute
+from starlette.websockets import WebSocketDisconnect
 
+from morrow.adapters.state.session_metadata import MAX_SESSION_PAGE_SIZE
+from morrow.application.checkpoints import project_session_lineage
+from morrow.application.interactions import InteractionControlCommand
 from morrow.core.activity import ACTIVITY_SCHEMA_VERSION
 from morrow.core.application import ApplicationError, ApplicationErrorCode
 from morrow.core.attachments import attachment_limits
+from morrow.core.domain import TaskRunStatus
 from morrow.core.execution_pause import TurnPauseSignal
 from morrow.core.interactions import InteractionRequest
 from morrow.core.recovery import RecoveryResolution
+from morrow.core.workflow_operations import (
+    WorkflowOperationDecision,
+    WorkflowPanelControl,
+    WorkflowPanelRunControl,
+)
+from morrow.core.workflows.runs import WorkflowStatus
 from morrow.server.commands import ServerCommands
 from morrow.server.protocol import SessionCreateRequest
+from morrow.server.workflow_protocol import workflow_protocol
+from morrow.server.workspaces import request_workspace
+
+from .projections import session_directory_wire, session_wire
 
 # Internal default for the Chat task-plan entry. These flags describe the
 # current server capability projection; durable planning state remains intact.
@@ -62,16 +77,70 @@ class ChatSessionCreateRequest(SessionCreateRequest):
     command_id: str
 
 
+def _directory_status(*, approval, active_agent, runs, supervisor, waiting, task_status):
+    if approval:
+        return "awaiting_approval"
+    if active_agent or any(
+        status in {WorkflowStatus.RUNNING, WorkflowStatus.DRAINING}
+        and supervisor is not None
+        and supervisor.is_driving(run_id)
+        for run_id, status in runs
+    ):
+        return "running"
+    if any(status == WorkflowStatus.BLOCKED for _, status in runs):
+        return "blocked"
+    if any(run_id in waiting for run_id, _ in runs):
+        return "waiting_for_provider"
+    if task_status is TaskRunStatus.READY_FOR_ACCEPTANCE:
+        return "awaiting_acceptance"
+    return "idle"
+
+
+def _require_workspace_scope(host, workspace_id: str):
+    registry = host.context.workspaces
+    if registry is not None:
+        registry.require_identity(workspace_id)
+    elif workspace_id != host.context.workspace_id:
+        raise ApplicationError(ApplicationErrorCode.CROSS_WORKSPACE, "Unknown workspace scope")
+    return registry
+
+
+def _read_directory_statuses(txn, workspace_id: str, sessions):
+    session_ids = {row.session_id for row in sessions}
+    task_ids = {row.current_task_run_id for row in sessions if row.current_task_run_id}
+    tasks = txn.task_runs_for_ids(workspace_id, task_ids)
+    roots = txn.workflows.active_for_roots(workspace_id, tasks.keys())
+    origins = txn.workflows.active_origin_statuses(workspace_id, session_ids)
+    approvals = txn.pending_approval_sessions(workspace_id, session_ids)
+    approvals.update(txn.workflows.origins_with_pending_approval(workspace_id, session_ids))
+    agents = txn.nonterminal_agent_sessions(workspace_id, session_ids)
+    return tasks, roots, origins, approvals, agents
+
+
+def _resolve_directory_status(row, *, current, tasks, roots, origins, approvals, agents) -> str:
+    drivers = getattr(current, "workflow_drivers", None) if current else None
+    waiting = drivers.waiting_for_provider if drivers else set()
+    supervisor = current.supervisor if current else None
+    sid = row.session_id
+    task = tasks.get(row.current_task_run_id)
+    runs = list(origins.get(sid, ()))
+    direct = roots.get(row.current_task_run_id)
+    if direct is not None:
+        runs.append(direct)
+    return _directory_status(
+        approval=sid in approvals,
+        active_agent=sid in agents,
+        runs=runs,
+        supervisor=supervisor,
+        waiting=waiting,
+        task_status=task.status if task else None,
+    )
+
+
 def chat_routes(host, _parse_body):
 
     def context(request):
-        workspace_id = request.path_params.get("workspace_id", host.context.workspace_id)
-        registry = host.context.workspaces
-        if registry is not None:
-            return registry.get(workspace_id)
-        if workspace_id != host.context.workspace_id:
-            raise ApplicationError(ApplicationErrorCode.CROSS_WORKSPACE, "Unknown workspace scope")
-        return host.context
+        return request_workspace(host, request)
 
     def scoped(request):
         return context(request).chat
@@ -87,55 +156,170 @@ def chat_routes(host, _parse_body):
             return JSONResponse(await host.execute_command(create))
 
         def query():
-            scoped(request)
+            workspace_id = request.path_params["workspace_id"]
+            registry = _require_workspace_scope(host, workspace_id)
+            journal = host.context.journal
             try:
                 limit = int(request.query_params.get("limit", "50"))
+                offset = int(request.query_params.get("cursor", "0"))
             except ValueError:
-                raise ApplicationError(ApplicationErrorCode.INVALID, "Invalid page limit") from None
-            if not 1 <= limit <= 100:
-                raise ApplicationError(ApplicationErrorCode.INVALID, "Invalid page limit")
-            if any(key in request.query_params for key in ("search", "archived")):
-                try:
-                    offset = int(request.query_params.get("cursor", "0"))
-                except ValueError:
-                    raise ApplicationError(
-                        ApplicationErrorCode.INVALID, "Invalid Session cursor"
-                    ) from None
-                c = context(request)
-                include_execution = request.query_params.get("include_execution", "false") == "true"
-                ids, cursor = c.journal.session_metadata.search(
-                    c.workspace_id,
-                    text=request.query_params.get("search", ""),
-                    archived=request.query_params.get("archived") == "true",
+                raise ApplicationError(
+                    ApplicationErrorCode.INVALID, "Invalid Session page"
+                ) from None
+            if not 1 <= limit <= MAX_SESSION_PAGE_SIZE or offset < 0:
+                raise ApplicationError(ApplicationErrorCode.INVALID, "Invalid Session page")
+            include_execution = request.query_params.get("include_execution", "false") == "true"
+            archived = request.query_params.get("archived") == "true"
+            search = (
+                request.query_params.get("search", "")
+                if "archived" in request.query_params
+                else request.query_params.get("search")
+            )
+            include_order_digest = (
+                request.query_params.get("include_order_digest", "false") == "true"
+            )
+            expected_order_digest = request.query_params.get("expected_order_digest")
+            want_order_digest = include_order_digest or expected_order_digest is not None
+
+            def read_facts(txn):
+                rows, cursor = txn.session_directory_page(
+                    workspace_id,
+                    search=search,
+                    archived=archived,
                     offset=offset,
                     limit=limit,
                     include_execution=include_execution,
                 )
-                page = {
-                    "sessions": [ServerCommands(c).get_session(sid)["session"] for sid in ids],
-                    "next_cursor": cursor,
-                }
-            else:
-                page = ServerCommands(context(request)).list_sessions(
-                    cursor=request.query_params.get("cursor"),
-                    limit=limit,
-                    include_execution=(
-                        request.query_params.get("include_execution", "false") == "true"
+                order_digest = None
+                if want_order_digest:
+                    order_digest = txn.session_directory_order_digest(
+                        workspace_id,
+                        search=search,
+                        archived=archived,
+                        include_execution=include_execution,
+                    )
+                    if expected_order_digest is not None and order_digest != expected_order_digest:
+                        raise ApplicationError(
+                            ApplicationErrorCode.STALE,
+                            "Session list updated; refresh from first window",
+                            details={"reason": "directory_order_changed"},
+                        )
+                tasks, roots, origins, approvals, agents = _read_directory_statuses(
+                    txn, workspace_id, tuple(row for row, _ in rows)
+                )
+                return rows, cursor, order_digest, tasks, roots, origins, approvals, agents
+
+            rows, cursor, order_digest, tasks, roots, origins, approvals, agents = (
+                journal.read_snapshot(read_facts)
+            )
+            current = host.context if registry is None else registry.contexts.get(workspace_id)
+            result = [
+                session_directory_wire(
+                    row,
+                    journal.session_metadata.decode(metadata),
+                    _resolve_directory_status(
+                        row,
+                        current=current,
+                        tasks=tasks,
+                        roots=roots,
+                        origins=origins,
+                        approvals=approvals,
+                        agents=agents,
                     ),
                 )
-            for item in page["sessions"]:
-                item["metadata"] = context(request).api.get_session_metadata(item["session_id"])
-            return page
+                for row, metadata in rows
+            ]
+            payload: dict[str, object] = {"sessions": result, "next_cursor": cursor}
+            if want_order_digest:
+                payload["order_digest"] = order_digest
+            return payload
+
+        return JSONResponse(await host.execute_query(query))
+
+    async def locate_session(request):
+        def query():
+            workspace_id = request.path_params["workspace_id"]
+            session_id = request.path_params["session_id"]
+            registry = _require_workspace_scope(host, workspace_id)
+            search = request.query_params.get("search", "")
+            archived = request.query_params.get("archived", "false") == "true"
+            include_execution = request.query_params.get("include_execution", "false") == "true"
+            try:
+                window_size = int(request.query_params.get("window_size", "1000"))
+            except ValueError:
+                raise ApplicationError(
+                    ApplicationErrorCode.INVALID, "Invalid Session locate query"
+                ) from None
+            if not 1 <= window_size <= MAX_SESSION_PAGE_SIZE or len(search) > 120:
+                raise ApplicationError(ApplicationErrorCode.INVALID, "Invalid Session locate query")
+            journal = host.context.journal
+
+            def read_facts(txn):
+                located = txn.locate_session_in_directory(
+                    workspace_id,
+                    session_id,
+                    search=search,
+                    archived=archived,
+                    include_execution=include_execution,
+                    window_size=window_size,
+                )
+                tasks, roots, origins, approvals, agents = _read_directory_statuses(
+                    txn, workspace_id, (located["session"],)
+                )
+                return located, tasks, roots, origins, approvals, agents
+
+            located, tasks, roots, origins, approvals, agents = journal.read_snapshot(read_facts)
+            row = located["session"]
+            current = host.context if registry is None else registry.contexts.get(workspace_id)
+            status = _resolve_directory_status(
+                row,
+                current=current,
+                tasks=tasks,
+                roots=roots,
+                origins=origins,
+                approvals=approvals,
+                agents=agents,
+            )
+            return {
+                "found": True,
+                "matches_filter": located["matches_filter"],
+                "conflicting_filters": located["conflicting_filters"],
+                "index": located["index"],
+                "window_offset": located["window_offset"],
+                "window_index": located["window_index"],
+                "order_digest": located["order_digest"],
+                "session": session_directory_wire(row, located["metadata"], status),
+            }
 
         return JSONResponse(await host.execute_query(query))
 
     async def session(request):
         def query():
-            manager = scoped(request)
+            c = context(request)
+            manager = c.chat
             session_id = request.path_params["session_id"]
-            result = ServerCommands(context(request)).get_session(session_id)
-            result["driving"] = session_id in manager.drivers
-            result["session"]["metadata"] = manager.api.get_session_metadata(session_id)
+
+            def read(txn):
+                row = txn.get_session(c.workspace_id, session_id)
+                if row is None:
+                    raise ApplicationError(ApplicationErrorCode.NOT_FOUND, "session is missing")
+                metadata = txn.session_metadata.get(c.workspace_id, session_id)
+                lineage = (
+                    project_session_lineage(txn, c.workspace_id, row)
+                    if row.parent_session_id is not None
+                    else None
+                )
+                return row, metadata, lineage
+
+            row, metadata, lineage = c.journal.read_snapshot(read)
+            session_payload = session_wire(row)
+            session_payload["metadata"] = metadata
+            result = {
+                "session": session_payload,
+                "driving": session_id in manager.drivers,
+            }
+            if lineage is not None:
+                result["lineage"] = lineage
             return result
 
         return JSONResponse(await host.execute_query(query))
@@ -143,10 +327,44 @@ def chat_routes(host, _parse_body):
     async def interactions(request):
         sid = request.path_params["session_id"]
         if request.method == "POST":
-            body = await _parse_body(request, InteractionRequest)
-            value = await host.execute_command(
-                lambda: scoped(request).interactions.submit(sid, body)
-            )
+            try:
+                body = await _parse_body(request, InteractionRequest)
+            except ApplicationError:
+                request.state.admission_rejected = True
+                raise
+
+            if body.attachments:
+
+                async def verify():
+                    chat = scoped(request)
+                    if (
+                        chat.interactions.records.get(
+                            chat.workspace_id, sid, body.client_message_id
+                        )
+                        is None
+                    ):
+                        await chat.attachments.verify_parts(sid, body.attachments)
+
+                try:
+                    await host.execute_preparation(verify)
+                except ApplicationError:
+                    request.state.admission_rejected = True
+                    raise
+
+            def submit():
+                interactions = scoped(request).interactions
+                try:
+                    return interactions.submit(sid, body)
+                except ApplicationError:
+                    request.state.admission_rejected = (
+                        interactions.records.get(
+                            interactions.workspace_id, sid, body.client_message_id
+                        )
+                        is None
+                    )
+                    raise
+
+            value = await host.execute_command(submit)
             return JSONResponse({"receipt": value}, status_code=202)
         value = await host.execute_query(
             lambda: scoped(request).interactions.receipt(
@@ -154,6 +372,77 @@ def chat_routes(host, _parse_body):
             )
         )
         return JSONResponse({"receipt": value})
+
+    async def discard_interaction(request):
+        receipt = await host.execute_command(
+            lambda: scoped(request).interactions.discard_unadmitted(
+                request.path_params["session_id"], request.path_params["client_message_id"]
+            )
+        )
+        return JSONResponse({"receipt": receipt})
+
+    async def workflow_operations(request):
+        sid = request.path_params["session_id"]
+        operation_id = request.path_params.get("command_id")
+        include_run = request.query_params.get("include_run") == "1"
+        if request.method == "POST":
+            decision = await _parse_body(
+                request, WorkflowOperationDecision if operation_id else WorkflowPanelControl
+            )
+
+            def apply():
+                service = scoped(request).workflow_operations
+                workspaces = context(request).workspaces
+                if workspaces is not None:
+                    workspaces.check_admission()
+                if operation_id is not None:
+                    return {
+                        "operation": service.preview(
+                            service.decide(sid, operation_id, decision), include_run=include_run
+                        )
+                    }
+                control = decision.root
+                if isinstance(control, WorkflowPanelRunControl) and control.command_id is not None:
+                    outcome = ServerCommands(context(request)).workflow_panel_control(sid, control)
+                    service.context.chat.streams.changed(sid)
+                    return outcome.wire()
+                return {
+                    "operation": service.preview(
+                        service.apply_panel_control(sid, control), include_run=include_run
+                    )
+                }
+
+            return JSONResponse(await host.execute_command(apply))
+
+        def query():
+            service = scoped(request).workflow_operations
+            if operation_id is not None:
+                return {
+                    "operation": service.preview(
+                        service.get(sid, operation_id),
+                        include_run=include_run,
+                        verify_admission=True,
+                    )
+                }
+            identities = request.query_params.getlist("operation_id")
+            if identities:
+                if len(identities) > 20 or any(len(key) > 128 for key in identities):
+                    raise ApplicationError(
+                        ApplicationErrorCode.INVALID, "Invalid workflow operation IDs"
+                    )
+                return {
+                    "operations": [
+                        service.preview(service.get(sid, key), include_run=True)
+                        for key in dict.fromkeys(identities)
+                    ]
+                }
+            items, cursor = service.page(sid, before=request.query_params.get("before"))
+            return {
+                "operations": [service.preview(item, include_run=True) for item in items],
+                "next_cursor": cursor,
+            }
+
+        return JSONResponse(await host.execute_query(query))
 
     async def queue(request):
         value = await host.execute_query(
@@ -175,7 +464,16 @@ def chat_routes(host, _parse_body):
                 result = (
                     service.withdraw(sid, key, body.expected_revision)
                     if is_withdraw
-                    else service.control(sid, body)
+                    else service.control(
+                        sid,
+                        InteractionControlCommand(
+                            command_id=body.command_id,
+                            action=body.action,
+                            expected_revision=body.expected_revision,
+                            target_agent_run_id=body.target_agent_run_id,
+                            withdraw_pending=body.withdraw_pending,
+                        ),
+                    )
                 )
                 return result, sid
 
@@ -211,6 +509,12 @@ def chat_routes(host, _parse_body):
 
         def command():
             chat = scoped(request)
+            chat.require_session(sid)
+            existing = context(request).journal.get_application_command_receipt(
+                chat.workspace_id, body.command_id
+            )
+            if existing is None and not chat.interactions.active_run(sid):
+                raise ApplicationError(ApplicationErrorCode.CONFLICT, "当前没有可暂停的聊天运行")
             point = chat.pause_service.accept_chat_pause(sid, command_id=body.command_id)
             # The acceptance has committed inside this command; the wake signal
             # must reach any in-flight model wait only after that is true.
@@ -306,7 +610,9 @@ def chat_routes(host, _parse_body):
                     manager.api.artifacts, manager.api.journal, clock=manager.api.journal.now
                 )
                 try:
-                    reference, capture = visuals.read_preview(artifact_id, session_id=sid)
+                    reference, capture = await visuals.read_preview_async(
+                        artifact_id, session_id=sid
+                    )
                 except ComputerUseContractError:
                     raise ApplicationError(
                         ApplicationErrorCode.NOT_FOUND,
@@ -329,13 +635,16 @@ def chat_routes(host, _parse_body):
                     "height": reference.height,
                     "byte_size": reference.byte_size,
                 }
-            if artifact is None or artifact.session_id != sid:
+            artifact = await manager.api.artifacts.for_session(sid, artifact_id)
+            if artifact is None:
                 raise ApplicationError(
                     ApplicationErrorCode.NOT_FOUND, "Artifact is outside this Session"
                 )
             try:
                 content = (
-                    await manager.api.artifacts.read_async(artifact_id, max_bytes=65536)
+                    await manager.api.artifacts.read_async(
+                        artifact_id, max_bytes=65536, mark_integrity=False
+                    )
                 ).content
             except ArtifactError:
                 raise ApplicationError(
@@ -353,7 +662,12 @@ def chat_routes(host, _parse_body):
                 "byte_size": artifact.byte_size,
             }
 
-        value = await host.execute_preparation(query)
+        async def checked_query():
+            value = await query()
+            context(request)
+            return value
+
+        value = await host.execute_preparation(checked_query)
         if isinstance(value, Response):
             return value
         return JSONResponse(value)
@@ -397,6 +711,8 @@ def chat_routes(host, _parse_body):
             await host.execute_query(lambda: scoped(websocket).require_session(sid))
             await websocket.accept()
             message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                return
             raw = message.get("text", "")
             if len(raw.encode()) > 8192:
                 await websocket.close(4400)
@@ -432,6 +748,8 @@ def chat_routes(host, _parse_body):
             token, hints = await host.execute_query(
                 lambda: scoped(websocket).streams.subscribe(sid, loop)
             )
+            deadline = loop.time() + 30
+            needs_confirmation = True
             while True:
                 if activity_mode:
                     frames = await host.execute_query(
@@ -450,16 +768,36 @@ def chat_routes(host, _parse_body):
                         return
                     after = frame["sequence"]
                 if frames:
+                    deadline = loop.time() + 30
+                    # Activity frames already confirm the subscription.
+                    if activity_mode:
+                        needs_confirmation = False
                     continue
+                if needs_confirmation:
+                    confirmation = {
+                        "type": "heartbeat" if activity_mode else "hello",
+                        "stream_epoch": epoch,
+                        "sequence": after,
+                    }
+                    if not activity_mode:
+                        confirmation.update(
+                            workspace_id=websocket.path_params["workspace_id"], session_id=sid
+                        )
+                    await websocket.send_json(confirmation)
+                    needs_confirmation = False
+                    deadline = loop.time() + 30
                 receiver = asyncio.create_task(websocket.receive())
                 notification = asyncio.create_task(hints.get())
                 try:
                     done, _ = await asyncio.wait(
-                        {receiver, notification}, timeout=30, return_when=asyncio.FIRST_COMPLETED
+                        {receiver, notification},
+                        timeout=max(0, deadline - loop.time()),
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
                     if receiver in done:
                         return
-                    if not done:
+                    if not done or loop.time() >= deadline:
+                        deadline = loop.time() + 30
                         await websocket.send_json(
                             {"type": "heartbeat", "stream_epoch": epoch, "sequence": after}
                         )
@@ -468,6 +806,9 @@ def chat_routes(host, _parse_body):
                         if not task.done():
                             task.cancel()
                     await asyncio.gather(receiver, notification, return_exceptions=True)
+        except WebSocketDisconnect:
+            # A tab may close while a confirmation or replay frame is in flight.
+            return
         except (ApplicationError, ValueError, TypeError):
             await websocket.close(4400)
         finally:
@@ -505,7 +846,9 @@ def chat_routes(host, _parse_body):
         )
 
         def query():
-            config = context(request).application.global_store.load().value
+            chat = context(request).chat
+            settings, _ = chat.settings.resolve(None)
+            protocol = workflow_protocol(chat.workflow_tools_mode())
             return {
                 "protocol_version": 1,
                 "interaction_protocol_version": 1,
@@ -526,17 +869,15 @@ def chat_routes(host, _parse_body):
                     "attachments": {"available": True},
                     "generation_settings": {"available": True},
                     "explicit_workflow": {"available": True},
+                    "workflow_ordinary_send": {"available": protocol.task_planning},
+                    "workflow_chat_routing": {"available": protocol.chat_routing},
                     "recovery_status": {"available": True},
                     "agent_presets": {"available": True},
                     "agent_quick_save": {"available": True},
                 },
-                "execution_ready": bool(config and config.active_model),
+                "execution_ready": settings.model is not None,
                 "effective_settings": {
-                    "model": (
-                        f"{config.active_model.provider_id}/{config.active_model.model_id}"
-                        if config and config.active_model
-                        else None
-                    ),
+                    "model": str(settings.model) if settings.model is not None else None,
                     "permission": " / ".join(
                         value.value
                         for value in (
@@ -624,25 +965,12 @@ def chat_routes(host, _parse_body):
             for node in c.journal.workflows.list_nodes(c.workspace_id, run_id):
                 if node.conversation_session_id:
                     owned_sessions.add(node.conversation_session_id)
-            if sid not in owned_sessions:
+            if sid not in owned_sessions and sid != run.origin_session_id:
                 raise ApplicationError(
                     ApplicationErrorCode.NOT_FOUND, "Workflow run is outside this Session"
                 )
 
-            if body.report_id is not None:
-                report = c.api.get_recovery(body.report_id)
-            else:
-                report = next(
-                    (
-                        candidate
-                        for candidate in (
-                            c.journal.get_open_report(c.workspace_id, session_id)
-                            for session_id in owned_sessions
-                        )
-                        if candidate is not None
-                    ),
-                    None,
-                )
+            report = c.api.get_recovery(body.report_id)
             if report is None or report.session_id not in owned_sessions:
                 raise ApplicationError(
                     ApplicationErrorCode.NOT_FOUND, "Recovery report is outside this Workflow"
@@ -657,10 +985,27 @@ def chat_routes(host, _parse_body):
                 body.command_id,
             )
             if prepared[2] is not None:
-                replay = c.api.get_recovery(prepared[2].result_id or "")
+                replay_receipt = prepared[2]
+                if replay_receipt.session_id not in owned_sessions:
+                    raise ApplicationError(
+                        ApplicationErrorCode.NOT_FOUND, "Recovery report is outside this Workflow"
+                    )
+                if (
+                    replay_receipt.operation != "recovery_resolve"
+                    or replay_receipt.result_id != report.report_id
+                ):
+                    raise ApplicationError(
+                        ApplicationErrorCode.CONFLICT,
+                        "command ID was reused with a different request",
+                    )
+                replay = c.api.get_recovery(replay_receipt.result_id or "")
                 if replay is None:
                     raise ApplicationError(
                         ApplicationErrorCode.NEEDS_RECOVERY, "recovery result is missing"
+                    )
+                if replay.session_id not in owned_sessions:
+                    raise ApplicationError(
+                        ApplicationErrorCode.NOT_FOUND, "Recovery report is outside this Workflow"
                     )
                 return {
                     "report": replay.model_dump(mode="json"),
@@ -694,16 +1039,15 @@ def chat_routes(host, _parse_body):
                 )
             manager.interactions.records.pause(report.session_id)
             manager.streams.changed(report.session_id)
+            if run.origin_session_id and run.origin_session_id != report.session_id:
+                manager.streams.changed(run.origin_session_id)
             driving = False
             if (
                 resolution is RecoveryResolution.RESUME
                 and result.receipt.disposition.value != "replay"
                 and not run.status.terminal
             ):
-                driving = c.supervisor.ensure_driver(
-                    run_id,
-                    lambda: c.runtime.scheduler.recover(run_id, cancelled_is_user=False),
-                )
+                driving = c.workflow_drivers.recover(run_id)
             return {
                 "report": result.value.model_dump(mode="json"),
                 "disposition": result.receipt.disposition.value,
@@ -739,7 +1083,7 @@ def chat_routes(host, _parse_body):
             result = {}
 
             async def compact():
-                products = manager.runtime(sid)
+                products = await manager.runtime_async(sid)
                 dispatched = await products.orchestrator.dispatch(
                     "/compact" + (" " + body.instructions if body.instructions else "")
                 )
@@ -794,6 +1138,7 @@ def chat_routes(host, _parse_body):
         Route("/v1/capabilities", capabilities),
         Route("/v1/workspaces/{workspace_id}/capabilities", capabilities),
         Route(root, sessions, methods=["GET", "POST"]),
+        Route(root + "/{session_id}/locate", locate_session, methods=["GET"]),
         Route(root + "/{session_id}", session),
         Route(root + "/{session_id}/commands", commands, methods=["POST"]),
         Route(root + "/{session_id}/recovery/status", recovery_status),
@@ -811,6 +1156,16 @@ def chat_routes(host, _parse_body):
         Route(root + "/{session_id}/activity-content/{activity_id}", activity_content),
         Route(root + "/{session_id}/content/{record_id}", content),
         Route(root + "/{session_id}/queue", queue),
+        Route(
+            root + "/{session_id}/workflow-operations",
+            workflow_operations,
+            methods=["GET", "POST"],
+        ),
+        Route(
+            root + "/{session_id}/workflow-operations/{command_id}",
+            workflow_operations,
+            methods=["GET", "POST"],
+        ),
         Route(root + "/{session_id}/control", mutation, methods=["POST"]),
         Route(root + "/{session_id}/pause", pause_turn, methods=["POST"]),
         Route(
@@ -820,6 +1175,11 @@ def chat_routes(host, _parse_body):
         ),
         Route(root + "/{session_id}/interactions", interactions, methods=["POST"]),
         Route(root + "/{session_id}/interactions/{client_message_id}", interactions),
+        Route(
+            root + "/{session_id}/interactions/{client_message_id}/discard",
+            discard_interaction,
+            methods=["POST"],
+        ),
     ]
 
 
@@ -857,7 +1217,7 @@ class ChatRecoveryRequest(ChatSessionCreateRequest):
 
 class WorkflowRecoveryRequest(ChatSessionCreateRequest):
     session_id: None = None
-    report_id: str | None = Field(default=None, max_length=128)
+    report_id: str = Field(min_length=1, max_length=128)
     resolution: Literal["acknowledge", "abort", "quarantine", "resume"]
     item_id: str | None = Field(default=None, max_length=128)
 

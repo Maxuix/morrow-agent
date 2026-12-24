@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
+from morrow.core.command_observation import ObservationPaths, validate_observation_paths
 from morrow.core.models import ProtocolModel
 from morrow.core.runtime_policy import (
     COMMAND_DURATION_MAX_MS,
@@ -227,6 +228,8 @@ class CommandRequest(LocalToolModel):
         max_length=16 * 1024,
         description="单一 shell 字符串。必须与 argv 二选一；不要用来安装依赖或访问网络。",
     )
+    observe_paths: ObservationPaths = ()
+    _observe_paths = field_validator("observe_paths")(validate_observation_paths)
     cwd: str = "."
     timeout_seconds: float = Field(
         default=FOREGROUND_COMMAND_DEFAULT_SECONDS,

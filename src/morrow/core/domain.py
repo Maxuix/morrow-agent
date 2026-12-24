@@ -15,7 +15,12 @@ from typing import Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from morrow.core.agent_runs import AgentDefinitionRef, ProviderRuntimeSnapshot, WorkflowAgentRunRef
+from morrow.core.agent_runs import (
+    AgentDefinitionRef,
+    MainChatWorkflowToolsetVersion,
+    ProviderRuntimeSnapshot,
+    WorkflowAgentRunRef,
+)
 from morrow.core.models import (
     SECRET_NEEDLES,
     SECRET_TOKEN_PATTERN,
@@ -215,10 +220,6 @@ class TaskOutcomeEvidenceRef(ProtocolModel):
         if self.role in reserved and self.kind != reserved[self.role]:
             raise ValueError("Workflow evidence role has the wrong reference kind")
         return self
-
-    @property
-    def id(self) -> str:
-        return self.reference_id
 
 
 class ArtifactReference(ProtocolModel):
@@ -446,6 +447,11 @@ def sha256_digest(value: str | bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def derived_command_id(parent_command_id: str, scope: str) -> str:
+    digest = sha256_digest(canonical_json_bytes([scope, parent_command_id]))
+    return f"cmd_{scope}_{digest[:24]}"
+
+
 def require_payload_budget(payload: bytes, maximum: int, *, label: str) -> bytes:
     if len(payload) > maximum:
         raise ValueError(f"{label} exceeds the durable payload budget")
@@ -639,6 +645,7 @@ class AgentRunSnapshot(ProtocolModel):
     source_revisions: tuple[SourceRevisionRef, ...] = ()
     run_policy_digest: str
     tool_schema_digest: str
+    main_chat_toolset_version: MainChatWorkflowToolsetVersion | None = None
     permission_profile_digest: str
     runtime_instance_id: str
     # Reference-only MCP evidence; full launch/tool rows stay in dedicated tables.
@@ -1137,6 +1144,16 @@ class DurableConversationRecord(ProtocolModel):
             label="conversation record",
         )
         return self
+
+
+class ContextRunSummary(ProtocolModel):
+    """Selector fields only. Frozen snapshots are read for the selected run."""
+
+    agent_run_id: str
+    session_id: str
+    created_at: datetime
+    title: str | None
+    workflow_ref: WorkflowAgentRunRef | None = None
 
 
 class DurableAgentRun(ProtocolModel):

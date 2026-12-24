@@ -1,11 +1,19 @@
-import { describe, expect, it } from 'vitest'
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import type { ApiClient } from '../api/client'
+import { TaskPlanStore } from '../state/taskPlan'
+import type { SyncStore } from '../state/sync'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type {
   SessionOwnershipWire,
   TaskPlanCandidateWire,
+  TaskPlanViewWire,
   TaskPlanFrozenPlanWire,
 } from '../api/types'
-import { ExecutionOwnershipCard, PlanAdjustmentCard } from './TaskPlanPanel'
+import { ExecutionOwnershipCard, PlanAdjustmentCard, PlanningUsageDetails, TaskPlanPanel } from './TaskPlanPanel'
+
+afterEach(cleanup)
 
 const candidate: TaskPlanCandidateWire = {
   parent_run_id: 'wrun_1',
@@ -132,4 +140,92 @@ describe('execution ownership card', () => {
     expect(html).toContain('归属提示')
     expect(html).toContain('冻结的计划草稿已不可读')
   })
+})
+
+describe('planning usage', () => {
+  const usage = {
+    attempts: 2,
+    total_tokens: 20,
+    availability: 'available' as const,
+  }
+
+  it('shows independently reported cost coverage and currency groups', () => {
+    const html = renderToStaticMarkup(<PlanningUsageDetails usage={{
+      ...usage,
+      reported_cost: {
+        schema_version: 1, availability: 'partial', observed_requests: 1, expected_requests: 2,
+        amounts: [{ currency: 'USD', source: 'provider', amount_minor: 3, observed_requests: 1 }],
+      },
+    }} />)
+    expect(html).toContain('20 tokens')
+    expect(html).toContain('已知费用下界')
+    expect(html).toContain('1/2')
+    expect(html).toContain('USD 3 最小货币单位')
+    expect(html).not.toContain('服务商报告费用')
+  })
+
+  it('shows complete mixed currency evidence even when token usage is unavailable', () => {
+    const html = renderToStaticMarkup(<PlanningUsageDetails usage={{
+      ...usage, availability: 'unavailable', total_tokens: null,
+      reported_cost: {
+        schema_version: 1, availability: 'complete', observed_requests: 2, expected_requests: 2,
+        amounts: [
+          { currency: 'EUR', source: 'provider', amount_minor: 8, observed_requests: 1 },
+          { currency: 'USD', source: 'provider', amount_minor: 3, observed_requests: 1 },
+        ],
+      },
+    }} />)
+    expect(html).toContain('用量不可用')
+    expect(html).toContain('服务商报告费用')
+    expect(html).toContain('EUR 8 最小货币单位')
+    expect(html).toContain('USD 3 最小货币单位')
+  })
+
+  it('requires reported cost coverage', () => {
+    const html = renderToStaticMarkup(<PlanningUsageDetails usage={usage} />)
+    expect(html).toContain('费用不可用')
+  })
+})
+
+it('lists multiple candidates and only reads the selected draft', async () => {
+  const view: TaskPlanViewWire = {
+    binding: null, draft: null, version: null, operations: [], run: null, candidate: null,
+    draft_options: [
+      { binding_id: 'plan_1', draft_id: 'draft_1', mode: 'initial', parent_run_id: null },
+      { binding_id: 'plan_2', draft_id: 'draft_2', mode: 'repair', parent_run_id: 'run_2' },
+    ],
+    execution: {
+      allowed: false, blockers: ['select_plan'], digest: null, draft_id: null,
+      draft_version: null, frozen_selections: [],
+    },
+    control: {
+      state: 'none', allowed_intents: [], hint: '', resume_available: false,
+      cancel_available: false, start_available: false, repair_available: false, allowed_actions: [],
+      target: {
+        workflow_run_id: null, run_status: null, run_row_version: null, pause_requested: false,
+        planning_operation_id: null, binding_id: null, binding_mode: null, draft_id: null,
+        draft_version: null, execution_digest: null,
+      },
+    },
+    allowed_actions: [], ownership: null, plan: null,
+  }
+  const detail = vi.fn(async () => ({
+    draft: { draft: { row_version: 3, source: frozenPlan.source } },
+    version: null,
+  }))
+  const client = {
+    taskPlanView: async () => view,
+    taskPlanDraftDetail: detail,
+  } as unknown as ApiClient
+  const store = new TaskPlanStore(client, 'ws_test', 'ses_test')
+  await store.refresh()
+  render(<TaskPlanPanel store={store} client={client} syncStore={{} as SyncStore}
+    connection="live" showRun={false} onPreferRun={() => {}} />)
+
+  expect(screen.getByText('选择要查看的计划')).toBeTruthy()
+  expect(screen.queryByText('未生成计划')).toBeNull()
+  expect(detail).not.toHaveBeenCalled()
+  fireEvent.change(screen.getByLabelText('计划候选'), { target: { value: 'plan_2' } })
+  expect(await screen.findByText('计算器交付 · v3')).toBeTruthy()
+  expect(detail).toHaveBeenCalledExactlyOnceWith('ws_test', 'ses_test', 'draft_2')
 })

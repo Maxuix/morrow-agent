@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -48,6 +49,8 @@ from morrow.core.workflows.contracts import (
     node_output_artifact_id,
     workflow_payload_excerpt,
 )
+
+logger = logging.getLogger(__name__)
 
 _REDACTED_SECRET_ASSIGNMENT = re.compile(
     r"(?i)\b(?:api[_-]?key|authorization|credential|password|passwd|secret|token)\b"
@@ -122,25 +125,190 @@ class ArtifactService:
         )
 
     def publish_workspace_snapshot(self, content: bytes, *, session_id: str, task_run_id: str):
+        return self.publish_workspace_snapshots(
+            (content,), session_id=session_id, task_run_id=task_run_id
+        )[0]
+
+    def publish_workspace_snapshots(
+        self, contents, *, session_id: str, task_run_id: str, commit=None
+    ):
         from morrow.core.workspace_changes import MAX_SNAPSHOT_BYTES, WORKSPACE_SNAPSHOT_BYTES
 
-        if len(content) > MAX_SNAPSHOT_BYTES:
+        if not 1 <= len(contents) <= 2 or any(
+            len(content) > MAX_SNAPSHOT_BYTES for content in contents
+        ):
             raise ArtifactBudgetError("snapshot file budget exceeded")
-        used = sum(
-            a.byte_size
-            for a in self.journal.list_artifacts(self.workspace_id)
-            if a.kind is ArtifactKind.WORKSPACE_SNAPSHOT
-        )
-        if used + len(content) > WORKSPACE_SNAPSHOT_BYTES:
+        required = sum(map(len, contents))
+        used = self.journal.workspace_snapshot_bytes(self.workspace_id)
+        task_used = self.journal.artifact_bytes_for_task(self.workspace_id, task_run_id)
+        if (
+            used + required > WORKSPACE_SNAPSHOT_BYTES
+            or task_used + required > TASK_ARTIFACT_MAX_BYTES
+        ):
+            self.expire_workspace_snapshots()
+            used = self.journal.workspace_snapshot_bytes(self.workspace_id)
+            task_used = self.journal.artifact_bytes_for_task(self.workspace_id, task_run_id)
+        if (
+            used + required > WORKSPACE_SNAPSHOT_BYTES
+            or task_used + required > TASK_ARTIFACT_MAX_BYTES
+        ):
             raise ArtifactBudgetError("workspace snapshot budget exceeded")
-        return self._publish_bytes(
-            content,
-            kind=ArtifactKind.WORKSPACE_SNAPSHOT,
-            session_id=session_id,
-            task_run_id=task_run_id,
-            excerpt="Internal file snapshot",
-            text_safety_profile=TextSafetyProfile.WORKFLOW_VALUE_SENSITIVE,
+
+        def publish(artifact_ids):
+            captures = tuple(
+                self._publish_bytes(
+                    content,
+                    kind=ArtifactKind.WORKSPACE_SNAPSHOT,
+                    session_id=session_id,
+                    task_run_id=task_run_id,
+                    excerpt="Internal file snapshot",
+                    text_safety_profile=TextSafetyProfile.WORKFLOW_VALUE_SENSITIVE,
+                    artifact_id=artifact_id,
+                )
+                for content, artifact_id in zip(contents, artifact_ids, strict=True)
+            )
+            return commit(captures) if commit is not None else captures
+
+        if commit is None:
+            return publish((None,) * len(contents))
+
+        # Reserve, publish, and bind all snapshots under one non-replayable
+        # transaction. Unregistered bytes after a sudden exit are doctor orphans.
+        artifact_ids = tuple(self.id_source.new_id(ARTIFACT_ID_PREFIX) for _ in contents)
+        try:
+            return self.journal.transact_once(lambda _: publish(artifact_ids))
+        except Exception:
+            # A commit acknowledgement can fail after the database committed.
+            # Preserve any payload whose metadata is present.
+            self._discard_unregistered_payloads(artifact_ids)
+            raise
+
+    def transact_workflow_publication(self, artifact_ids, work):
+        """Commit one set of Workflow facts and their deterministic Artifacts."""
+        identities = tuple(dict.fromkeys(artifact_ids))
+
+        def discard_orphans(_):
+            # A crash can leave bytes without metadata. Hold the writer lock so a
+            # second publisher cannot reserve the same ID during cleanup.
+            self._discard_unregistered_payloads(
+                artifact_id
+                for artifact_id in identities
+                if self.filesystem.has_managed_payload(artifact_id)
+            )
+
+        def publish(txn):
+            discard_orphans(txn)
+            return work(txn)
+
+        try:
+            return self.journal.transact_once(publish)
+        except Exception:
+            # Preserve registered bytes if the commit succeeded but its response failed.
+            try:
+                self.journal.transact_once(discard_orphans)
+            except (ArtifactError, StorageError):
+                logger.warning("Artifact rollback cleanup incomplete")
+            raise
+
+    def _discard_unregistered_payloads(self, artifact_ids):
+        from morrow.application.cleanup_fs import TrustedArtifactLayout, UnsafeArtifactLayout
+
+        try:
+            absent = {
+                artifact_id
+                for artifact_id in artifact_ids
+                if not self.journal.artifact_is_registered(artifact_id)
+            }
+            if not absent:
+                return
+            with TrustedArtifactLayout.open(self.filesystem) as layout:
+                for candidate in layout.scan((), frozenset()):
+                    if candidate.artifact_id not in absent:
+                        continue
+                    attempt = layout.quarantine(candidate, on_moved=lambda _: None)
+                    if attempt.status == "quarantined" and attempt.quarantine is not None:
+                        if not layout.discard_retired_payload(attempt.quarantine):
+                            layout.restore_quarantine(attempt.quarantine)
+        except (UnsafeArtifactLayout, StorageError, OSError):
+            # The stream of orphan candidates remains available to doctor.
+            logger.warning("Artifact rollback cleanup incomplete")
+
+    def expire_workspace_snapshots(self):
+        """Retire expired standard snapshots; preserve all metadata and live guarantees."""
+
+        def retire(txn):
+            retired = []
+            for metadata in txn.expired_workspace_snapshots(self.workspace_id, self.clock()):
+                if not txn.workspace_snapshot_can_expire(
+                    self.workspace_id, metadata.artifact_id, self.clock()
+                ):
+                    continue
+                if metadata.state is not ArtifactState.EXPIRED:
+                    metadata = txn.save_artifact(
+                        self.workspace_id,
+                        metadata.model_copy(
+                            update={
+                                "state": ArtifactState.EXPIRED,
+                                "row_version": metadata.row_version + 1,
+                                "updated_at": self.clock(),
+                            }
+                        ),
+                        expected_row_version=metadata.row_version,
+                    )
+                retired.append(metadata.artifact_id)
+            # Disk retirement is never performed before the metadata commits.
+            # A transaction rollback leaves the original bytes untouched.
+            txn.after_commit(lambda: self._discard_expired_snapshots(frozenset(retired)))
+            return tuple(retired)
+
+        return self.journal.transact(retire)
+
+    def _discard_expired_snapshots(self, retired):
+        if not retired:
+            return
+        from morrow.application.cleanup_fs import (
+            FINAL_PARENT,
+            TrustedArtifactLayout,
+            UnsafeArtifactLayout,
         )
+
+        try:
+            with TrustedArtifactLayout.open(self.filesystem) as layout:
+                originals = {
+                    candidate.artifact_id: candidate
+                    for candidate in layout.scan((), frozenset())
+                    if candidate.parent == FINAL_PARENT and candidate.artifact_id in retired
+                }
+                for artifact_id in sorted(retired):
+                    metadata = self.get(artifact_id)
+                    if (
+                        metadata is None
+                        or metadata.state is not ArtifactState.EXPIRED
+                        or metadata.retention is ArtifactRetention.PINNED
+                        or not self.journal.workspace_snapshot_can_expire(
+                            self.workspace_id, artifact_id, self.clock()
+                        )
+                    ):
+                        continue
+                    try:
+                        discarded = layout.retry_retired_payload(metadata)
+                        if discarded and (candidate := originals.get(artifact_id)) is not None:
+                            attempt = layout.quarantine(
+                                candidate,
+                                on_moved=lambda _: None,
+                                retirement_name=layout.retirement_name(artifact_id),
+                            )
+                            discarded = (
+                                attempt.status == "quarantined"
+                                and attempt.quarantine is not None
+                                and layout.discard_retired_payload(attempt.quarantine)
+                            )
+                    except (UnsafeArtifactLayout, OSError, ValueError):
+                        discarded = False
+                    if not discarded:
+                        logger.warning("Snapshot payload cleanup pending for %s", artifact_id)
+        except (UnsafeArtifactLayout, OSError, StorageError):
+            logger.warning("Expired snapshot cleanup pending")
 
     def read_workspace_snapshot(self, artifact_id: str) -> bytes:
         with self._read_scope(artifact_id, 0, internal_snapshot=True) as metadata:
@@ -234,6 +402,45 @@ class ArtifactService:
             contract=ContractRef(kind=type(payload).__name__),
             producer_node_run_id=producer_node_run_id,
             output_slot=output_slot,
+        )
+
+    def prepare_workflow_task_input(
+        self, contract: TaskContract, *, session_id, task_run_id, artifact_id
+    ):
+        """Prepare recoverable bytes before the new execution Session exists."""
+        contract = TaskContract.model_validate(contract.model_dump())
+        content = canonical_json_bytes(contract.model_dump(mode="json"))
+        metadata = ArtifactMetadata(
+            artifact_id=artifact_id,
+            workspace_id=self.workspace_id,
+            session_id=session_id,
+            task_run_id=task_run_id,
+            kind=ArtifactKind.TASK_SUMMARY,
+            sensitivity=ArtifactSensitivity.REDACTED,
+            state=ArtifactState.STAGING,
+            retention=ArtifactRetention.STANDARD,
+            sha256=sha256_digest(content),
+            byte_size=len(content),
+            excerpt=workflow_payload_excerpt(contract),
+            text_safety_profile=TextSafetyProfile.WORKFLOW_VALUE_SENSITIVE,
+            contract=ContractRef(kind="TaskContract"),
+            created_at=self.clock(),
+            updated_at=self.clock(),
+        )
+        self.filesystem.republish_staging(metadata, content, faults=self.faults)
+        return metadata
+
+    def discard_unregistered_input(self, metadata):
+        if metadata is not None:
+            self._discard_unregistered_payloads((metadata.artifact_id,))
+
+    def register_workflow_task_input(self, txn, metadata):
+        reserved = txn.reserve_artifact(self.workspace_id, metadata)
+        available = reserved.model_copy(
+            update={"state": ArtifactState.AVAILABLE, "row_version": reserved.row_version + 1}
+        )
+        return txn.save_artifact(
+            self.workspace_id, available, expected_row_version=reserved.row_version
         )
 
     def publish_workflow_capture(
@@ -391,23 +598,97 @@ class ArtifactService:
     def get(self, artifact_id: str) -> ArtifactMetadata | None:
         return self.journal.get_artifact(self.workspace_id, artifact_id)
 
-    def read(self, artifact_id: str, *, max_bytes: int, start_byte: int = 0) -> ArtifactRead:
-        with self._read_scope(artifact_id, start_byte) as metadata:
+    async def for_session(self, session_id: str, artifact_id: str) -> ArtifactMetadata | None:
+        """Ordinary session access plus the initiating session's bound workflow artifacts."""
+        from morrow.application.workflows.deliveries import (
+            delivery_matches_node,
+            read_submission_marker_async,
+        )
+        from morrow.application.workflows.session_ownership import SessionWorkflowOwnership
+
+        item = self.get(artifact_id)
+        if item is None or item.kind is ArtifactKind.WORKSPACE_SNAPSHOT:
+            return None
+        if item.session_id == session_id:
+            return item
+        if item.session_id is None or item.task_run_id is None:
+            return None
+        ownership = SessionWorkflowOwnership(self.journal, self.workspace_id)
+        workflows = self.journal.workflows
+        if item.producer_node_run_id is not None:
+            producer = workflows.get_node(self.workspace_id, item.producer_node_run_id)
+            nodes = (producer,) if producer is not None else ()
+        else:
+            nodes = workflows.nodes_for_conversation_session(self.workspace_id, item.session_id)
+        for node in nodes:
+            if (node.conversation_session_id, node.leaf_task_run_id) != (
+                item.session_id,
+                item.task_run_id,
+            ):
+                continue
+            task = self.journal.get_task_run(self.workspace_id, node.leaf_task_run_id)
+            if task is None or task.session_id != node.conversation_session_id:
+                continue
+            if ownership.for_run(node.workflow_run_id)["origin_session_id"] != session_id:
+                continue
+            if item.producer_node_run_id == node.node_run_id and any(
+                source == node.node_run_id
+                and direction == "output"
+                and binding.artifact_id == artifact_id
+                for source, direction, binding in workflows.list_bindings(
+                    self.workspace_id, node.workflow_run_id
+                )
+            ):
+                return item
+            if item.kind is ArtifactKind.DELIVERABLE:
+                marker = await read_submission_marker_async(self, node_run_id=node.node_run_id)
+                if (
+                    marker is not None
+                    and delivery_matches_node(item, node, marker)
+                    and any(
+                        artifact_id == delivery.artifact_id
+                        or any(
+                            artifact_id == resource.artifact_id for resource in delivery.resources
+                        )
+                        for delivery in marker.deliverables
+                    )
+                ):
+                    return item
+        for run in workflows.runs_for_root_session(self.workspace_id, item.session_id):
+            if (
+                run.origin_session_id == session_id
+                and run.root_task_run_id == item.task_run_id
+                and any(binding.artifact_id == artifact_id for binding in run.input_artifacts)
+            ):
+                return item
+        return None
+
+    def read(
+        self, artifact_id: str, *, max_bytes: int, start_byte: int = 0, mark_integrity: bool = True
+    ) -> ArtifactRead:
+        with self._read_scope(artifact_id, start_byte, mark_integrity=mark_integrity) as metadata:
             content = self.filesystem.read(metadata, max_bytes=max_bytes, start_byte=start_byte)
         return ArtifactRead(metadata=metadata, content=content)
 
     async def read_async(
-        self, artifact_id: str, *, max_bytes: int, start_byte: int = 0
+        self, artifact_id: str, *, max_bytes: int, start_byte: int = 0, mark_integrity: bool = True
     ) -> ArtifactRead:
-        """Keep metadata checks/repair on the owner; offload only file verification/read."""
-        with self._read_scope(artifact_id, start_byte) as metadata:
+        """Verify on a worker and optionally record integrity on the journal owner."""
+        with self._read_scope(artifact_id, start_byte, mark_integrity=mark_integrity) as metadata:
             content = await asyncio.to_thread(
                 self.filesystem.read, metadata, max_bytes=max_bytes, start_byte=start_byte
             )
         return ArtifactRead(metadata=metadata, content=content)
 
     @contextmanager
-    def _read_scope(self, artifact_id: str, start_byte: int, *, internal_snapshot: bool = False):
+    def _read_scope(
+        self,
+        artifact_id: str,
+        start_byte: int,
+        *,
+        internal_snapshot: bool = False,
+        mark_integrity: bool = True,
+    ):
         metadata = self.journal.get_artifact(self.workspace_id, artifact_id)
         if metadata is None:
             raise ArtifactError(ArtifactErrorCode.MISSING, "artifact metadata is missing")
@@ -432,7 +713,8 @@ class ArtifactService:
                 if exc.code is ArtifactErrorCode.MISSING
                 else ArtifactState.CORRUPT
             )
-            self._try_mark(metadata, target)
+            if mark_integrity:
+                self._try_mark(metadata, target)
             raise
 
     def finalize_staging(self, artifact_id: str) -> ArtifactMetadata:
@@ -545,6 +827,10 @@ class ArtifactService:
         current = self.journal.get_artifact(self.workspace_id, artifact_id)
         if current is None:
             raise ArtifactError(ArtifactErrorCode.MISSING, "artifact metadata is missing")
+        if current.state is ArtifactState.EXPIRED:
+            raise ArtifactError(
+                ArtifactErrorCode.MISSING, "snapshot_expired: retired bytes cannot be pinned"
+            )
         if current.retention is retention:
             return current
         updated = current.model_copy(

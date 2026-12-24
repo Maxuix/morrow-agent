@@ -7,10 +7,10 @@
  * - WS `hello`/`cursor`/`ping` messages carry no facts — a `latest_cursor`
  *   ahead of ours only schedules a durable pull;
  * - pulls page `GET /v1/events?after=<cursor>&limit=100` until `has_more` is
- *   false, advance the cursor per event, dedupe by `event_id`, and skip
+ *   false, commit each page after its dependent reads, dedupe by `event_id`, and skip
  *   events at or below the anchor (a page whose first event is ahead of
  *   `cursor + 1` is fine — pages are authoritative);
- * - any failure or WS close moves to `reconnecting` with capped exponential
+ * - a stream or required projection failure moves to `reconnecting` with capped exponential
  *   backoff, and a successful reconnect runs a full resync (fresh snapshot +
  *   remainder pull) rather than trusting the old maps; after
  *   `maxReconnectAttempts` failures the store goes `offline` until
@@ -25,9 +25,10 @@
  * Created-event payloads are deliberately partial on the wire
  * (`session.created` carries only `{lifecycle, health}`, `task.created` only
  * `{status, row_version}`, `workflow_run.created` only lineage facts), so the
- * store fetches the detail endpoint for each. Status events patch in place.
+ * store fetches their detail and stages changes in event order.
  */
 import { ApiError, type ApiClient } from '../api/client'
+import { closeSocketBounded } from './workspaceSubscriptions'
 import type {
   ApprovalWire,
   EventWire,
@@ -45,22 +46,30 @@ export interface WorkflowRunProjection {
   run: WorkflowRunWire
   /** Full run view, loaded on `workflow_run.created` or on-demand refetch. */
   view: RunViewWire | null
+  nodeEventSeq: number
 }
 
 export interface SyncState {
   connection: ConnectionState
   cursor: number
+  capabilitiesRevision: number
   sessions: Map<string, SessionWire>
   tasks: Map<string, TaskRunWire>
   workflowRuns: Map<string, WorkflowRunProjection>
   pendingApprovals: Map<string, ApprovalWire>
+  approvalsChecking: boolean
+  approvalsError: string | null
   lastEventAt: string | null
 }
 
 /** Minimal structural slice of the DOM WebSocket the store relies on. */
 export interface WebSocketLike {
+  onopen?: (() => void) | null
   onmessage: ((event: { data: string }) => void) | null
   onclose: (() => void) | null
+  readyState?: number
+  addEventListener?: (type: 'close', listener: () => void) => void
+  removeEventListener?: (type: 'close', listener: () => void) => void
   close(): void
 }
 
@@ -74,7 +83,17 @@ export interface SyncStoreOptions {
   sleep?: Sleep
   maxReconnectAttempts?: number
   backoffMs?: (attempt: number) => number
+  refreshDirectory?: (initial: boolean) => Promise<void>
 }
+
+type EventChanges = Pick<SyncState, 'sessions' | 'tasks' | 'workflowRuns'>
+type ApprovalSettlement = { generation: number; ticket: number } & (
+  | { ok: true; approvals: Map<string, ApprovalWire> }
+  | { ok: false; error: unknown }
+)
+type ApprovalRefresh = { generation: number; result: Promise<void> }
+const directoryEvent = /^(session|task|turn|agent_run|approval|workflow_run|workflow_node|recovery)\.|^grant\.revoked$/
+const approvalEvent = /^(approval|workflow_run|workflow_node|turn|agent_run|task|recovery)\.|^(grant\.revoked|session\.archived)$/
 
 const DEFAULT_MAX_RECONNECT_ATTEMPTS = 5
 const MAX_BACKOFF_MS = 15_000
@@ -93,15 +112,19 @@ export class SyncStore {
   private state: SyncState = {
     connection: 'connecting',
     cursor: 0,
+    capabilitiesRevision: 0,
     sessions: new Map(),
     tasks: new Map(),
     workflowRuns: new Map(),
     pendingApprovals: new Map(),
+    approvalsChecking: false,
+    approvalsError: null,
     lastEventAt: null,
   }
 
   private readonly client: ApiClient
   private readonly token: string
+  private readonly refreshDirectory?: (initial: boolean) => Promise<void>
   private readonly wsFactory: WebSocketFactory
   private readonly sleep: Sleep
   private readonly maxReconnectAttempts: number
@@ -112,32 +135,60 @@ export class SyncStore {
   private pullChain: Promise<void> = Promise.resolve()
   private ws: WebSocketLike | null = null
   private attempts = 0
-  private approvalsGeneration = 0
+  private approvalRefresh?: ApprovalRefresh
+  private lastApprovalSettlement: ApprovalSettlement | null = null
+  private approvalBlockedCursor: number | null = null
+  private approvalsTicket = 0
   private generation = 0
   private started = false
   private stopped = false
   private recovering = false
+  private pausedForManagement = false
+  private wasActiveBeforePause = false
 
   constructor(options: SyncStoreOptions) {
     this.client = options.client
     this.token = options.token
+    this.refreshDirectory = options.refreshDirectory
     this.wsFactory = options.wsFactory ?? defaultWsFactory
     this.sleep = options.sleep ?? defaultSleep
     this.maxReconnectAttempts = options.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS
     this.backoffMs = options.backoffMs ?? defaultBackoffMs
   }
 
-  getState(): SyncState {
-    return this.state
-  }
+  getState = (): SyncState => this.state
 
-  subscribe(listener: () => void): () => void {
+  subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
   }
 
+
+  rememberTask(task: TaskRunWire): void {
+    const tasks = mergeVersioned(this.state.tasks, [[task.task_run_id, task]])
+    if (tasks !== this.state.tasks) this.patch({tasks})
+  }
+
+  rememberRunSummaries(runs: readonly WorkflowRunWire[]): void {
+    const workflowRuns = new Map(this.state.workflowRuns)
+    let changed = false
+    for (const run of runs) {
+      const known = workflowRuns.get(run.workflow_run_id)
+      if (known && known.run.row_version >= run.row_version) continue
+      workflowRuns.set(run.workflow_run_id, known
+        ? withRun(known, run) : {run, view:null, nodeEventSeq:0})
+      changed = true
+    }
+    if (changed) this.patch({workflowRuns})
+  }
+
   /** Boot: snapshot → replace maps, anchor the cursor, open the hint stream. */
   async start(): Promise<void> {
+    if (this.pausedForManagement) {
+      this.stopped = false
+      this.wasActiveBeforePause = true
+      return
+    }
     if (this.started) return
     this.started = true
     this.stopped = false
@@ -146,9 +197,9 @@ export class SyncStore {
     this.attempts = 0
     this.pullChain = Promise.resolve()
     this.seenEventIds.clear()
-    this.patch({ connection: 'connecting' })
+    this.patch({ connection: 'connecting', approvalsError: null })
     try {
-      await this.loadSnapshot(generation)
+      await this.loadSnapshot(generation, true)
       if (this.isCurrent(generation)) this.openSocket(generation)
     } catch (error) {
       this.handleSyncFailure(error, generation)
@@ -157,6 +208,11 @@ export class SyncStore {
 
   /** Manual recovery from `offline`; resets the backoff budget. */
   retry(): void {
+    if (this.pausedForManagement) {
+      this.stopped = false
+      this.wasActiveBeforePause = true
+      return
+    }
     if (this.state.connection !== 'offline') return
     this.attempts = 0
     this.handleSyncFailure()
@@ -165,25 +221,68 @@ export class SyncStore {
   stop(): void {
     this.stopped = true
     this.started = false
+    this.wasActiveBeforePause = false
     this.generation += 1
-    this.approvalsGeneration += 1
+    this.resetApprovalReads()
     this.closeSocket()
   }
 
+  pauseForManagement(timeoutMs = 500): Promise<{ timedOut: boolean }> {
+    if (!this.pausedForManagement) {
+      this.wasActiveBeforePause = this.started && !this.stopped
+    }
+    this.pausedForManagement = true
+    this.started = false
+    this.generation += 1
+    this.recovering = false
+    this.resetApprovalReads()
+    const ws = this.ws
+    this.ws = null
+    return closeSocketBounded(ws, timeoutMs)
+  }
+
+  resumeAfterManagement(): void {
+    this.pausedForManagement = false
+    if (this.wasActiveBeforePause && !this.stopped) {
+      this.wasActiveBeforePause = false
+      void this.start()
+    }
+  }
+
   /** Re-read approvals after a local command settles before its event arrives. */
-  async refreshPendingApprovals(): Promise<void> {
-    if (this.stopped) return
-    await this.refreshApprovals(this.generation)
+  async refreshPendingApprovals(invalidate = false): Promise<void> {
+    if (this.stopped || this.pausedForManagement || this.state.connection === 'unauthorized') return
+    if (this.state.approvalsError && this.approvalBlockedCursor !== null && this.ws && !this.recovering) {
+      // Replaying the blocked page renews its projections and approval check.
+      // After the replay issues its read, a local invalidation must still renew that read.
+      await this.schedulePull(this.approvalBlockedCursor)
+      return
+    }
+    const generation = this.generation
+    const pending = this.readApprovals(generation)
+    if (invalidate || this.state.approvalsError) this.invalidateApprovals()
+    await pending.result
+    if (!this.isCurrent(generation)) return
+    const settlement = this.lastApprovalSettlement
+    if (settlement?.generation !== generation || settlement.ticket !== this.approvalsTicket) return
+    if (!settlement.ok) {
+      if (isUnauthorized(settlement.error)) this.handleSyncFailure(settlement.error, generation)
+      else this.markApprovalCheckFailed()
+    } else if (settlement.approvals !== this.state.pendingApprovals || this.state.approvalsChecking) {
+      this.patch({pendingApprovals: settlement.approvals, approvalsChecking: false, approvalsError: null})
+    }
   }
 
   // Snapshot / resync ---------------------------------------------------------
 
-  private async loadSnapshot(generation: number): Promise<void> {
+  private async loadSnapshot(generation: number, initial = false): Promise<void> {
+    const approvalsTicket = this.approvalsTicket
     const snapshot = await this.client.snapshot()
     if (!this.isCurrent(generation)) return
     const workflowRuns = new Map<string, WorkflowRunProjection>()
     for (const run of snapshot.workflow_runs) {
-      workflowRuns.set(run.workflow_run_id, { run, view: null })
+      const previous = this.state.workflowRuns.get(run.workflow_run_id)
+      workflowRuns.set(run.workflow_run_id, { run, view: null, nodeEventSeq: previous?.nodeEventSeq ?? 0 })
     }
     const pendingApprovals = new Map<string, ApprovalWire>()
     for (const approval of snapshot.pending_approvals) {
@@ -192,20 +291,33 @@ export class SyncStore {
     // The snapshot carries no sessions/tasks; repopulate the session index
     // from the list endpoint (first page) and let live events fill the rest.
     const sessions = new Map<string, SessionWire>()
+    void this.refreshSidebarDirectory(initial)
     const sessionsPage = await this.client.listSessions({ limit: 100 })
     if (!this.isCurrent(generation)) return
     for (const session of sessionsPage.sessions) {
       sessions.set(session.session_id, session)
     }
+    this.seenEventIds.clear()
     this.state = {
       ...this.state,
       cursor: snapshot.cursor,
+      capabilitiesRevision: this.state.capabilitiesRevision + 1,
       workflowRuns,
-      pendingApprovals,
+      ...(approvalsTicket === this.approvalsTicket ? {pendingApprovals, approvalsChecking: false, approvalsError: null} : {}),
       sessions,
       tasks: new Map(),
     }
     this.emit()
+    // A concurrent read may have finished before the snapshot cursor was sampled.
+    if (approvalsTicket !== this.approvalsTicket) await this.refreshPendingApprovals(true)
+  }
+
+  private async refreshSidebarDirectory(initial = false): Promise<void> {
+    try {
+      await this.refreshDirectory?.(initial)
+    } catch {
+      // SidebarStore reports this failure beside its directory and owns retries.
+    }
   }
 
   /** Gap recovery: fresh snapshot re-anchor, then drain the remainder. */
@@ -227,7 +339,7 @@ export class SyncStore {
   }
 
   private isCurrent(generation: number): boolean {
-    return !this.stopped && generation === this.generation
+    return !this.stopped && !this.pausedForManagement && generation === this.generation
   }
 
   private openSocket(generation: number): void {
@@ -266,165 +378,246 @@ export class SyncStore {
     } catch {
       return
     }
-    if (hint.type !== 'hello' && hint.type !== 'cursor' && hint.type !== 'ping') return
-    if (typeof hint.latest_cursor !== 'number') return
+    if (!hint || (hint.type !== 'hello' && hint.type !== 'cursor' && hint.type !== 'ping')) return
+    if (!Number.isSafeInteger(hint.latest_cursor) || hint.latest_cursor < 0) return
     if (hint.latest_cursor > this.state.cursor) {
-      this.schedulePull()
-    } else if (this.state.connection === 'connecting') {
-      // Caught up at the anchor and the stream is open: we are live.
-      this.patch({ connection: 'live' })
+      this.schedulePull(hint.latest_cursor)
+    } else {
+      this.markOnline()
     }
   }
 
-  /** Serialize pulls so events always apply in cursor order; the approvals
-   * generation guard drops any refresh overtaken by a newer one, so no
-   * debounce is needed for back-to-back lifecycle events. */
-  private schedulePull(): void {
+  private markOnline(): void {
+    this.attempts = 0
+    if (this.state.connection !== 'live') this.patch({ connection: 'live' })
+  }
+
+  /** Serialize pulls and skip hints already covered by a previous page. */
+  private schedulePull(latestCursor: number): Promise<void> {
     const generation = this.generation
+    const socket = this.ws
     this.pullChain = this.pullChain
       .then(async () => {
-        if (!this.isCurrent(generation) || this.recovering) return
+        if (!this.isCurrent(generation) || this.recovering || latestCursor <= this.state.cursor) return
         await this.drainEvents(generation)
-        if (this.isCurrent(generation) && !this.recovering && this.ws !== null) {
-          this.patch({ connection: 'live' })
+        if (this.isCurrent(generation) && !this.recovering && socket !== null && this.ws === socket) {
+          this.markOnline()
         }
       })
       .catch((error: unknown) => this.handleSyncFailure(error, generation))
+    return this.pullChain
   }
 
   private async drainEvents(generation: number): Promise<void> {
     while (this.isCurrent(generation)) {
-      const page = await this.client.events(this.state.cursor)
+      const anchor = this.state.cursor
+      const page = await this.client.events(anchor)
       if (!this.isCurrent(generation)) return
+
+      const seen = new Set<string>()
+      const events: EventWire[] = []
+      let last: EventWire | undefined
       for (const event of page.events) {
-        if (event.cursor <= this.state.cursor) continue
-        if (!this.seenEventIds.has(event.event_id)) {
-          await this.applyEvent(event, generation)
-          if (!this.isCurrent(generation)) return
-          this.seenEventIds.add(event.event_id)
-          // The cursor already deduplicates old events; bound the auxiliary ID window.
-          if (this.seenEventIds.size > 1024) this.seenEventIds.delete(this.seenEventIds.values().next().value!)
+        if (event.cursor <= anchor || event.cursor === last?.cursor) continue
+        if (!Number.isSafeInteger(event.cursor) || (last && event.cursor < last.cursor)) {
+          throw new Error('Event page is out of order')
         }
-        this.commit(event)
+        last = event
+        if (seen.has(event.event_id) || this.seenEventIds.has(event.event_id)) continue
+        seen.add(event.event_id)
+        events.push(event)
       }
-      if (!page.has_more) break
+      if (!last) {
+        if (page.has_more) throw new Error('Event page did not advance')
+        return
+      }
+
+      const approvalRead = events.some(event => approvalEvent.test(event.event_type))
+        ? this.readApprovals(generation) : undefined
+      if (approvalRead) this.invalidateApprovals()
+      if (events.some(event => directoryEvent.test(event.event_type))) void this.refreshSidebarDirectory()
+      const [changes] = await Promise.all([this.applyEvents(events, generation), approvalRead?.result])
+
+      let approvals: Map<string, ApprovalWire> | undefined
+      if (approvalRead) {
+        // A local refresh can start while the page waits on its projections.
+        // Wait for newer reads in flight, then also account for those already settled.
+        while (this.isCurrent(generation) && this.approvalRefresh?.generation === generation) {
+          await this.approvalRefresh.result
+        }
+        if (!this.isCurrent(generation)) return
+        const settlement = this.lastApprovalSettlement
+        if (settlement?.generation !== generation || settlement.ticket < approvalRead.ticket) {
+          throw new Error('Event page has no settled approval check')
+        }
+        if (!settlement.ok) {
+          if (isUnauthorized(settlement.error)) throw settlement.error
+          this.approvalBlockedCursor = last.cursor
+          this.markApprovalCheckFailed()
+          return
+        }
+        approvals = settlement.approvals
+        this.approvalBlockedCursor = null
+      }
+      if (!this.isCurrent(generation)) return
+      this.commitPage(last, events, seen, changes, approvals)
+      if (!page.has_more) return
     }
   }
 
-  private async applyEvent(event: EventWire, generation: number): Promise<void> {
+  private async applyEvents(events: EventWire[], generation: number): Promise<EventChanges> {
+    const changes: EventChanges = {sessions:new Map(), tasks:new Map(), workflowRuns:new Map()}
+    for (const event of events) {
+      if (!this.isCurrent(generation)) break
+      await this.applyEvent(event, changes)
+    }
+    return changes
+  }
+
+  private async applyEvent(event: EventWire, changes: EventChanges): Promise<void> {
+    const id = event.aggregate_id
     switch (event.event_type) {
       case 'session.created': {
         // Payload is only {lifecycle, health}; fetch the full row.
-        const session = await this.client.getSession(event.aggregate_id)
-        if (!this.isCurrent(generation)) return
-        this.state.sessions.set(session.session_id, session)
+        const session = await this.client.getSession(id)
+        changes.sessions.set(session.session_id, session)
         break
       }
-      case 'task.created': {
-        // Payload is only {status, row_version}; fetch the full row.
-        const task = await this.client.getTask(event.aggregate_id)
-        if (!this.isCurrent(generation)) return
-        this.state.tasks.set(task.task_run_id, task)
+      case 'task.created':
+      case 'task.accepted':
+      case 'task.cancelled':
+      case 'task.resumed':
+      case 'task.abandoned': {
+        const known = changes.tasks.get(id) ?? this.state.tasks.get(id)
+        if (known && typeof event.payload.row_version === 'number' &&
+          known.row_version >= event.payload.row_version) break
+        const task = await this.client.getTask(id)
+        if (!known || task.row_version > known.row_version) changes.tasks.set(task.task_run_id, task)
         break
       }
-      case 'workflow_run.created': {
-        // Payload is only lineage facts; fetch the full run view.
-        await this.refreshRun(event.aggregate_id, generation)
+      case 'workflow_run.created':
+        await this.refreshRun(id, changes)
         break
-      }
       case 'workflow_run.status_changed': {
-        const projection = this.state.workflowRuns.get(event.aggregate_id)
-        if (projection === undefined) {
-          await this.refreshRun(event.aggregate_id, generation)
-        } else {
-          patchRun(projection.run, event.payload)
+        const projection = changes.workflowRuns.get(id) ?? this.state.workflowRuns.get(id)
+        if (!projection) {
+          await this.refreshRun(id, changes)
+        } else if (typeof event.payload.row_version !== 'number' ||
+          event.payload.row_version > projection.run.row_version) {
+          const run = {...projection.run}
+          patchRun(run, event.payload)
+          changes.workflowRuns.set(id, withRun(projection, run))
         }
-        // No approval.resolved event exists; a resolved approval only shows up
-        // as run/node progress, so lifecycle events refresh the pending list.
-        await this.refreshApprovals(generation)
         break
       }
       case 'workflow_node.status_changed': {
         const runId = event.payload.workflow_run_id
-        const projection =
-          typeof runId === 'string' ? this.state.workflowRuns.get(runId) : undefined
         if (typeof runId !== 'string') break
-        if (projection === undefined) {
-          // Node event for an unknown run: refetch the whole view.
-          await this.refreshRun(runId, generation)
+        const projection = changes.workflowRuns.get(runId) ?? this.state.workflowRuns.get(runId)
+        const index = projection?.view?.nodes.findIndex(row => row.node.node_run_id === id)
+        if (!projection || index === -1) {
+          // A node from an unseen run or a newly extended graph needs a full view.
+          await this.refreshRun(runId, changes, 1)
           break
         }
-        const nodeView = projection.view?.nodes.find(
-          (item) => item.node.node_run_id === event.aggregate_id,
-        )
-        if (projection.view !== null && nodeView === undefined) {
-          // Unknown node (e.g. a patch extended the graph): refetch the view.
-          await this.refreshRun(runId, generation)
-          break
-        }
-        if (nodeView !== undefined) {
-          if (typeof event.payload.status === 'string') {
-            nodeView.node.status = event.payload.status as WorkflowStatus
-          }
-          if (typeof event.payload.row_version === 'number') {
-            nodeView.node.row_version = event.payload.row_version
+        const next = {...projection, nodeEventSeq: projection.nodeEventSeq + 1}
+        if (projection.view && index !== undefined) {
+          const row = projection.view.nodes[index]
+          const version = event.payload.row_version
+          if (typeof version !== 'number' || version > row.node.row_version) {
+            const node = {...row.node}
+            if (typeof event.payload.status === 'string') node.status = event.payload.status as WorkflowStatus
+            if (typeof version === 'number') node.row_version = version
+            const nodes = [...projection.view.nodes]
+            nodes[index] = {...row, node}
+            next.view = {...projection.view, nodes}
           }
         }
-        // See workflow_run.status_changed: node progress is the signal that a
-        // resolved approval left the pending set.
-        await this.refreshApprovals(generation)
+        changes.workflowRuns.set(runId, next)
         break
       }
-      case 'approval.resolved': {
-        // The durable decision is the authority; drop the pending entry and
-        // re-pull so replay/duplicate events cannot resurrect it.
-        this.state.pendingApprovals.delete(event.aggregate_id)
-        await this.refreshApprovals(generation)
-        break
-      }
-      case 'approval.requested': {
-        // The event is only a pull hint ({effect, reason_codes,
-        // preview_line_count}); the approvals query owns the bounded preview.
-        await this.refreshApprovals(generation)
-        break
-      }
-      default:
-        // The stream is additive; unknown event types are ignored.
-        break
     }
   }
 
-  private async refreshRun(runId: string, generation: number): Promise<void> {
+  private async refreshRun(runId: string, changes: EventChanges, newNodeEvents = 0): Promise<void> {
     const view = await this.client.getRunView(runId)
-    if (!this.isCurrent(generation)) return
-    this.state.workflowRuns.set(runId, { run: view.run, view })
+    const previous = changes.workflowRuns.get(runId) ?? this.state.workflowRuns.get(runId)
+    const next = {run:view.run, view, nodeEventSeq:(previous?.nodeEventSeq ?? 0) + newNodeEvents}
+    changes.workflowRuns.set(runId, previous && previous.run.row_version > view.run.row_version
+      ? withRun(next, previous.run) : next)
   }
 
-  private async refreshApprovals(lifecycle: number): Promise<void> {
-    // Generation guard: lifecycle events can overlap this with a newer refresh,
-    // and a stale response must not resurrect resolved approvals.
-    if (!this.isCurrent(lifecycle)) return
-    const generation = ++this.approvalsGeneration
-    const approvals = await this.client.listApprovals(true)
-    if (!this.isCurrent(lifecycle) || generation !== this.approvalsGeneration) return
-    this.patch({pendingApprovals: new Map(
-      approvals.map((approval) => [approval.approval_id, approval]),
-    )})
+  private invalidateApprovals(): void {
+    // An owner can settle without an individual decision event. Keep the card
+    // mounted with its command state while blocking decisions during the read.
+    if (this.state.approvalsError || (this.state.pendingApprovals.size && !this.state.approvalsChecking)) {
+      this.patch({approvalsChecking: true, approvalsError: null})
+    }
+  }
+
+  private markApprovalCheckFailed(): void {
+    const approvalsError = '审批状态核对失败，请重试'
+    if (this.state.approvalsError !== approvalsError) {
+      this.patch({approvalsChecking: true, approvalsError})
+    }
+  }
+
+  private readApprovals(generation: number): { ticket: number; result: Promise<void> } {
+    const ticket = ++this.approvalsTicket
+    const active = this.approvalRefresh
+    if (active?.generation === generation) return {ticket, result: active.result}
+
+    const request: ApprovalRefresh = {generation, result: Promise.resolve()}
+    this.approvalRefresh = request
+    request.result = this.fetchApprovals(request)
+    return {ticket, result: request.result}
+  }
+
+  private async fetchApprovals(request: ApprovalRefresh): Promise<void> {
+    const {generation} = request
+    try {
+      while (this.isCurrent(generation)) {
+        const ticket = this.approvalsTicket
+        let settlement: ApprovalSettlement
+        try {
+          const rows = await this.client.listApprovals(true)
+          settlement = {generation, ticket, ok: true, approvals: new Map(rows.map(row => [row.approval_id, row]))}
+        } catch (error) {
+          settlement = {generation, ticket, ok: false, error}
+        }
+        if (!this.isCurrent(generation)) return
+        const previous = this.lastApprovalSettlement
+        if (previous?.generation !== generation || ticket >= previous.ticket) {
+          this.lastApprovalSettlement = settlement
+        }
+        if (ticket === this.approvalsTicket) return
+      }
+    } finally {
+      if (this.approvalRefresh === request) this.approvalRefresh = undefined
+    }
+  }
+
+  private resetApprovalReads(): void {
+    this.approvalRefresh = undefined
+    this.lastApprovalSettlement = null
+    this.approvalBlockedCursor = null
   }
 
   // Failure / reconnect ---------------------------------------------------------
 
   private handleSyncFailure(error?: unknown, generation = this.generation): void {
-    if (!this.isCurrent(generation) || this.recovering) return
-    if (isUnauthorized(error)) {
-      this.closeSocket()
-      this.patch({ connection: 'unauthorized' })
-      return
-    }
-    this.recovering = true
+    const unauthorized = isUnauthorized(error)
+    if (!this.isCurrent(generation) || (this.recovering && !unauthorized)) return
+    const next = ++this.generation
+    this.resetApprovalReads()
     this.closeSocket()
-    this.patch({ connection: 'reconnecting' })
-    void this.reconnectLoop(generation)
+    this.recovering = !unauthorized
+    this.patch({
+      connection: unauthorized ? 'unauthorized' : 'reconnecting',
+      pendingApprovals: new Map(), approvalsChecking: false, approvalsError: null,
+    })
+    if (unauthorized) return
+    void this.reconnectLoop(next)
   }
 
   private async reconnectLoop(generation: number): Promise<void> {
@@ -442,16 +635,14 @@ export class SyncStore {
         } catch (error) {
           if (!this.isCurrent(generation)) return
           if (isUnauthorized(error)) {
-            this.patch({ connection: 'unauthorized' })
+            this.handleSyncFailure(error, generation)
             return
           }
           continue
         }
         if (!this.isCurrent(generation)) return
-        this.attempts = 0
         this.recovering = false
         this.openSocket(generation)
-        this.patch({ connection: 'live' })
         return
       }
     } finally {
@@ -469,10 +660,28 @@ export class SyncStore {
 
   // State plumbing ----------------------------------------------------------------
 
-  /** Advance the cursor anchor per event, including deduplicated replays. */
-  private commit(event: EventWire): void {
-    this.state = { ...this.state, cursor: event.cursor, lastEventAt: event.created_at }
-    this.emit()
+  private commitPage(
+    last: EventWire, events: EventWire[], seen: Set<string>, changes: EventChanges, pendingApprovals: Map<string, ApprovalWire> | undefined,
+  ): void {
+    for (const id of seen) this.seenEventIds.add(id)
+    while (this.seenEventIds.size > 1024) this.seenEventIds.delete(this.seenEventIds.values().next().value!)
+    let workflowRuns = this.state.workflowRuns
+    if (changes.workflowRuns.size) {
+      workflowRuns = new Map(workflowRuns)
+      for (const [id, projection] of changes.workflowRuns) {
+        const current = workflowRuns.get(id)
+        workflowRuns.set(id, current && current.run.row_version > projection.run.row_version
+          ? withRun(projection, current.run) : projection)
+      }
+    }
+    this.patch({
+      cursor: last.cursor, lastEventAt: last.created_at,
+      capabilitiesRevision: this.state.capabilitiesRevision + events.filter(event => event.event_type === 'capabilities.changed').length,
+      sessions: changes.sessions.size ? new Map([...this.state.sessions, ...changes.sessions]) : this.state.sessions,
+      tasks: mergeVersioned(this.state.tasks, changes.tasks),
+      workflowRuns,
+      ...(pendingApprovals ? {pendingApprovals, approvalsChecking: false, approvalsError: null} : {}),
+    })
   }
 
   private patch(partial: Partial<SyncState>): void {
@@ -485,11 +694,31 @@ export class SyncStore {
   }
 }
 
+function withRun(projection: WorkflowRunProjection, run: WorkflowRunWire): WorkflowRunProjection {
+  return {...projection, run, view: projection.view && {...projection.view, run}}
+}
+
+function mergeVersioned<T extends {row_version: number}>(current: Map<string, T>, incoming: Iterable<[string, T]>): Map<string, T> {
+  let merged = current
+  for (const [id, row] of incoming) {
+    const known = merged.get(id)
+    if (known && known.row_version >= row.row_version) continue
+    if (merged === current) merged = new Map(current)
+    merged.set(id, row)
+  }
+  return merged
+}
+
 function isUnauthorized(error: unknown): boolean {
   return error instanceof ApiError && error.status === 401 && error.code === 'unauthorized'
 }
 
 function patchRun(run: WorkflowRunWire, payload: Record<string, unknown>): void {
+  const controlChanged =
+    ('status' in payload && payload.status !== run.status) ||
+    ('pause_requested' in payload && payload.pause_requested !== run.pause_requested) ||
+    ('pending_terminal_intent' in payload &&
+      payload.pending_terminal_intent !== run.pending_terminal_intent)
   if (typeof payload.status === 'string') run.status = payload.status as WorkflowStatus
   if (typeof payload.row_version === 'number') run.row_version = payload.row_version
   if (typeof payload.pause_requested === 'boolean') run.pause_requested = payload.pause_requested
@@ -502,5 +731,9 @@ function patchRun(run: WorkflowRunWire, payload: Record<string, unknown>): void 
   }
   if (typeof payload.superseded_reason === 'string') {
     run.superseded_reason = payload.superseded_reason as WorkflowRunWire['superseded_reason']
+  }
+  if (controlChanged) {
+    delete run.allowed_actions
+    delete run.unavailable_actions
   }
 }

@@ -27,7 +27,11 @@ from typing import Any
 from morrow.application.workflows.deliveries import resolve_run_deliveries
 from morrow.core.application import ApplicationError
 from morrow.core.artifacts import ArtifactError, ArtifactMetadata, ArtifactState
-from morrow.core.domain import TaskOutcome, TaskOutcomeEvidenceKind, sha256_digest
+from morrow.core.domain import (
+    TaskOutcome,
+    TaskOutcomeEvidenceKind,
+    sha256_digest,
+)
 from morrow.core.store import StorageError
 from morrow.core.workflows.contracts import (
     EvidenceBundle,
@@ -121,7 +125,8 @@ class TaskResultProjector:
         """Best-effort bounded projection; never raises for a broken source."""
 
         notes: list[str] = []
-        allowed = self._authorized(outcome, notes)
+        run = self._workflow_run(outcome)
+        allowed = self._authorized(outcome, notes, run=run)
         sections: list[dict[str, Any]] = []
         files: list[dict[str, Any]] = []
         body: dict[str, Any] | None = None
@@ -175,7 +180,6 @@ class TaskResultProjector:
                 }
             )
 
-        run = self._workflow_run(outcome)
         return {
             "outcome_id": outcome.outcome_id,
             "task_run_id": outcome.task_run_id,
@@ -195,7 +199,9 @@ class TaskResultProjector:
 
     # Authorization --------------------------------------------------------
 
-    def _authorized(self, outcome: TaskOutcome, notes: list[str]) -> dict[str, ArtifactMetadata]:
+    def _authorized(
+        self, outcome: TaskOutcome, notes: list[str], *, run
+    ) -> dict[str, ArtifactMetadata]:
         """The already authorized Artifact set for this Outcome's own scope.
 
         The Outcome carries its own session/task identity, so the TaskArtifacts
@@ -207,7 +213,9 @@ class TaskResultProjector:
             return {}
         try:
             return self.task_artifacts.authorized_artifacts_for_task(
-                outcome.session_id, outcome.task_run_id
+                outcome.session_id,
+                outcome.task_run_id,
+                workflow_run_id=run.workflow_run_id if run is not None else None,
             )
         except ApplicationError:
             notes.append("结果来源已不属于当前会话范围，仅显示已登记摘要。")
@@ -221,7 +229,7 @@ class TaskResultProjector:
             if reference.kind is not TaskOutcomeEvidenceKind.WORKFLOW_RUN:
                 continue
             run = self.journal.workflows.get_run(self.workspace_id, reference.reference_id)
-            if run is not None:
+            if run is not None and run.root_task_run_id == outcome.task_run_id:
                 return run
         return None
 
@@ -238,7 +246,9 @@ class TaskResultProjector:
         if contract is None:
             return None
         try:
-            read = self.artifacts.read(metadata.artifact_id, max_bytes=RESULT_BODY_MAX_BYTES * 4)
+            read = self.artifacts.read(
+                metadata.artifact_id, max_bytes=RESULT_BODY_MAX_BYTES * 4, mark_integrity=False
+            )
         except ArtifactError:
             notes.append("结果正文无法读取（完整性或存储不可用）；已保留摘要与文件入口。")
             return None
@@ -357,7 +367,9 @@ class TaskResultProjector:
         if view is None:
             return []
         entries: list[dict[str, Any]] = []
-        for delivery in resolve_run_deliveries(view, artifacts=self.artifacts):
+        for delivery in resolve_run_deliveries(
+            view, artifacts=self.artifacts, mark_integrity=False
+        ):
             metadata = allowed.get(delivery.descriptor.artifact_id)
             if metadata is None:
                 notes.append("部分交付件不在结果的可读范围内，已跳过。")

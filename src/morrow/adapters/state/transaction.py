@@ -143,6 +143,21 @@ class SqliteJournalBackend:
             return self.transaction.executor.execute(sql, parameters)
         return self.session.run_read(lambda executor: executor.execute(sql, parameters))
 
+    def read_snapshot[T](self, work: Callable[[], T]) -> T:
+        """Read multiple domains from the same SQLite snapshot."""
+        if self.transaction.active:
+            return work()
+
+        def body(executor: SqliteExecutor) -> T:
+            executor.execute("BEGIN")
+            try:
+                with self.transaction.activate(executor, timestamp=self.now(), replayable=False):
+                    return work()
+            finally:
+                executor.execute("ROLLBACK")
+
+        return self.session.run_read(body)
+
     def session_mutation_time(
         self,
         session: DurableSession,

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 
 from morrow.adapters.state.transaction import SqliteJournalBackend
 from morrow.core.compaction import TokenAccountingBasis
+from morrow.core.context_manifest import ContextManifest, verify_context_request_chain
 from morrow.core.domain import DurableAgentRun
 from morrow.core.models import (
     AgentStopCode,
@@ -16,6 +17,7 @@ from morrow.core.models import (
     ModelErrorCode,
     ModelFinishReason,
     ModelUsage,
+    ModelUsageDetails,
     UsageAvailability,
 )
 from morrow.core.observability import (
@@ -26,6 +28,8 @@ from morrow.core.observability import (
     ModelRequestObservation,
     ModelRequestPurpose,
     ModelRequestState,
+    ObservationPoint,
+    ObservationSpan,
     ToolTerminalCounts,
 )
 from morrow.core.ports import IdSource
@@ -97,11 +101,11 @@ _REQUEST_COLUMNS = (
     "dropped_turn_count, dropped_cycle_count, dropped_record_count, tool_rounds, tool_calls, "
     "finish_reason, error_code, usage_availability, input_tokens, output_tokens, total_tokens, "
     "cost_availability, cost_amount_minor, cost_currency, cost_source, purpose, "
-    "prompt_evidence_json, resolved_outcome_contract_json, policy_schema_version, "
+    "prompt_evidence_json, policy_schema_version, "
     "estimated_context_tokens, context_window_tokens, reserve_tokens, keep_recent_tokens, "
-    "accounting_basis, compaction_required"
+    "accounting_basis, compaction_required, usage_details_json, timing_json, context_manifest_json"
 )
-_REQUEST_VALUE_COUNT = 35
+_REQUEST_VALUE_COUNT = 37
 
 
 class SqliteObservabilityJournal:
@@ -119,6 +123,29 @@ class SqliteObservabilityJournal:
         self.id_source = id_source
         self.get_agent_run = get_agent_run
         self.list_tool_executions = list_tool_executions
+        # One committed immutable prefix per active run. Never trust a cached
+        # prefix across a connection change, external commit or explicit audit.
+        self._verified_tails = {}
+
+    def count_lineage_agent_requests(
+        self, workspace_id: str, lineage_budget_root_run_id: str
+    ) -> int:
+        """Durable purpose=agent admissions across one whole continuation lineage.
+
+        Stage 8 continuation children share their root's budget; an initial run
+        is its own root.
+        """
+
+        row = self.backend.read_one(
+            "SELECT COUNT(*) FROM agent_run_model_requests r "
+            "WHERE r.workspace_id=? AND r.purpose='agent' AND r.agent_run_id IN ("
+            "SELECT s.agent_run_id FROM workflow_node_segments s "
+            "JOIN workflow_runs wr ON s.workflow_run_id = wr.workflow_run_id "
+            "WHERE wr.workspace_id=? AND wr.lineage_budget_root_run_id=? "
+            "AND s.agent_run_id IS NOT NULL)",
+            (workspace_id, workspace_id, lineage_budget_root_run_id),
+        )
+        return int(row[0]) if row else 0
 
     def admit_model_request(
         self,
@@ -136,6 +163,7 @@ class SqliteObservabilityJournal:
         tool_calls: int = 0,
         purpose: ModelRequestPurpose | str = ModelRequestPurpose.AGENT,
         prompt_evidence: PromptProfileEvidence | None = None,
+        context_manifest: ContextManifest | None = None,
         policy_schema_version: int = 2,
         estimated_context_tokens: int | None = None,
         context_window_tokens: int | None = None,
@@ -145,15 +173,31 @@ class SqliteObservabilityJournal:
         compaction_required: bool | None = None,
         model_request_id: str | None = None,
         admitted_at: datetime | None = None,
+        started: ObservationPoint | None = None,
     ) -> ModelRequestObservation:
         run = self._require_run(workspace_id, agent_run_id)
         stamp = admitted_at or self.backend.now()
+        request_id = (
+            model_request_id
+            or (context_manifest.model_request_id if context_manifest is not None else None)
+            or self.id_source.new_id(MODEL_REQUEST_ID_PREFIX)
+        )
+        if context_manifest is not None:
+            if context_manifest.model_request_id not in (None, request_id):
+                raise ValueError("request context manifest identity differs")
+            context_manifest = ContextManifest.model_validate(
+                {
+                    **context_manifest.model_dump(mode="json"),
+                    "model_request_id": request_id,
+                }
+            )
         candidate = ModelRequestObservation(
-            model_request_id=model_request_id or self.id_source.new_id(MODEL_REQUEST_ID_PREFIX),
+            model_request_id=request_id,
             workspace_id=workspace_id,
             agent_run_id=agent_run_id,
             attempt_ordinal=attempt_ordinal,
             admitted_at=stamp,
+            timing=ObservationSpan(start=started) if started is not None else None,
             estimated_request_chars=estimated_request_chars,
             request_char_budget=request_char_budget,
             cleared_cycle_count=cleared_cycle_count,
@@ -164,6 +208,7 @@ class SqliteObservabilityJournal:
             tool_calls=tool_calls,
             purpose=purpose,
             prompt_evidence=prompt_evidence,
+            context_manifest=context_manifest,
             policy_schema_version=policy_schema_version,
             estimated_context_tokens=estimated_context_tokens,
             context_window_tokens=context_window_tokens,
@@ -190,6 +235,20 @@ class SqliteObservabilityJournal:
                     StorageErrorCode.UNAVAILABLE,
                     "AgentRun model request identifier is already in use",
                 )
+            if candidate.context_manifest is not None:
+                key = (workspace_id, agent_run_id)
+                version = self.backend.read_one("PRAGMA data_version", ())[0]
+                tail = self._verified_tails.get(key)
+                if tail and tail[0] == version and tail[1] + 1 == attempt_ordinal:
+                    try:
+                        verify_context_request_chain(run.snapshot, (candidate,), previous=tail[2])
+                    except ValueError as exc:
+                        raise StorageError(
+                            StorageErrorCode.NEEDS_REPAIR,
+                            "request context revision lineage differs",
+                        ) from exc
+                else:
+                    self._verify_context_lineage(run, candidate)
             cap = run.snapshot.max_agent_generation_requests
             if cap is not None and candidate.purpose is ModelRequestPurpose.AGENT:
                 count = self.backend.read_one(
@@ -206,26 +265,28 @@ class SqliteObservabilityJournal:
                         "budget_exhausted: Agent generation request limit reached",
                     )
             if candidate.purpose in {ModelRequestPurpose.AGENT, ModelRequestPurpose.COMPACTION}:
-                workflow_row = self.backend.read_one(
+                workflow_rows = self.backend.read_all(
                     "SELECT wr.body_json FROM workflow_runs wr "
-                    "JOIN workflow_node_runs n ON n.workflow_run_id=wr.workflow_run_id "
-                    "WHERE n.agent_run_id=?",
-                    (agent_run_id,),
+                    "WHERE wr.workspace_id=? AND wr.workflow_run_id IN ("
+                    "SELECT s.workflow_run_id FROM workflow_node_segments s "
+                    "WHERE s.workspace_id=? AND s.agent_run_id=?)",
+                    (workspace_id, workspace_id, agent_run_id),
                 )
-                if workflow_row is not None:
-                    workflow = WorkflowRun.model_validate_json(workflow_row[0])
-                    lineage_count = self.backend.read_one(
-                        "SELECT COUNT(*) FROM agent_run_model_requests r "
-                        "JOIN workflow_node_runs n ON r.agent_run_id=n.agent_run_id "
-                        "JOIN workflow_runs wr ON n.workflow_run_id=wr.workflow_run_id "
-                        "WHERE wr.lineage_budget_root_run_id=? AND r.purpose='agent'",
-                        (workflow.effective_lineage_budget_root_run_id,),
-                    )[0]
+                if len(workflow_rows) > 1:
+                    raise StorageError(
+                        StorageErrorCode.NEEDS_REPAIR,
+                        "AgentRun belongs to more than one Workflow lineage",
+                    )
+                if workflow_rows:
+                    workflow = WorkflowRun.model_validate_json(workflow_rows[0][0])
                     workflow_cap = workflow.budget_snapshot.max_agent_generation_requests
                     if (
                         candidate.purpose is ModelRequestPurpose.AGENT
                         and workflow_cap is not None
-                        and lineage_count >= workflow_cap
+                        and self.count_lineage_agent_requests(
+                            workspace_id, workflow.effective_lineage_budget_root_run_id
+                        )
+                        >= workflow_cap
                     ):
                         raise StorageError(
                             StorageErrorCode.BUDGET_EXHAUSTED,
@@ -249,6 +310,18 @@ class SqliteObservabilityJournal:
                     StorageErrorCode.NEEDS_REPAIR,
                     "AgentRun model request could not be read after admission",
                 )
+            if stored.context_manifest is not None:
+
+                def remember():
+                    if len(self._verified_tails) >= 32:
+                        self._verified_tails.pop(next(iter(self._verified_tails)))
+                    self._verified_tails[key] = (
+                        version,
+                        attempt_ordinal,
+                        stored.context_manifest.revision,
+                    )
+
+                self.backend.after_commit(remember)
             return stored
 
         return self.backend.transact(work)
@@ -264,6 +337,8 @@ class SqliteObservabilityJournal:
         usage: ModelUsage | None = None,
         cost: ModelCost | None = None,
         settled_at: datetime | None = None,
+        ended: ObservationPoint | None = None,
+        first_response: ObservationPoint | None = None,
     ) -> ModelRequestObservation:
         selected_state = ModelRequestState(state)
         if selected_state is ModelRequestState.ADMITTED:
@@ -274,12 +349,18 @@ class SqliteObservabilityJournal:
         existing = self.get_model_request(workspace_id, model_request_id)
         if existing is None:
             raise StorageError(StorageErrorCode.NOT_FOUND, "AgentRun model request is missing")
+        timing = existing.timing
+        if timing is not None and ended is not None:
+            timing = ObservationSpan(start=timing.start, end=ended, first_response=first_response)
         try:
             candidate = ModelRequestObservation.model_validate(
                 {
                     **existing.model_dump(mode="python"),
                     "state": selected_state,
-                    "settled_at": settled_at or self.backend.now(),
+                    # The settled_at_unix column is ordered by contract. The measured
+                    # UTC endpoints in timing retain any wall-clock regression.
+                    "settled_at": settled_at or max(self.backend.now(), existing.admitted_at),
+                    "timing": timing,
                     "finish_reason": (
                         ModelFinishReason(finish_reason) if finish_reason is not None else None
                     ),
@@ -310,7 +391,8 @@ class SqliteObservabilityJournal:
                 "UPDATE agent_run_model_requests SET state = ?, settled_at_unix = ?, "
                 "finish_reason = ?, error_code = ?, usage_availability = ?, input_tokens = ?, "
                 "output_tokens = ?, total_tokens = ?, cost_availability = ?, "
-                "cost_amount_minor = ?, cost_currency = ?, cost_source = ? "
+                "cost_amount_minor = ?, cost_currency = ?, cost_source = ?, "
+                "usage_details_json = ?, timing_json = ? "
                 "WHERE model_request_id = ? AND workspace_id = ? AND state = 'admitted'",
                 (
                     candidate.state.value,
@@ -325,6 +407,8 @@ class SqliteObservabilityJournal:
                     candidate.cost.amount_minor,
                     candidate.cost.currency,
                     candidate.cost.source,
+                    _optional_json(candidate.usage.details),
+                    _optional_json(candidate.timing),
                     model_request_id,
                     workspace_id,
                 ),
@@ -372,6 +456,7 @@ class SqliteObservabilityJournal:
         execution_finished: bool = False,
         goal_verification: str = "unverified",
         finalized_at: datetime | None = None,
+        timing: ObservationSpan | None = None,
     ) -> AgentRunTerminalMetrics:
         run = self._require_run(workspace_id, agent_run_id)
         task_run_id = self._task_run_id(run)
@@ -470,6 +555,7 @@ class SqliteObservabilityJournal:
             execution_finished=execution_finished,
             goal_verification=goal_verification,
             finalized_at=finalized_at or self.backend.now(),
+            timing=timing,
         )
 
         def work() -> AgentRunTerminalMetrics:
@@ -519,10 +605,58 @@ class SqliteObservabilityJournal:
         )
         return tuple(_request_from_row(row) for row in rows)
 
+    def recent_model_requests(self, workspace_id: str, agent_run_id: str, limit: int):
+        rows = self.backend.read_all(
+            f"SELECT {_REQUEST_COLUMNS}, (SELECT count(*) FROM agent_run_model_requests "
+            "WHERE workspace_id = ?1 AND agent_run_id = ?2) FROM agent_run_model_requests "
+            "WHERE workspace_id = ?1 AND agent_run_id = ?2 ORDER BY attempt_ordinal DESC LIMIT ?3",
+            (workspace_id, agent_run_id, limit),
+        )
+        return tuple(_request_from_row(row[:-1]) for row in reversed(rows)), rows[0][
+            -1
+        ] if rows else 0
+
     def get_terminal_metrics(
         self, workspace_id: str, agent_run_id: str
     ) -> AgentRunTerminalMetrics | None:
         return self._metrics_for_run(workspace_id, agent_run_id)
+
+    def turn_completion_times(
+        self, workspace_id: str, turn_ids: Sequence[str]
+    ) -> dict[str, datetime]:
+        """Return finalized AgentRun completion timestamps keyed by turn_id."""
+        unique_ids = sorted({turn_id for turn_id in turn_ids if turn_id})
+        if not unique_ids:
+            return {}
+        rows = self.backend.read_all(
+            "SELECT r.turn_id, r.terminal_metrics_json FROM agent_runs r "
+            "JOIN sessions s ON s.session_id = r.session_id "
+            "WHERE s.workspace_id = ? "
+            "AND r.turn_id IN (SELECT value FROM json_each(?)) "
+            "AND r.terminal_metrics_json IS NOT NULL "
+            "ORDER BY r.created_at_unix ASC, r.rowid ASC",
+            (workspace_id, json.dumps(unique_ids)),
+        )
+        times: dict[str, datetime] = {}
+        for row in rows:
+            stamp = _finalized_at_from_metrics_json(row[1])
+            if stamp is not None:
+                times[str(row[0])] = stamp
+        return times
+
+    def available_usage(self, workspace_id: str, agent_run_ids) -> set[str]:
+        if not agent_run_ids:
+            return set()
+        return {
+            row[0]
+            for row in self.backend.read_all(
+                "SELECT r.agent_run_id FROM agent_runs r JOIN sessions s ON s.session_id=r.session_id "
+                "WHERE s.workspace_id=? AND r.agent_run_id IN (SELECT value FROM json_each(?)) "
+                "AND CASE WHEN json_valid(r.terminal_metrics_json) THEN "
+                "json_extract(r.terminal_metrics_json,'$.usage.availability') END='available'",
+                (workspace_id, json.dumps(sorted(agent_run_ids))),
+            )
+        }
 
     def get_agent_run_observation(
         self, workspace_id: str, agent_run_id: str
@@ -532,6 +666,18 @@ class SqliteObservabilityJournal:
             return None
         task_run_id = self._task_run_id(run)
         metrics = self.get_terminal_metrics(workspace_id, agent_run_id)
+        requests = self.list_model_requests(workspace_id, agent_run_id)
+        # Finalizing metrics itself requires all admissions to be settled.
+        # A durable terminal record independently proves the turn has ended.
+        incomplete = any(item.state is ModelRequestState.ADMITTED for item in requests) and (
+            metrics is not None
+            or self.backend.read_one(
+                "SELECT 1 FROM conversation_records WHERE session_id=? AND kind='terminal' "
+                "AND json_extract(payload_json,'$.turn_id')=? LIMIT 1",
+                (run.session_id, run.turn_id),
+            )
+            is not None
+        )
         return AgentRunObservation(
             agent_run_id=run.agent_run_id,
             workspace_id=workspace_id,
@@ -542,7 +688,8 @@ class SqliteObservabilityJournal:
             created_at=run.created_at,
             terminal_metrics=metrics,
             retry_progress=self.get_retry_progress(workspace_id, agent_run_id),
-            requests=self.list_model_requests(workspace_id, agent_run_id),
+            requests=requests,
+            settlement_incomplete=incomplete,
         )
 
     def get_retry_progress(
@@ -563,8 +710,8 @@ class SqliteObservabilityJournal:
         consecutive_model_retries: int,
         total_retry_count: int,
         summary_retry_count: int,
-        retry_wait_seconds: float | None = None,
-        total_retry_wait_seconds: float | None = None,
+        retry_wait_seconds: float,
+        total_retry_wait_seconds: float,
         retry_window_started_at: datetime | None = None,
         updated_at: datetime | None = None,
     ) -> AgentRunRetryProgress:
@@ -587,13 +734,7 @@ class SqliteObservabilityJournal:
                 if (
                     candidate.total_retry_count < current.total_retry_count
                     or candidate.summary_retry_count < current.summary_retry_count
-                    or (
-                        current.total_retry_wait_seconds is not None
-                        and (
-                            candidate.total_retry_wait_seconds is None
-                            or candidate.total_retry_wait_seconds < current.total_retry_wait_seconds
-                        )
-                    )
+                    or candidate.total_retry_wait_seconds < current.total_retry_wait_seconds
                 ):
                     raise StorageError(
                         StorageErrorCode.UNAVAILABLE,
@@ -659,11 +800,16 @@ class SqliteObservabilityJournal:
     def _same_admission(
         existing: ModelRequestObservation, candidate: ModelRequestObservation
     ) -> bool:
+        manifest = existing.context_manifest
+        if manifest is not None:
+            manifest = manifest.model_copy(update={"model_request_id": candidate.model_request_id})
         return (
             existing.model_copy(
                 update={
                     "model_request_id": candidate.model_request_id,
                     "admitted_at": candidate.admitted_at,
+                    "timing": candidate.timing,
+                    "context_manifest": manifest,
                 }
             )
             == candidate
@@ -699,7 +845,6 @@ class SqliteObservabilityJournal:
             request.cost.source,
             request.purpose.value,
             _optional_json(request.prompt_evidence),
-            None,
             request.policy_schema_version,
             request.estimated_context_tokens,
             request.context_window_tokens,
@@ -707,7 +852,56 @@ class SqliteObservabilityJournal:
             request.keep_recent_tokens,
             request.accounting_basis.value if request.accounting_basis else None,
             int(request.compaction_required) if request.compaction_required is not None else None,
+            _optional_json(request.usage.details),
+            _optional_json(request.timing),
+            _optional_json(request.context_manifest),
         )
+
+    def _verify_context_lineage(self, run, candidate: ModelRequestObservation) -> None:
+        try:
+            history = self.list_model_requests(candidate.workspace_id, candidate.agent_run_id)
+            verify_context_request_chain(run.snapshot, (*history, candidate))
+            first = next(
+                (item.context_manifest for item in history if item.context_manifest is not None),
+                candidate.context_manifest,
+            )
+            revision = first.revision
+            if run.resume_of_agent_run_id is not None or revision.parent_run_digest is not None:
+                owner = run.resume_of_agent_run_id
+                seen = set()
+                parent = None
+                while owner is not None and owner not in seen:
+                    seen.add(owner)
+                    parent = next(
+                        (
+                            item.context_manifest
+                            for item in reversed(
+                                self.list_model_requests(candidate.workspace_id, owner)
+                            )
+                            if item.context_manifest is not None
+                        ),
+                        None,
+                    )
+                    if parent is not None:
+                        break
+                    ancestor = self._require_run(candidate.workspace_id, owner)
+                    owner = ancestor.resume_of_agent_run_id
+                if revision.parent_run_digest != (
+                    parent.revision.digest if parent is not None else None
+                ):
+                    raise ValueError("request context parent run lineage differs")
+        except ValueError as exc:
+            raise StorageError(
+                StorageErrorCode.NEEDS_REPAIR, "request context revision lineage differs"
+            ) from exc
+
+    def verify_context_history(self, workspace_id: str, agent_run_id: str) -> None:
+        run = self._require_run(workspace_id, agent_run_id)
+        self._verified_tails.pop((workspace_id, agent_run_id), None)
+        rows = self.list_model_requests(workspace_id, agent_run_id)
+        last = next((row for row in reversed(rows) if row.context_manifest is not None), None)
+        if last is not None:
+            self._verify_context_lineage(run, last)
 
     def _metrics_for_run(
         self, workspace_id: str, agent_run_id: str
@@ -745,7 +939,7 @@ class SqliteObservabilityJournal:
 
 
 def _usage_from_columns(
-    availability: object, input_tokens, output_tokens, total_tokens
+    availability: object, input_tokens, output_tokens, total_tokens, *, details=None
 ) -> ModelUsage:
     try:
         return ModelUsage(
@@ -753,6 +947,7 @@ def _usage_from_columns(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             total_tokens=total_tokens,
+            details=details,
         )
     except (TypeError, ValueError) as exc:
         raise StorageError(
@@ -778,22 +973,8 @@ def _retry_progress_from_json(raw: object) -> AgentRunRetryProgress:
     try:
         if not isinstance(raw, str):
             raise ValueError("retry progress payload must be text")
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise ValueError("retry progress payload must be an object")
-        if "updated_at_unix" in data:
-            value = AgentRunRetryProgress(
-                agent_run_id=str(data["agent_run_id"]),
-                workspace_id=str(data["workspace_id"]),
-                consecutive_model_retries=int(data["consecutive_model_retries"]),
-                total_retry_count=int(data["total_retry_count"]),
-                summary_retry_count=int(data["summary_retry_count"]),
-                updated_at=_from_unix(data["updated_at_unix"]),
-            )
-        else:
-            value = AgentRunRetryProgress.model_validate_json(raw)
-        return value
-    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        return AgentRunRetryProgress.model_validate_json(raw)
+    except (TypeError, ValueError) as exc:
         raise StorageError(
             StorageErrorCode.NEEDS_REPAIR, "AgentRun retry progress is not safe to read"
         ) from exc
@@ -819,17 +1000,25 @@ def _request_from_row(row: tuple[object, ...]) -> ModelRequestObservation:
             tool_calls=int(row[14]),
             finish_reason=ModelFinishReason(str(row[15])) if row[15] is not None else None,
             error_code=ModelErrorCode(str(row[16])) if row[16] is not None else None,
-            usage=_usage_from_columns(row[17], row[18], row[19], row[20]),
+            usage=_usage_from_columns(
+                row[17],
+                row[18],
+                row[19],
+                row[20],
+                details=_optional_model(row[34], ModelUsageDetails),
+            ),
             cost=_cost_from_columns(row[21], row[22], row[23], row[24]),
             purpose=ModelRequestPurpose(str(row[25])),
             prompt_evidence=_optional_model(row[26], PromptProfileEvidence),
-            policy_schema_version=int(row[28]),
-            estimated_context_tokens=int(row[29]) if row[29] is not None else None,
-            context_window_tokens=int(row[30]) if row[30] is not None else None,
-            reserve_tokens=int(row[31]) if row[31] is not None else None,
-            keep_recent_tokens=int(row[32]) if row[32] is not None else None,
-            accounting_basis=(TokenAccountingBasis(str(row[33])) if row[33] is not None else None),
-            compaction_required=_optional_bool(row[34]),
+            policy_schema_version=int(row[27]),
+            estimated_context_tokens=int(row[28]) if row[28] is not None else None,
+            context_window_tokens=int(row[29]) if row[29] is not None else None,
+            reserve_tokens=int(row[30]) if row[30] is not None else None,
+            keep_recent_tokens=int(row[31]) if row[31] is not None else None,
+            accounting_basis=(TokenAccountingBasis(str(row[32])) if row[32] is not None else None),
+            compaction_required=_optional_bool(row[33]),
+            timing=_optional_model(row[35], ObservationSpan),
+            context_manifest=_optional_model(row[36], ContextManifest),
         )
     except StorageError:
         raise
@@ -839,154 +1028,32 @@ def _request_from_row(row: tuple[object, ...]) -> ModelRequestObservation:
         ) from exc
 
 
-def _metrics_from_row(
-    row: tuple[object, ...], *, run: DurableAgentRun, task_run_id: str
-) -> AgentRunTerminalMetrics:
+def _finalized_at_from_metrics_json(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw:
+        return None
     try:
-        raw_counts = json.loads(str(row[22]))
-        if not isinstance(raw_counts, dict):
-            raise ValueError("tool terminal counts must be a mapping")
-        counts = ToolTerminalCounts.model_validate(raw_counts, strict=True)
-        canonical_counts = json.dumps(
-            counts.model_dump(mode="json"),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        if str(row[22]) != canonical_counts:
-            raise ValueError("tool terminal counts are not canonical")
-        return AgentRunTerminalMetrics(
-            agent_run_id=str(row[0]),
-            workspace_id=str(row[1]),
-            session_id=run.session_id,
-            task_run_id=task_run_id,
-            turn_id=run.turn_id,
-            finish_reason=FinishReason(str(row[2])),
-            stop_code=AgentStopCode(str(row[3])) if row[3] is not None else None,
-            stop_detail=str(row[26]) if row[26] is not None else None,
-            model_attempts=int(row[4]),
-            retry_count=int(row[5]),
-            tool_rounds=int(row[6]),
-            tool_calls=int(row[7]),
-            max_estimated_request_chars=int(row[8]),
-            request_char_budget=int(row[9]),
-            cleared_cycle_count=int(row[10]),
-            dropped_turn_count=int(row[11]),
-            dropped_cycle_count=int(row[12]),
-            dropped_record_count=int(row[13]),
-            usage=_usage_from_columns(row[14], row[15], row[16], row[17]),
-            cost=_cost_from_columns(row[18], row[19], row[20], row[21]),
-            tool_terminal_counts=counts,
-            validation_outcome=str(row[23]),
-            finalized_at=_from_unix(row[27]),
-            policy_schema_version=int(row[28]),
-            max_context_tokens=int(row[29]) if row[29] is not None else None,
-            last_context_tokens=int(row[30]) if row[30] is not None else None,
-            context_window_tokens=int(row[31]) if row[31] is not None else None,
-            reserve_tokens=int(row[32]) if row[32] is not None else None,
-            keep_recent_tokens=int(row[33]) if row[33] is not None else None,
-            accounting_basis=(TokenAccountingBasis(str(row[34])) if row[34] is not None else None),
-            compaction_count=int(row[35]),
-            overflow_recovery_count=int(row[36]),
-        )
-    except StorageError:
-        raise
-    except (IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
-        raise StorageError(
-            StorageErrorCode.NEEDS_REPAIR, "AgentRun terminal observation is not safe to read"
-        ) from exc
+        data = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    finalized_at = data.get("finalized_at")
+    if isinstance(finalized_at, str) and finalized_at:
+        try:
+            parsed = datetime.fromisoformat(finalized_at)
+            return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+        except ValueError:
+            return None
+    return None
 
 
 def _metrics_from_json(
     raw: object, *, workspace_id: str, run: DurableAgentRun, task_run_id: str
 ) -> AgentRunTerminalMetrics:
-    """Load the compact JSON projection, accepting the v44 migration shape."""
-
     try:
-        if not isinstance(raw, str):
-            raise ValueError("terminal metrics payload must be text")
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise ValueError("terminal metrics payload must be an object")
-        if "usage" in data and "cost" in data:
-            value = AgentRunTerminalMetrics.model_validate_json(raw)
-            if value.agent_run_id != run.agent_run_id or value.workspace_id != workspace_id:
-                raise ValueError("terminal metrics identity mismatch")
-            return value
-        counts_raw = data.get("tool_terminal_counts_json", "{}")
-        if isinstance(counts_raw, str):
-            counts_raw = json.loads(counts_raw)
-        counts = ToolTerminalCounts.model_validate(counts_raw, strict=True)
-        value = AgentRunTerminalMetrics(
-            agent_run_id=str(data["agent_run_id"]),
-            workspace_id=str(data["workspace_id"]),
-            session_id=run.session_id,
-            task_run_id=task_run_id,
-            turn_id=run.turn_id,
-            finish_reason=FinishReason(str(data["finish_reason"])),
-            stop_code=(AgentStopCode(str(data["stop_code"])) if data.get("stop_code") else None),
-            stop_detail=(
-                str(data["completion_reason_code"])
-                if data.get("completion_reason_code") is not None
-                else None
-            ),
-            model_attempts=int(data["model_attempts"]),
-            retry_count=int(data["retry_count"]),
-            tool_rounds=int(data["tool_rounds"]),
-            tool_calls=int(data["tool_calls"]),
-            max_estimated_request_chars=int(data["max_estimated_request_chars"]),
-            request_char_budget=int(data["request_char_budget"]),
-            cleared_cycle_count=int(data["cleared_cycle_count"]),
-            dropped_turn_count=int(data["dropped_turn_count"]),
-            dropped_cycle_count=int(data["dropped_cycle_count"]),
-            dropped_record_count=int(data["dropped_record_count"]),
-            usage=_usage_from_columns(
-                data["usage_availability"],
-                data.get("input_tokens"),
-                data.get("output_tokens"),
-                data.get("total_tokens"),
-            ),
-            cost=_cost_from_columns(
-                data["cost_availability"],
-                data.get("cost_amount_minor"),
-                data.get("cost_currency"),
-                data.get("cost_source"),
-            ),
-            tool_terminal_counts=counts,
-            validation_outcome=str(data.get("validation_outcome", "not_run")),
-            finalized_at=_from_unix(data["finalized_at_unix"]),
-            policy_schema_version=int(data.get("policy_schema_version", 2)),
-            max_context_tokens=(
-                int(data["max_context_tokens"])
-                if data.get("max_context_tokens") is not None
-                else None
-            ),
-            last_context_tokens=(
-                int(data["last_context_tokens"])
-                if data.get("last_context_tokens") is not None
-                else None
-            ),
-            context_window_tokens=(
-                int(data["context_window_tokens"])
-                if data.get("context_window_tokens") is not None
-                else None
-            ),
-            reserve_tokens=(
-                int(data["reserve_tokens"]) if data.get("reserve_tokens") is not None else None
-            ),
-            keep_recent_tokens=(
-                int(data["keep_recent_tokens"])
-                if data.get("keep_recent_tokens") is not None
-                else None
-            ),
-            accounting_basis=(
-                TokenAccountingBasis(str(data["accounting_basis"]))
-                if data.get("accounting_basis") is not None
-                else None
-            ),
-            compaction_count=int(data.get("compaction_count", 0)),
-            overflow_recovery_count=int(data.get("overflow_recovery_count", 0)),
-        )
+        value = AgentRunTerminalMetrics.model_validate_json(raw)
+        if value.session_id != run.session_id or value.task_run_id != task_run_id:
+            raise ValueError("terminal metrics subject mismatch")
         if value.agent_run_id != run.agent_run_id or value.workspace_id != workspace_id:
             raise ValueError("terminal metrics identity mismatch")
         return value

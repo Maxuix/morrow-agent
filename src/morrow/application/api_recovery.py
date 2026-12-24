@@ -22,10 +22,45 @@ from morrow.core.domain import (
     TaskOutcomeTrigger,
     TaskRunStatus,
     TurnSubmitDisposition,
+    canonical_json_bytes,
 )
 from morrow.core.recovery import RecoveryReport, RecoveryReportStatus, RecoveryResolution
 from morrow.core.store import StorageError, StorageErrorCode
-from morrow.runtime.durable_log import DurableConversationWriter, restore_conversation_log
+from morrow.runtime.conversation import ConversationLog
+from morrow.runtime.durable_log import (
+    DurableConversationWriter,
+    durable_call_id,
+    restore_conversation_log,
+)
+
+
+def _canonical_report(report: RecoveryReport) -> bytes:
+    return canonical_json_bytes(report.model_dump(mode="json"))
+
+
+def _log_matches_durable(log: ConversationLog, txn, workspace_id: str, session_id: str) -> bool:
+    durable = restore_conversation_log(txn, workspace_id, session_id).snapshot()
+    live = log.snapshot()
+    if len(durable.records) != len(live.records):
+        return False
+    if not durable.records:
+        return True
+    if durable.records[-1].sequence != live.records[-1].sequence:
+        return False
+    if type(durable.records[-1]) is not type(live.records[-1]):
+        return False
+    durable_role = getattr(getattr(durable.records[-1], "message", None), "role", None)
+    live_role = getattr(getattr(live.records[-1], "message", None), "role", None)
+    if durable_role != live_role:
+        return False
+    durable_finish = getattr(durable.records[-1], "finish_reason", None)
+    live_finish = getattr(live.records[-1], "finish_reason", None)
+    if durable_finish != live_finish:
+        return False
+    restored = ConversationLog.from_snapshot(durable)
+    return tuple(durable_call_id(cid) for cid in restored.unresolved_call_ids) == tuple(
+        durable_call_id(cid) for cid in log.unresolved_call_ids
+    )
 
 
 class RecoveryApplicationService:
@@ -33,6 +68,41 @@ class RecoveryApplicationService:
 
     def __init__(self, context: ApplicationCommandContext) -> None:
         self.context = context
+
+    def _validate_replay(
+        self,
+        receipt: ApplicationCommandReceipt,
+        *,
+        expected_session_id: str,
+        expected_report_id: str,
+        reader=None,
+    ) -> RecoveryReport:
+        api = self.context
+        if receipt.session_id != expected_session_id:
+            raise ApplicationError(
+                ApplicationErrorCode.NOT_FOUND, "Recovery report is outside this Session"
+            )
+        if receipt.operation != "recovery_resolve" or receipt.result_id != expected_report_id:
+            raise ApplicationError(
+                ApplicationErrorCode.CONFLICT,
+                "command ID was reused with a different request",
+            )
+        value = (
+            reader.get_report(api.workspace_id, receipt.result_id or "")
+            if reader is not None
+            else api._query(
+                lambda: api.journal.get_report(api.workspace_id, receipt.result_id or "")
+            )
+        )
+        if value is None:
+            raise ApplicationError(
+                ApplicationErrorCode.NEEDS_RECOVERY, "recovery result is missing"
+            )
+        if value.session_id != expected_session_id:
+            raise ApplicationError(
+                ApplicationErrorCode.NOT_FOUND, "Recovery report is outside this Session"
+            )
+        return value
 
     def resolve(
         self,
@@ -61,79 +131,127 @@ class RecoveryApplicationService:
         }
         command_id, digest, replay = api._prepare("recovery_resolve", payload, command_id)
         if replay is not None:
-            value = api._query(
-                lambda: api.journal.get_report(api.workspace_id, replay.result_id or "")
+            value = self._validate_replay(
+                replay,
+                expected_session_id=report.session_id,
+                expected_report_id=report.report_id,
             )
-            if value is None:
-                raise ApplicationError(
-                    ApplicationErrorCode.NEEDS_RECOVERY, "recovery result is missing"
-                )
             return ApplicationCommandResult(value, replay)
-        if report.status is not RecoveryReportStatus.OPEN:
-            raise ApplicationError(
-                ApplicationErrorCode.INVALID,
-                "Recovery report is already closed",
-            )
         try:
-            updated, recovery_receipt, planned = api.recovery.decide(
-                report,
-                command_id=command_id,
-                resolution=resolution,
-                item_id=item_id,
-                log=log,
-                now=api.clock(),
-            )
-            if recovery_receipt.kind == "conflict":
-                raise ApplicationError(
-                    ApplicationErrorCode.CONFLICT,
-                    "recovery command ID was reused with a different request",
-                )
-            if recovery_receipt.kind == "replay":
-                value = api._query(
-                    lambda: api.journal.get_report(api.workspace_id, recovery_receipt.report_id)
-                )
-                if value is None:
-                    raise ApplicationError(
-                        ApplicationErrorCode.NEEDS_RECOVERY, "recovery result is missing"
-                    )
-                receipt = ApplicationCommandReceipt(
-                    command_id=command_id,
-                    workspace_id=api.workspace_id,
-                    session_id=value.session_id,
-                    operation="recovery_resolve",
-                    request_digest=digest,
-                    disposition=ApplicationCommandDisposition.REPLAY,
-                    result_kind="recovery",
-                    result_id=value.report_id,
-                )
-                return ApplicationCommandResult(value, receipt)
-
             close_all = close_all or (resolution is RecoveryResolution.ABORT and item_id is None)
-            session_row = api.journal.get_session(api.workspace_id, report.session_id)
-            tracked_task_id = session_row.current_task_run_id if session_row is not None else None
 
             def work(txn):
                 resumed_agent_run_ids: list[str] = []
                 existing = api._replay_in_txn(txn, command_id, digest)
                 if existing is not None:
-                    value = txn.get_report(api.workspace_id, existing.result_id or "")
-                    if value is None:
-                        raise ApplicationError(
-                            ApplicationErrorCode.NEEDS_RECOVERY,
-                            "recovery result is missing",
-                        )
-                    return ApplicationCommandResult(value, existing), None
+                    value = self._validate_replay(
+                        existing,
+                        expected_session_id=report.session_id,
+                        expected_report_id=report.report_id,
+                        reader=txn,
+                    )
+                    return ApplicationCommandResult(value, existing), None, None, None
                 current = txn.get_report(api.workspace_id, report.report_id)
                 if current is None:
                     raise ApplicationError(
                         ApplicationErrorCode.NOT_FOUND,
                         "Recovery report is missing",
                     )
+                if current.session_id != report.session_id:
+                    raise ApplicationError(
+                        ApplicationErrorCode.NOT_FOUND,
+                        "Recovery report is outside this Session",
+                    )
+                session = txn.get_session(api.workspace_id, current.session_id)
+                if session is None:
+                    raise StorageError(StorageErrorCode.NOT_FOUND, "operational session is missing")
+                if (
+                    current.status is RecoveryReportStatus.QUARANTINED
+                    and resolution is RecoveryResolution.QUARANTINE
+                    and item_id is None
+                ):
+                    if session.health is not SessionHealth.QUARANTINED:
+                        txn.save_session(
+                            api.workspace_id,
+                            session.model_copy(update={"health": SessionHealth.QUARANTINED}),
+                        )
+                    event = api._event(
+                        txn,
+                        event_type="recovery.resolved",
+                        aggregate_kind="recovery",
+                        aggregate_id=current.report_id,
+                        payload={"status": current.status.value, "resolution": resolution.value},
+                    )
+                    receipt = api._receipt(
+                        txn,
+                        command_id=command_id,
+                        operation="recovery_resolve",
+                        digest=digest,
+                        session_id=current.session_id,
+                        result_kind="recovery",
+                        result_id=current.report_id,
+                        event_cursor=event.cursor,
+                    )
+                    return ApplicationCommandResult(current, receipt), None, None, None
                 if current.status is not RecoveryReportStatus.OPEN:
                     raise ApplicationError(
                         ApplicationErrorCode.INVALID,
                         "Recovery report is already closed",
                     )
+                if session.health is SessionHealth.QUARANTINED and not (
+                    resolution is RecoveryResolution.QUARANTINE and item_id is None
+                ):
+                    raise ApplicationError(
+                        ApplicationErrorCode.QUARANTINED,
+                        "Session is quarantined; ordinary recovery cannot clear quarantine",
+                    )
+                if _canonical_report(report) != _canonical_report(current):
+                    raise ApplicationError(
+                        ApplicationErrorCode.STALE,
+                        "Recovery report has changed; refresh before deciding",
+                    )
+                if not _log_matches_durable(log, txn, api.workspace_id, current.session_id):
+                    raise ApplicationError(
+                        ApplicationErrorCode.STALE,
+                        "Conversation log has changed; refresh before deciding",
+                    )
+                updated, recovery_receipt, planned = api.recovery.decide(
+                    current,
+                    command_id=command_id,
+                    resolution=resolution,
+                    item_id=item_id,
+                    log=log,
+                    now=api.clock(),
+                    journal=txn,
+                )
+                if recovery_receipt.kind == "conflict":
+                    raise ApplicationError(
+                        ApplicationErrorCode.CONFLICT,
+                        "recovery command ID was reused with a different request",
+                    )
+                if recovery_receipt.kind == "replay":
+                    value = txn.get_report(api.workspace_id, recovery_receipt.report_id)
+                    if value is None:
+                        raise ApplicationError(
+                            ApplicationErrorCode.NEEDS_RECOVERY, "recovery result is missing"
+                        )
+                    if value.session_id != current.session_id:
+                        raise ApplicationError(
+                            ApplicationErrorCode.NOT_FOUND,
+                            "Recovery report is outside this Session",
+                        )
+                    receipt = ApplicationCommandReceipt(
+                        command_id=command_id,
+                        workspace_id=api.workspace_id,
+                        session_id=value.session_id,
+                        operation="recovery_resolve",
+                        request_digest=digest,
+                        disposition=ApplicationCommandDisposition.REPLAY,
+                        result_kind="recovery",
+                        result_id=value.report_id,
+                    )
+                    return ApplicationCommandResult(value, receipt), None, None, None
+                tracked_task_id = session.current_task_run_id
                 value = api.recovery.commit_decision(
                     updated,
                     recovery_receipt,
@@ -142,9 +260,10 @@ class RecoveryApplicationService:
                     writer=writer,
                     close_all=close_all,
                     apply_log_projection=False,
+                    expected_report=current,
                     finalize=lambda finalize_txn, saved: self._apply_lifecycle_in_txn(
                         finalize_txn,
-                        report=report,
+                        report=current,
                         saved=saved,
                         resolution=resolution,
                         resumed_agent_run_id=resumed_agent_run_ids,
@@ -168,18 +287,26 @@ class RecoveryApplicationService:
                     event_cursor=event.cursor,
                 )
                 resumed_agent_run_id = resumed_agent_run_ids[0] if resumed_agent_run_ids else None
-                return ApplicationCommandResult(value, receipt), resumed_agent_run_id
+                return (
+                    ApplicationCommandResult(value, receipt),
+                    planned,
+                    resumed_agent_run_id,
+                    tracked_task_id,
+                )
 
             try:
-                result, resumed_agent_run_id = api._translate(lambda: api.journal.transact(work))
-                if planned is not None:
-                    log.apply_committed(planned)
-                self._sync_persistence(result.value, resumed_agent_run_id)
-                if tracked_task_id:
-                    if resolution is RecoveryResolution.ABORT and close_all:
-                        api.tasks.release_tracked(report.session_id, tracked_task_id, "cancel")
-                    elif resolution is RecoveryResolution.RESUME:
-                        api.tasks.release_tracked(report.session_id, tracked_task_id, "open")
+                result, planned, resumed_agent_run_id, tracked_task_id = api._translate(
+                    lambda: api.journal.transact(work)
+                )
+                if result.receipt.disposition is not ApplicationCommandDisposition.REPLAY:
+                    if planned is not None:
+                        log.apply_committed(planned)
+                    self._sync_persistence(result.value, resumed_agent_run_id)
+                    if tracked_task_id:
+                        if resolution is RecoveryResolution.ABORT and close_all:
+                            api.tasks.release_tracked(report.session_id, tracked_task_id, "cancel")
+                        elif resolution is RecoveryResolution.RESUME:
+                            api.tasks.release_tracked(report.session_id, tracked_task_id, "open")
                 return result
             except ApplicationError:
                 api._restore_log_projection(log, report.session_id)
@@ -248,6 +375,14 @@ class RecoveryApplicationService:
         if session is None:
             raise StorageError(StorageErrorCode.NOT_FOUND, "operational session is missing")
         if (
+            session.health is SessionHealth.QUARANTINED
+            and saved.status is not RecoveryReportStatus.QUARANTINED
+        ):
+            raise ApplicationError(
+                ApplicationErrorCode.QUARANTINED,
+                "Session is quarantined; ordinary recovery cannot clear quarantine",
+            )
+        if (
             resolution is RecoveryResolution.RESUME
             and session.lifecycle is not SessionLifecycle.ACTIVE
         ):
@@ -271,6 +406,7 @@ class RecoveryApplicationService:
                     api.workspace_id,
                     previous.snapshot,
                     prompt_assembler=getattr(api.persistence, "prompt_assembler", None),
+                    agent_run_id=previous.agent_run_id,
                 )
                 new_id = api.id_source.new_id(AGENT_RUN_ID_PREFIX)
                 runtime_instance_id = getattr(api.persistence, "runtime_instance_id", None)

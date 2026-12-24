@@ -151,6 +151,9 @@ def learning_routes(host, parse):
                                 "review_id": result.review.review_id,
                                 "review_status": result.review.status,
                                 "candidate_count": len(result.candidate_ids),
+                                "rejected_count": result.rejected_count,
+                                "duplicate_count": result.duplicate_count,
+                                "suppressed_count": result.suppressed_count,
                             }
                         else:
                             items = result if isinstance(result, tuple) else (result,)

@@ -108,4 +108,37 @@ describe('NavigationStore hash adapter', () => {
     expect(third.defaultPrevented).toBe(false)
     stop()
   })
+
+  it('guards browser back from a patch route and supports replace normalization', async () => {
+    const store = new NavigationStore()
+    const stop = store.start()
+    await store.navigate({ kind: 'patch', runId: 'wrun_parent' }, { kind: 'chat' })
+    expect(window.location.hash).toBe('#/review/wrun_parent')
+
+    let allow = false
+    let dirty = true
+    store.registerDirtyGuard({
+      isDirty: () => dirty,
+      confirmLeave: () => {
+        if (allow) dirty = false
+        return Promise.resolve(allow)
+      },
+    })
+
+    window.location.hash = '#/chat'
+    await flush()
+    expect(store.getState().location).toEqual({ kind: 'patch', runId: 'wrun_parent' })
+    expect(window.location.hash).toBe('#/review/wrun_parent')
+
+    allow = true
+    window.location.hash = '#/chat'
+    await flush()
+    expect(store.getState().location).toEqual({ kind: 'chat' })
+    expect(window.location.hash).toBe('#/chat')
+
+    store.replace({ kind: 'chat' })
+    expect(store.getState().location).toEqual({ kind: 'chat' })
+    expect(window.location.hash).toBe('#/chat')
+    stop()
+  })
 })

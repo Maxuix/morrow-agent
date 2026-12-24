@@ -8,13 +8,19 @@ tool result, SDK object or traceback is part of this module.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 from enum import StrEnum
+from functools import lru_cache
+from os import getpid
+from time import monotonic
 from typing import Literal
+from uuid import uuid4
 
 from pydantic import Field, field_validator, model_validator
 
 from morrow.core.compaction import TokenAccountingBasis
+from morrow.core.context_manifest import ContextManifest
 from morrow.core.domain import (
     AGENT_RUN_ID_PREFIX,
     SESSION_ID_PREFIX,
@@ -58,6 +64,52 @@ def _aware(value: datetime) -> datetime:
     return value
 
 
+@lru_cache(maxsize=1)
+def _process_clock_id(pid: int) -> str:
+    return uuid4().hex
+
+
+class ObservationPoint(ProtocolModel):
+    clock_domain_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    offset_seconds: float = Field(allow_inf_nan=False)
+    at_utc: datetime
+
+    _aware_timestamp = field_validator("at_utc")(_aware)
+
+    @classmethod
+    def capture(
+        cls,
+        clock: Callable[[], float] = monotonic,
+        wall: Callable[[], datetime] = utc_now,
+    ) -> ObservationPoint:
+        return cls(
+            clock_domain_id=_process_clock_id(getpid()), offset_seconds=clock(), at_utc=wall()
+        )
+
+    def elapsed_to(self, end: ObservationPoint | None) -> float | None:
+        if end is None or end.clock_domain_id != self.clock_domain_id:
+            return None
+        return (
+            end.offset_seconds - self.offset_seconds
+            if end.offset_seconds >= self.offset_seconds
+            else None
+        )
+
+
+class ObservationSpan(ProtocolModel):
+    start: ObservationPoint
+    end: ObservationPoint | None = None
+    first_response: ObservationPoint | None = None
+
+    @property
+    def seconds(self) -> float | None:
+        return self.start.elapsed_to(self.end)
+
+    @property
+    def first_response_seconds(self) -> float | None:
+        return self.start.elapsed_to(self.first_response)
+
+
 class ToolTerminalCounts(ProtocolModel):
     """Counts grouped by the durable ToolExecution terminal disposition."""
 
@@ -92,6 +144,7 @@ class ModelRequestObservation(ProtocolModel):
     attempt_ordinal: int = Field(ge=1)
     purpose: ModelRequestPurpose = ModelRequestPurpose.AGENT
     prompt_evidence: PromptProfileEvidence | None = None
+    context_manifest: ContextManifest | None = None
     state: ModelRequestState = ModelRequestState.ADMITTED
     admitted_at: datetime = Field(default_factory=utc_now)
     settled_at: datetime | None = None
@@ -115,6 +168,21 @@ class ModelRequestObservation(ProtocolModel):
     error_code: ModelErrorCode | None = None
     usage: ModelUsage = Field(default_factory=ModelUsage.unavailable)
     cost: ModelCost = Field(default_factory=ModelCost.unavailable)
+    timing: ObservationSpan | None = None
+
+    @model_validator(mode="after")
+    def consistent_context_manifest(self) -> ModelRequestObservation:
+        manifest = self.context_manifest
+        if manifest is not None:
+            if (
+                manifest.model_request_id != self.model_request_id
+                or manifest.agent_run_id != self.agent_run_id
+            ):
+                raise ValueError("request context manifest identity differs")
+            if self.prompt_evidence is None:
+                raise ValueError("request context manifest has no prompt evidence")
+            manifest.verify_evidence(self.prompt_evidence)
+        return self
 
     @field_validator("model_request_id")
     @classmethod
@@ -218,6 +286,7 @@ class AgentRunTerminalMetrics(ProtocolModel):
     )
     execution_finished: bool = False
     goal_verification: Literal["verified", "unverified"] = "unverified"
+    timing: ObservationSpan | None = None
     finalized_at: datetime = Field(default_factory=utc_now)
 
     @field_validator("agent_run_id")
@@ -272,8 +341,8 @@ class AgentRunRetryProgress(ProtocolModel):
     consecutive_model_retries: int = Field(default=0, ge=0)
     total_retry_count: int = Field(default=0, ge=0)
     summary_retry_count: int = Field(default=0, ge=0)
-    retry_wait_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
-    total_retry_wait_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    retry_wait_seconds: float = Field(ge=0, allow_inf_nan=False)
+    total_retry_wait_seconds: float = Field(ge=0, allow_inf_nan=False)
     retry_window_started_at: datetime | None = None
     updated_at: datetime = Field(default_factory=utc_now)
 
@@ -303,13 +372,7 @@ class AgentRunRetryProgress(ProtocolModel):
             raise ValueError("consecutive model retries cannot exceed total retries")
         if self.summary_retry_count > self.total_retry_count:
             raise ValueError("summary retries cannot exceed total retries")
-        if (self.retry_wait_seconds is None) != (self.total_retry_wait_seconds is None):
-            raise ValueError("retry wait counters must be recorded together")
-        if (
-            self.retry_wait_seconds is not None
-            and self.total_retry_wait_seconds is not None
-            and self.retry_wait_seconds > self.total_retry_wait_seconds
-        ):
+        if self.retry_wait_seconds > self.total_retry_wait_seconds:
             raise ValueError("current retry wait cannot exceed total retry wait")
         return self
 
@@ -326,6 +389,7 @@ class AgentRunObservation(ProtocolModel):
     created_at: datetime
     terminal_metrics: AgentRunTerminalMetrics | None = None
     retry_progress: AgentRunRetryProgress | None = None
+    settlement_incomplete: bool = False
     requests: tuple[ModelRequestObservation, ...] = ()
 
     @field_validator("agent_run_id")
