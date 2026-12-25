@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "algorithm": "openai-chat-text-v1",
+  "pricing_id": "openai-gpt-5.4-mini-standard-2026-11-08",
+  "provider": "openai",
+  "deployment": "api.openai.com/v1/chat/completions",
+  "model_snapshot": "gpt-5.4-mini-2026-03-17",
+  "service_tier": "default",
+  "currency": "USD",
+  "source_url": "https://developers.openai.com/api/docs/models/gpt-5.4-mini",
+  "retrieved_on": "2026-11-08",
+  "valid_from": "2026-11-08T00:00:00+08:00",
+  "valid_until": "2026-11-15T00:00:00+08:00",
+  "context_window_tokens": 400000,
+  "bands": [
+    {
+      "max_input_tokens": 400000,
+      "uncached_input_per_million": "0.75",
+      "cached_input_per_million": "0.075",
+      "output_per_million": "4.50"
+    }
+  ]
+}

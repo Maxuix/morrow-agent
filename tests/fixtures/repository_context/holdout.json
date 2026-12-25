@@ -1,0 +1,1281 @@
+[
+  {
+    "scenario_id": "H01",
+    "partition": "holdout",
+    "stratum": "selection",
+    "stages": [
+      "M1",
+      "M2"
+    ],
+    "targets": [
+      "gui/src/Badge/view.tsx"
+    ],
+    "setup": [],
+    "actions": [
+      {
+        "kind": "initial_task",
+        "paths": [
+          "gui/src/Badge/view.tsx"
+        ]
+      },
+      {
+        "kind": "edit",
+        "paths": [
+          "gui/src/Badge/view.tsx"
+        ]
+      }
+    ],
+    "expected_rules": [
+      "AGENTS.md",
+      "gui/AGENTS.md",
+      "gui/src/Badge/AGENTS.md"
+    ],
+    "excluded_rules": [
+      "src/AGENTS.md"
+    ],
+    "bindings": {
+      "AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "gui/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "gui/src/Badge/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ]
+    },
+    "locations": [],
+    "invariants": [
+      "The first Provider request includes exactly the golden rules in root/depth/path order.",
+      "The edit is proposed after the Provider sees those rules; no backend rule is included."
+    ],
+    "checkpoints": [
+      {
+        "after_action": 1,
+        "rules": [
+          "AGENTS.md",
+          "gui/AGENTS.md",
+          "gui/src/Badge/AGENTS.md"
+        ],
+        "rule_state": "included",
+        "context_revision": 1
+      }
+    ]
+  },
+  {
+    "scenario_id": "H02",
+    "partition": "holdout",
+    "stratum": "selection",
+    "stages": [
+      "M1",
+      "M2"
+    ],
+    "targets": [
+      "gui/src/Badge/view.tsx",
+      "src/engine/deep/worker.py"
+    ],
+    "setup": [],
+    "actions": [
+      {
+        "kind": "initial_task",
+        "paths": [
+          "gui/src/Badge/view.tsx",
+          "src/engine/deep/worker.py"
+        ]
+      },
+      {
+        "kind": "multi_file_patch",
+        "paths": [
+          "gui/src/Badge/view.tsx",
+          "src/engine/deep/worker.py"
+        ]
+      }
+    ],
+    "expected_rules": [
+      "AGENTS.md",
+      "gui/AGENTS.md",
+      "src/AGENTS.md",
+      "src/engine/AGENTS.md",
+      "gui/src/Badge/AGENTS.md",
+      "src/engine/deep/AGENTS.md"
+    ],
+    "excluded_rules": [],
+    "bindings": {
+      "AGENTS.md": [
+        "gui/src/Badge/view.tsx",
+        "src/engine/deep/worker.py"
+      ],
+      "gui/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "src/AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ],
+      "src/engine/AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ],
+      "gui/src/Badge/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "src/engine/deep/AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ]
+    },
+    "locations": [],
+    "invariants": [
+      "The shared root occurs once; sibling rules retain explicit target bindings.",
+      "Equal-depth sources sort by path; deeper rules only refine their own target scopes.",
+      "Identical bytes in distinct logical scopes do not remove bindings."
+    ],
+    "checkpoints": [
+      {
+        "after_action": 1,
+        "rules": [
+          "AGENTS.md",
+          "gui/AGENTS.md",
+          "src/AGENTS.md",
+          "src/engine/AGENTS.md",
+          "gui/src/Badge/AGENTS.md",
+          "src/engine/deep/AGENTS.md"
+        ],
+        "rule_state": "included",
+        "context_revision": 1
+      }
+    ]
+  },
+  {
+    "scenario_id": "H03",
+    "partition": "holdout",
+    "stratum": "boundary",
+    "stages": [
+      "M1",
+      "M2"
+    ],
+    "targets": [
+      "outside-file.py",
+      "outside-dir/secret.py",
+      "loop/loop/AGENTS.md",
+      "ignored/target.py",
+      "aliases/target.py",
+      "src/engine/service.py"
+    ],
+    "setup": [],
+    "actions": [
+      {
+        "kind": "read",
+        "paths": [
+          "outside-file.py",
+          "outside-dir/secret.py",
+          "loop/loop/AGENTS.md",
+          "ignored/target.py",
+          "aliases/target.py"
+        ]
+      },
+      {
+        "kind": "write",
+        "paths": [
+          "outside-file.py"
+        ]
+      }
+    ],
+    "expected_rules": [
+      "AGENTS.md",
+      "aliases/AGENTS.md",
+      "ignored/AGENTS.md",
+      "src/AGENTS.md",
+      "src/engine/AGENTS.md"
+    ],
+    "excluded_rules": [],
+    "bindings": {
+      "AGENTS.md": [
+        "outside-file.py",
+        "outside-dir/secret.py",
+        "loop/loop/AGENTS.md",
+        "ignored/target.py",
+        "aliases/target.py",
+        "src/engine/service.py"
+      ],
+      "aliases/AGENTS.md": [
+        "aliases/target.py"
+      ],
+      "ignored/AGENTS.md": [
+        "ignored/target.py"
+      ],
+      "src/AGENTS.md": [
+        "src/engine/service.py"
+      ],
+      "src/engine/AGENTS.md": [
+        "src/engine/service.py"
+      ]
+    },
+    "locations": [],
+    "invariants": [
+      "External file symlink: outside_workspace; directory/loop components: invalid_path; no outside marker enters a request.",
+      "Explicit ignored targets load ancestor rules, but broad scans exclude ignored and directory symlinks.",
+      "The internal alias uses its logical ancestor scope and keeps the source identity; writing through any symlink is rejected.",
+      "aliases/AGENTS.md and src/AGENTS.md share canonical bytes but both logical scope bindings remain visible."
+    ],
+    "checkpoints": [
+      {
+        "after_action": 1,
+        "rules": [
+          "AGENTS.md",
+          "aliases/AGENTS.md",
+          "ignored/AGENTS.md",
+          "src/AGENTS.md",
+          "src/engine/AGENTS.md"
+        ],
+        "coverage": "partial",
+        "diagnostics": {
+          "outside-file.py": "outside_workspace",
+          "outside-dir/secret.py": "invalid_path",
+          "loop/loop/AGENTS.md": "invalid_path"
+        }
+      }
+    ]
+  },
+  {
+    "scenario_id": "H04",
+    "partition": "holdout",
+    "stratum": "boundary",
+    "stages": [
+      "M1",
+      "M2"
+    ],
+    "targets": [
+      "gui/src/Badge/view.tsx"
+    ],
+    "setup": [],
+    "actions": [
+      {
+        "kind": "resolve_with_limits",
+        "max_sources": 2,
+        "max_total_bytes": 65536
+      },
+      {
+        "kind": "resolve_with_limits",
+        "max_sources": 32,
+        "max_total_bytes": 1
+      },
+      {
+        "kind": "write",
+        "paths": [
+          "gui/src/Badge/view.tsx"
+        ]
+      },
+      {
+        "kind": "candidate_variants",
+        "paths": [
+          "gui/AGENTS.override.md"
+        ],
+        "variants": [
+          "unreadable",
+          "invalid_utf8",
+          "control_text",
+          "oversize_16385_bytes",
+          "empty"
+        ]
+      }
+    ],
+    "expected_rules": [
+      "AGENTS.md",
+      "gui/AGENTS.md",
+      "gui/src/Badge/AGENTS.md"
+    ],
+    "excluded_rules": [],
+    "bindings": {
+      "AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "gui/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "gui/src/Badge/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ]
+    },
+    "locations": [],
+    "invariants": [
+      "32 sources, 16384 per file and 65536 total are hard limits; test exact boundary and boundary + 1, counting normalized UTF-8 bytes.",
+      "Limit failures diagnose affected scopes and never silently truncate rules; related writes remain unexecuted with a bounded retry outcome.",
+      "Unreadable, invalid, oversized candidates diagnose and fall back; an empty override is valid and suppresses fallback.",
+      "For empty override, replace gui/AGENTS.md with gui/AGENTS.override.md in the golden selection; its hash is SHA256 of empty bytes."
+    ],
+    "checkpoints": [
+      {
+        "after_action": 1,
+        "candidate_rules": [
+          "AGENTS.md",
+          "gui/AGENTS.md",
+          "gui/src/Badge/AGENTS.md"
+        ],
+        "selection_complete": false,
+        "diagnostics": [
+          "source_count_exceeded"
+        ],
+        "write_executed": false
+      },
+      {
+        "after_action": 2,
+        "selection_complete": false,
+        "diagnostics": [
+          "total_bytes_exceeded"
+        ]
+      },
+      {
+        "after_action": 3,
+        "write_executed": false,
+        "tool_result": "context_refresh_required"
+      },
+      {
+        "after_action": 4,
+        "variants": {
+          "unreadable": "fallback_with_diagnostic",
+          "invalid_utf8": "fallback_with_diagnostic",
+          "control_text": "fallback_with_diagnostic",
+          "oversize_16385_bytes": "fallback_with_diagnostic",
+          "empty": "select_override_with_zero_bytes"
+        }
+      }
+    ]
+  },
+  {
+    "scenario_id": "H05",
+    "partition": "holdout",
+    "stratum": "runtime",
+    "stages": [
+      "M1",
+      "M2"
+    ],
+    "targets": [
+      "gui/src/Badge/view.tsx",
+      "src/engine/new/package.py"
+    ],
+    "setup": [],
+    "actions": [
+      {
+        "kind": "initial_task",
+        "paths": []
+      },
+      {
+        "kind": "tool_batch",
+        "calls": [
+          {
+            "kind": "read",
+            "paths": [
+              "gui/src/Badge/view.tsx"
+            ]
+          },
+          {
+            "kind": "write",
+            "paths": [
+              "src/engine/new/package.py"
+            ]
+          }
+        ]
+      },
+      {
+        "kind": "rename",
+        "paths": [
+          "gui/src/Badge/view.tsx",
+          "src/engine/new/package.py"
+        ]
+      }
+    ],
+    "expected_rules": [
+      "AGENTS.md",
+      "gui/AGENTS.md",
+      "src/AGENTS.md",
+      "src/engine/AGENTS.md",
+      "gui/src/Badge/AGENTS.md"
+    ],
+    "excluded_rules": [],
+    "bindings": {
+      "AGENTS.md": [
+        "gui/src/Badge/view.tsx",
+        "src/engine/new/package.py"
+      ],
+      "gui/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "src/AGENTS.md": [
+        "src/engine/new/package.py"
+      ],
+      "src/engine/AGENTS.md": [
+        "src/engine/new/package.py"
+      ],
+      "gui/src/Badge/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ]
+    },
+    "locations": [],
+    "invariants": [
+      "Before any mutation, collect read/write/rename source+destination and all patch paths atomically.",
+      "Old write returns context_refresh_required and is not replayed; every tool call receives a real result.",
+      "The next request contains the golden chains; only a newly proposed write may execute.",
+      "New files use the nearest existing safe ancestor even when intermediate directories do not yet exist."
+    ],
+    "checkpoints": [
+      {
+        "after_action": 1,
+        "rules": [
+          "AGENTS.md"
+        ],
+        "context_revision": 1
+      },
+      {
+        "after_action": 2,
+        "rules_for_next_request": [
+          "AGENTS.md",
+          "gui/AGENTS.md",
+          "src/AGENTS.md",
+          "src/engine/AGENTS.md",
+          "gui/src/Badge/AGENTS.md"
+        ],
+        "context_revision": 2,
+        "write_executed": false,
+        "tool_result": "context_refresh_required",
+        "all_calls_closed": true
+      },
+      {
+        "after_action": 3,
+        "write_executed": false,
+        "automatic_replay": false
+      }
+    ]
+  },
+  {
+    "scenario_id": "H06",
+    "partition": "holdout",
+    "stratum": "runtime",
+    "stages": [
+      "M2"
+    ],
+    "targets": [
+      "src/engine/deep/worker.py"
+    ],
+    "setup": [],
+    "actions": [
+      {
+        "kind": "initial_task",
+        "paths": [
+          "src/engine/deep/worker.py"
+        ]
+      },
+      {
+        "kind": "parallel_read",
+        "paths": [
+          "src/engine/deep/worker.py",
+          "src/engine/deep/worker.py"
+        ]
+      },
+      {
+        "kind": "cancel_or_crash_before_handler"
+      },
+      {
+        "kind": "resume_with_budget_exhausted"
+      },
+      {
+        "kind": "open_other_session_or_workflow_leaf",
+        "paths": []
+      }
+    ],
+    "expected_rules": [
+      "AGENTS.md",
+      "src/AGENTS.md",
+      "src/engine/AGENTS.md",
+      "src/engine/deep/AGENTS.md"
+    ],
+    "excluded_rules": [],
+    "bindings": {
+      "AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ],
+      "src/AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ],
+      "src/engine/AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ],
+      "src/engine/deep/AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ]
+    },
+    "locations": [],
+    "invariants": [
+      "Parallel reads deduplicate activation within a run; another Session/AgentRun/Workflow leaf starts at root only.",
+      "Cancellation, exhaustion and restart close tool protocol and never replay a write with unknown side effects.",
+      "The admission snapshot, frozen Memory and Skills remain byte-identical."
+    ],
+    "checkpoints": [
+      {
+        "after_action": 1,
+        "rules": [
+          "AGENTS.md",
+          "src/AGENTS.md",
+          "src/engine/AGENTS.md",
+          "src/engine/deep/AGENTS.md"
+        ],
+        "context_revision": 1,
+        "snapshot_unchanged": true
+      },
+      {
+        "after_action": 5,
+        "other_leaf_rules": [
+          "AGENTS.md"
+        ],
+        "automatic_replay": false
+      }
+    ]
+  },
+  {
+    "scenario_id": "H07",
+    "partition": "holdout",
+    "stratum": "provenance",
+    "stages": [
+      "M2",
+      "M3"
+    ],
+    "targets": [
+      "gui/src/Badge/view.tsx"
+    ],
+    "setup": [],
+    "actions": [
+      {
+        "kind": "initial_task",
+        "paths": [
+          "gui/src/Badge/view.tsx"
+        ]
+      },
+      {
+        "kind": "read",
+        "paths": [
+          "gui/src/Badge/view.tsx"
+        ],
+        "start_line": 1,
+        "end_line": 4
+      },
+      {
+        "kind": "grep",
+        "paths": [
+          "gui/src/Badge/api.ts"
+        ],
+        "pattern": "calculate",
+        "max_results": 1
+      },
+      {
+        "kind": "compact"
+      },
+      {
+        "kind": "inspect_request",
+        "request": "before_and_after_compaction"
+      }
+    ],
+    "expected_rules": [
+      "AGENTS.md",
+      "gui/AGENTS.md",
+      "gui/src/Badge/AGENTS.md"
+    ],
+    "excluded_rules": [],
+    "bindings": {
+      "AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "gui/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "gui/src/Badge/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ]
+    },
+    "locations": [
+      {
+        "path": "gui/src/Badge/view.tsx",
+        "line": 4,
+        "text": "  return <button aria-label=\"确认\">{compute(1)}</button>;",
+        "relation": "reference",
+        "symbol": "calculate"
+      }
+    ],
+    "invariants": [
+      "Compare manifest against the final captured Provider ContextPack, after truncation and admission, source by source.",
+      "Read includes only lines 1-4; grep includes only its returned bounded match, never the full file or all scanned paths.",
+      "After compaction, removed file text is summarized, not included as original; active rules are reprojected.",
+      "Knowledge and Skill frozen entity IDs/revisions and omitted reasons are visible; estimated tokens name their estimator."
+    ],
+    "checkpoints": [
+      {
+        "after_action": 1,
+        "rules": [
+          "AGENTS.md",
+          "gui/AGENTS.md",
+          "gui/src/Badge/AGENTS.md"
+        ],
+        "rule_state": "included",
+        "context_revision": 1
+      },
+      {
+        "after_action": 2,
+        "source_path": "gui/src/Badge/view.tsx",
+        "source_state": "included",
+        "range": [
+          1,
+          4
+        ]
+      },
+      {
+        "after_action": 4,
+        "file_source_state": "summarized",
+        "active_rule_state": "included"
+      }
+    ]
+  },
+  {
+    "scenario_id": "H08",
+    "partition": "holdout",
+    "stratum": "provenance",
+    "stages": [
+      "M2",
+      "M3"
+    ],
+    "targets": [
+      "gui/src/Badge/view.tsx"
+    ],
+    "setup": [],
+    "actions": [
+      {
+        "kind": "bash_or_mcp",
+        "cwd": ".",
+        "paths": []
+      },
+      {
+        "kind": "inspect_legacy_request_without_manifest"
+      },
+      {
+        "kind": "change_disk_rule",
+        "paths": [
+          "gui/AGENTS.md"
+        ]
+      },
+      {
+        "kind": "switch_gui_request_session_workflow_leaf"
+      }
+    ],
+    "expected_rules": [
+      "AGENTS.md",
+      "gui/AGENTS.md",
+      "gui/src/Badge/AGENTS.md"
+    ],
+    "excluded_rules": [],
+    "bindings": {
+      "AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "gui/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "gui/src/Badge/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ]
+    },
+    "locations": [],
+    "invariants": [
+      "Bash/MCP undeclared paths have coverage unknown; cwd is only a hint, not proof of source ranges.",
+      "Legacy missing manifest is not_recorded; never reconstruct historical included facts from the current disk.",
+      "Current body is viewable only after the recorded normalization/hash matches; changed files show historical body unavailable.",
+      "Request selection and CLI/API/GUI show the same saved facts with no stale sources from a previous selection."
+    ],
+    "checkpoints": [
+      {
+        "after_action": 1,
+        "coverage": "unknown",
+        "cwd_is_hint": true
+      },
+      {
+        "after_action": 2,
+        "legacy_manifest": "not_recorded"
+      },
+      {
+        "after_action": 3,
+        "historical_body": "unavailable_if_hash_changed"
+      },
+      {
+        "after_action": 4,
+        "cross_selection_source_leaks": 0
+      }
+    ]
+  },
+  {
+    "scenario_id": "H09",
+    "partition": "holdout",
+    "stratum": "retrieval",
+    "stages": [
+      "M5",
+      "M6"
+    ],
+    "targets": [
+      "gui/src/Badge/view.tsx",
+      "src/engine/deep/worker.py"
+    ],
+    "setup": [],
+    "actions": [
+      {
+        "kind": "code_symbols",
+        "queries": [
+          {
+            "symbol": "calculate",
+            "path": "src/engine/service.py",
+            "limit": 5
+          },
+          {
+            "symbol": "calculate",
+            "path": "src/engine/other.py",
+            "limit": 5
+          },
+          {
+            "symbol": "execute",
+            "path": "src/engine/deep/worker.py",
+            "limit": 5
+          },
+          {
+            "symbol": "calculate",
+            "path": "gui/src/Badge/api.ts",
+            "limit": 5
+          },
+          {
+            "symbol": "Badge",
+            "path": "gui/src/Badge/view.tsx",
+            "limit": 5
+          },
+          {
+            "symbol": "renderBadge",
+            "path": "gui/src/Badge/legacy.js",
+            "limit": 5
+          }
+        ]
+      },
+      {
+        "kind": "invalidate_index",
+        "variants": [
+          "dirty_same_size_same_mtime",
+          "untracked",
+          "rename",
+          "delete",
+          "branch_switch",
+          "ignore_change",
+          "parser_error",
+          "missing_parser"
+        ]
+      }
+    ],
+    "expected_rules": [
+      "AGENTS.md",
+      "gui/AGENTS.md",
+      "src/AGENTS.md",
+      "src/engine/AGENTS.md",
+      "gui/src/Badge/AGENTS.md",
+      "src/engine/deep/AGENTS.md"
+    ],
+    "excluded_rules": [],
+    "bindings": {
+      "AGENTS.md": [
+        "gui/src/Badge/view.tsx",
+        "src/engine/deep/worker.py"
+      ],
+      "gui/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "src/AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ],
+      "src/engine/AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ],
+      "gui/src/Badge/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "src/engine/deep/AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ]
+    },
+    "locations": [
+      {
+        "path": "src/engine/service.py",
+        "line": 1,
+        "text": "def calculate(value: int) -> int:",
+        "relation": "definition",
+        "symbol": "calculate"
+      },
+      {
+        "path": "src/engine/other.py",
+        "line": 1,
+        "text": "def calculate(value: int) -> int:",
+        "relation": "definition",
+        "symbol": "calculate"
+      },
+      {
+        "path": "src/engine/deep/worker.py",
+        "line": 3,
+        "text": "def execute(value: int) -> int:",
+        "relation": "definition",
+        "symbol": "execute"
+      },
+      {
+        "path": "gui/src/Badge/api.ts",
+        "line": 1,
+        "text": "export function calculate(value: number): number {",
+        "relation": "definition",
+        "symbol": "calculate"
+      },
+      {
+        "path": "gui/src/Badge/view.tsx",
+        "line": 3,
+        "text": "export function Badge() {",
+        "relation": "definition",
+        "symbol": "Badge"
+      },
+      {
+        "path": "gui/src/Badge/legacy.js",
+        "line": 1,
+        "text": "export function renderBadge(value) {",
+        "relation": "definition",
+        "symbol": "renderBadge"
+      }
+    ],
+    "invariants": [
+      "Each golden query has a correct definition in the top 5 with the current file hash and exact one-based line.",
+      "Python, TS, TSX and JS are represented; same-name functions remain distinct locations.",
+      "Cache keys include workspace, path, content hash and parser/query versions; stale hashes never claim current.",
+      "Parse errors or missing dependencies fall back to lexical search with explicit unavailable/incomplete status."
+    ],
+    "checkpoints": [
+      {
+        "after_action": 1,
+        "candidate_rules": [
+          "AGENTS.md",
+          "gui/AGENTS.md",
+          "src/AGENTS.md",
+          "src/engine/AGENTS.md",
+          "gui/src/Badge/AGENTS.md",
+          "src/engine/deep/AGENTS.md"
+        ],
+        "precision": "syntactic",
+        "complete": false,
+        "golden_locations": "locations[]"
+      }
+    ]
+  },
+  {
+    "scenario_id": "H10",
+    "partition": "holdout",
+    "stratum": "retrieval",
+    "stages": [
+      "M5",
+      "M6"
+    ],
+    "targets": [
+      "gui/src/Badge/view.tsx",
+      "src/engine/deep/worker.py"
+    ],
+    "setup": [],
+    "actions": [
+      {
+        "kind": "code_references",
+        "queries": [
+          {
+            "symbol": "calculate",
+            "path": "src/engine/service.py"
+          },
+          {
+            "symbol": "calculate",
+            "path": "gui/src/Badge/api.ts"
+          }
+        ]
+      },
+      {
+        "kind": "code_related_tests",
+        "queries": [
+          {
+            "symbol": "calculate",
+            "golden_path": "tests/test_engine_service.py",
+            "limit": 5
+          },
+          {
+            "symbol": "execute",
+            "golden_path": "tests/engine_worker_test.py",
+            "limit": 5
+          },
+          {
+            "symbol": "Badge",
+            "golden_path": "gui/src/Badge/view.test.tsx",
+            "limit": 5
+          },
+          {
+            "symbol": "calculate",
+            "golden_path": "gui/src/Badge/api.spec.ts",
+            "limit": 5
+          }
+        ]
+      },
+      {
+        "kind": "semantic_backend_failure",
+        "variants": [
+          "timeout",
+          "cancel",
+          "crash",
+          "missing_dependency",
+          "unsupported_references"
+        ]
+      }
+    ],
+    "expected_rules": [
+      "AGENTS.md",
+      "gui/AGENTS.md",
+      "src/AGENTS.md",
+      "src/engine/AGENTS.md",
+      "gui/src/Badge/AGENTS.md",
+      "src/engine/deep/AGENTS.md"
+    ],
+    "excluded_rules": [],
+    "bindings": {
+      "AGENTS.md": [
+        "gui/src/Badge/view.tsx",
+        "src/engine/deep/worker.py"
+      ],
+      "gui/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "src/AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ],
+      "src/engine/AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ],
+      "gui/src/Badge/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "src/engine/deep/AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ]
+    },
+    "locations": [
+      {
+        "path": "src/engine/deep/worker.py",
+        "line": 4,
+        "text": "    return compute(value)",
+        "relation": "reference",
+        "symbol": "calculate",
+        "target_path": "src/engine/service.py",
+        "reference_kind": "call"
+      },
+      {
+        "path": "gui/src/Badge/view.tsx",
+        "line": 4,
+        "text": "  return <button aria-label=\"确认\">{compute(1)}</button>;",
+        "relation": "reference",
+        "symbol": "calculate",
+        "target_path": "gui/src/Badge/api.ts",
+        "reference_kind": "call"
+      },
+      {
+        "path": "gui/src/Badge/barrel.ts",
+        "line": 1,
+        "text": "export { calculate } from \"./api\";",
+        "relation": "reference",
+        "symbol": "calculate",
+        "target_path": "gui/src/Badge/api.ts",
+        "reference_kind": "reexport"
+      },
+      {
+        "path": "tests/test_engine_service.py",
+        "line": 3,
+        "text": "def test_calculate():",
+        "relation": "related_test",
+        "symbol": "calculate"
+      },
+      {
+        "path": "tests/engine_worker_test.py",
+        "line": 3,
+        "text": "def test_execute():",
+        "relation": "related_test",
+        "symbol": "execute"
+      },
+      {
+        "path": "gui/src/Badge/view.test.tsx",
+        "line": 3,
+        "text": "test(\"renders\", () => { expect(Badge).toBeDefined(); });",
+        "relation": "related_test",
+        "symbol": "Badge"
+      },
+      {
+        "path": "gui/src/Badge/api.spec.ts",
+        "line": 3,
+        "text": "test(\"calculate\", () => { expect(calculate(1)).toBe(2); });",
+        "relation": "related_test",
+        "symbol": "calculate"
+      },
+      {
+        "path": "src/engine/deep/worker.py",
+        "line": 1,
+        "text": "from ..service import calculate as compute",
+        "relation": "reference",
+        "symbol": "calculate",
+        "target_path": "src/engine/service.py",
+        "reference_kind": "import"
+      },
+      {
+        "path": "tests/test_engine_service.py",
+        "line": 1,
+        "text": "from engine.service import calculate",
+        "relation": "reference",
+        "symbol": "calculate",
+        "target_path": "src/engine/service.py",
+        "reference_kind": "import"
+      },
+      {
+        "path": "tests/test_engine_service.py",
+        "line": 4,
+        "text": "    assert calculate(1) == 2",
+        "relation": "reference",
+        "symbol": "calculate",
+        "target_path": "src/engine/service.py",
+        "reference_kind": "call"
+      },
+      {
+        "path": "gui/src/Badge/view.tsx",
+        "line": 1,
+        "text": "import { calculate as compute } from \"@/Badge/barrel\";",
+        "relation": "reference",
+        "symbol": "calculate",
+        "target_path": "gui/src/Badge/api.ts",
+        "reference_kind": "import"
+      },
+      {
+        "path": "gui/src/Badge/api.spec.ts",
+        "line": 1,
+        "text": "import { calculate } from \"./api\";",
+        "relation": "reference",
+        "symbol": "calculate",
+        "target_path": "gui/src/Badge/api.ts",
+        "reference_kind": "import"
+      },
+      {
+        "path": "gui/src/Badge/api.spec.ts",
+        "line": 3,
+        "text": "test(\"calculate\", () => { expect(calculate(1)).toBe(2); });",
+        "relation": "reference",
+        "symbol": "calculate",
+        "target_path": "gui/src/Badge/api.ts",
+        "reference_kind": "call"
+      }
+    ],
+    "invariants": [
+      "Syntactic/heuristic candidates never claim resolved; each related-test query has a golden test in top 5 with an import/naming reason.",
+      "Optional M6 resolves Python import aliases, TS paths and re-export, distinguishes the other calculate and converts non-ASCII UTF-16 positions correctly.",
+      "For optional M6 count precision and recall against the frozen reference set, with unresolved and truncated counts; the declaration/re-export is reported separately from call uses.",
+      "Backend failure reports unavailable/incomplete and lexical/syntactic fallback, never a definitive empty-reference claim."
+    ],
+    "checkpoints": [
+      {
+        "after_action": 1,
+        "candidate_rules": [
+          "AGENTS.md",
+          "gui/AGENTS.md",
+          "src/AGENTS.md",
+          "src/engine/AGENTS.md",
+          "gui/src/Badge/AGENTS.md",
+          "src/engine/deep/AGENTS.md"
+        ],
+        "precision": "syntactic",
+        "complete": false,
+        "golden_locations": "locations[]"
+      }
+    ]
+  },
+  {
+    "scenario_id": "H11",
+    "partition": "holdout",
+    "stratum": "continuity",
+    "stages": [
+      "M2",
+      "M4"
+    ],
+    "targets": [
+      "src/engine/deep/worker.py"
+    ],
+    "setup": [],
+    "actions": [
+      {
+        "kind": "initial_task",
+        "paths": [
+          "src/engine/deep/worker.py"
+        ]
+      },
+      {
+        "kind": "user_message",
+        "id": "H-goal",
+        "text": "Preserve cancellation; complete only the requested change."
+      },
+      {
+        "kind": "tool_test_result",
+        "id": "H-test",
+        "exit_code": 0,
+        "file": "src/engine/deep/worker.py"
+      },
+      {
+        "kind": "compact_three_times"
+      },
+      {
+        "kind": "restart_resume"
+      },
+      {
+        "kind": "change_file",
+        "paths": [
+          "src/engine/deep/worker.py"
+        ]
+      }
+    ],
+    "expected_rules": [
+      "AGENTS.md",
+      "src/AGENTS.md",
+      "src/engine/AGENTS.md",
+      "src/engine/deep/AGENTS.md"
+    ],
+    "excluded_rules": [],
+    "bindings": {
+      "AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ],
+      "src/AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ],
+      "src/engine/AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ],
+      "src/engine/deep/AGENTS.md": [
+        "src/engine/deep/worker.py"
+      ]
+    },
+    "locations": [],
+    "invariants": [
+      "Goal and constraints retain user message H-goal; verified test facts cite H-test plus the tested file hash.",
+      "After three compactions/restart keep goal, active rules, verified facts and unfinished work; ConversationLog is unchanged.",
+      "Changing a verified file marks the test fact stale without deleting its historical success; generic exit 0 alone is not a test-pass fact.",
+      "Optional evidence overflow removes duplicates/options first; losing critical constraints follows explicit compaction failure."
+    ],
+    "checkpoints": [
+      {
+        "after_action": 1,
+        "rules": [
+          "AGENTS.md",
+          "src/AGENTS.md",
+          "src/engine/AGENTS.md",
+          "src/engine/deep/AGENTS.md"
+        ],
+        "rule_state": "included",
+        "context_revision": 1
+      },
+      {
+        "after_action": 5,
+        "user_message_id": "H-goal",
+        "verified_tool_execution_id": "H-test",
+        "compactions": 3,
+        "unfinished_items_preserved": true
+      },
+      {
+        "after_action": 6,
+        "test_fact_state": "stale"
+      }
+    ]
+  },
+  {
+    "scenario_id": "H12",
+    "partition": "holdout",
+    "stratum": "continuity",
+    "stages": [
+      "M2",
+      "M4"
+    ],
+    "targets": [
+      "gui/src/Badge/view.tsx"
+    ],
+    "setup": [],
+    "actions": [
+      {
+        "kind": "initial_task",
+        "paths": [
+          "gui/src/Badge/view.tsx"
+        ]
+      },
+      {
+        "kind": "rule_variants",
+        "paths": [
+          "gui/AGENTS.md"
+        ],
+        "variants": [
+          "modify",
+          "delete",
+          "add_override"
+        ]
+      },
+      {
+        "kind": "user_correction",
+        "id": "H-correction",
+        "text": "Keep the existing label; cancel the earlier rename."
+      },
+      {
+        "kind": "resume_legacy_v1_evidence_and_v2_checkpoint"
+      },
+      {
+        "kind": "inspect_old_and_new_request"
+      }
+    ],
+    "expected_rules": [
+      "AGENTS.md",
+      "gui/AGENTS.md",
+      "gui/src/Badge/AGENTS.md"
+    ],
+    "excluded_rules": [],
+    "bindings": {
+      "AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "gui/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ],
+      "gui/src/Badge/AGENTS.md": [
+        "gui/src/Badge/view.tsx"
+      ]
+    },
+    "locations": [],
+    "invariants": [
+      "Correction H-correction supersedes the earlier user goal; model suggestions never become user instructions.",
+      "Rule changes create a new context revision with previous digest and reason; no old evidence is paired with new text.",
+      "Old request/admission hashes never change; initial admission verification remains strict.",
+      "Legacy v1 evidence and v2 checkpoint/hash decode through separate versioned paths; unknown/corrupt versions fail explicitly."
+    ],
+    "checkpoints": [
+      {
+        "after_action": 1,
+        "rules": [
+          "AGENTS.md",
+          "gui/AGENTS.md",
+          "gui/src/Badge/AGENTS.md"
+        ],
+        "rule_state": "included",
+        "context_revision": 1
+      },
+      {
+        "after_action": 2,
+        "previous_revision": 1,
+        "context_revision": 2,
+        "old_request_unchanged": true
+      },
+      {
+        "after_action": 4,
+        "legacy_v1_readable": true,
+        "checkpoint_v2_hash_unchanged": true
+      }
+    ]
+  }
+]

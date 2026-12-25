@@ -23,7 +23,7 @@ from pydantic import Field, model_validator
 
 from morrow.core.models import INTERRUPT_STOP_CODES, AgentStopCode, ProtocolModel
 
-#: Contract version; must match .agent/parallel/contracts/wire-fixtures.json.
+#: Contract version; must match tests/fixtures/parallel_contracts/wire-fixtures.json.
 CONTRACT_VERSION = "1.1.0"
 
 SegmentStatus = Literal["active", "interrupted", "completed", "failed", "cancelled"]

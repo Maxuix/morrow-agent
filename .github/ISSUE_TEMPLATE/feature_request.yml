@@ -1,0 +1,39 @@
+name: Feature request
+description: Propose a new capability or workflow improvement for Morrow.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or goal
+      description: What workflow or problem are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the interface, CLI/GUI flow, or boundary expectations.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - CLI / REPL / Headless
+        - Web GUI
+        - Runtime / Agent Loop
+        - Workflow orchestration
+        - Permissions / Sandbox
+        - State / Recovery / Backup
+        - Repository context / Code intelligence
+        - Providers / Skills / MCP
+        - Docs / CI
+        - Other

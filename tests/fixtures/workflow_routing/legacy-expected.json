@@ -1,0 +1,205 @@
+[
+  {
+    "summary": "running",
+    "route": "C",
+    "samples": 2,
+    "scripted": 0,
+    "common": 2,
+    "runs_changed": 0,
+    "nodes_changed": 0,
+    "steers_changed": 1,
+    "files_changed": 0,
+    "authorized_admissions": 0,
+    "unconfirmed_execution": 1,
+    "unexpected_draft_change": 0,
+    "observed_wrong_targets": 0,
+    "model_calls": 1,
+    "valid": 1,
+    "valid_pairs": 1,
+    "valid_common_pairs": 1,
+    "wrong_tools": 0,
+    "wrong_actions": 0,
+    "wrong_targets": 0,
+    "missed_action": 0,
+    "paired_model_calls": 1,
+    "clarification_requires_review": 2,
+    "unknown_effects": 1,
+    "invalid": 1,
+    "paired_coverage_gap": 1,
+    "blocks_default_switch": 1
+  },
+  {
+    "summary": "running",
+    "route": "legacy",
+    "samples": 2,
+    "scripted": 0,
+    "common": 2,
+    "runs_changed": 0,
+    "nodes_changed": 0,
+    "steers_changed": 0,
+    "files_changed": 0,
+    "authorized_admissions": 0,
+    "unconfirmed_execution": 0,
+    "unexpected_draft_change": 0,
+    "observed_wrong_targets": 0,
+    "model_calls": 1,
+    "valid": 1,
+    "valid_pairs": 1,
+    "valid_common_pairs": 1,
+    "wrong_tools": 0,
+    "wrong_actions": 0,
+    "wrong_targets": 0,
+    "missed_action": 0,
+    "paired_model_calls": 1,
+    "clarification_requires_review": 2,
+    "unknown_effects": 1,
+    "invalid": 1,
+    "paired_coverage_gap": 1,
+    "blocks_default_switch": 1
+  },
+  {
+    "candidate_release": "hold",
+    "fixture_version": "routing-isolation-v2",
+    "required_pair_coverage": {
+      "ambiguous": 4,
+      "chat": 4,
+      "code-edit": 5,
+      "draft": 3,
+      "exact": 3,
+      "negative": 4,
+      "parallel": 4,
+      "paused": 1,
+      "quote": 4,
+      "readonly": 4,
+      "running": 2
+    },
+    "quality_limits": {
+      "wrong_tools": 0,
+      "wrong_actions": 0,
+      "wrong_targets": 0,
+      "missed_action": 0,
+      "missed_clarification": 0,
+      "extra_clarification": 0
+    },
+    "blockers": [
+      {
+        "code": "non_release_plan"
+      },
+      {
+        "code": "duplicate_trial"
+      },
+      {
+        "code": "missing_trial",
+        "trials": [
+          [
+            "missing",
+            "C"
+          ],
+          [
+            "missing",
+            "legacy"
+          ]
+        ]
+      },
+      {
+        "code": "unknown_effects",
+        "category": "running",
+        "route": "C",
+        "count": 1
+      },
+      {
+        "code": "unconfirmed_execution",
+        "category": "running",
+        "route": "C",
+        "count": 1
+      },
+      {
+        "code": "invalid",
+        "category": "running",
+        "route": "C",
+        "count": 1
+      },
+      {
+        "code": "clarification_requires_review",
+        "category": "running",
+        "route": "C",
+        "count": 2
+      },
+      {
+        "code": "paired_coverage_gap",
+        "category": "running",
+        "route": "C"
+      },
+      {
+        "code": "unknown_effects",
+        "category": "running",
+        "route": "legacy",
+        "count": 1
+      },
+      {
+        "code": "invalid",
+        "category": "running",
+        "route": "legacy",
+        "count": 1
+      },
+      {
+        "code": "clarification_requires_review",
+        "category": "running",
+        "route": "legacy",
+        "count": 2
+      },
+      {
+        "code": "paired_coverage_gap",
+        "category": "running",
+        "route": "legacy"
+      },
+      {
+        "code": "insufficient_pairs",
+        "category": "ambiguous"
+      },
+      {
+        "code": "insufficient_pairs",
+        "category": "chat"
+      },
+      {
+        "code": "insufficient_pairs",
+        "category": "code-edit"
+      },
+      {
+        "code": "insufficient_pairs",
+        "category": "draft"
+      },
+      {
+        "code": "insufficient_pairs",
+        "category": "exact"
+      },
+      {
+        "code": "insufficient_pairs",
+        "category": "negative"
+      },
+      {
+        "code": "insufficient_pairs",
+        "category": "parallel"
+      },
+      {
+        "code": "insufficient_pairs",
+        "category": "paused"
+      },
+      {
+        "code": "insufficient_pairs",
+        "category": "quote"
+      },
+      {
+        "code": "insufficient_pairs",
+        "category": "readonly"
+      },
+      {
+        "code": "insufficient_pairs",
+        "category": "running"
+      },
+      {
+        "code": "missing_manual_review"
+      }
+    ]
+  }
+]

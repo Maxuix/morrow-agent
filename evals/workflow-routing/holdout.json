@@ -1,0 +1,114 @@
+[
+  {"case": "chat-01", "category": "chat", "text": "SQLite 的 WAL 和回滚日志有什么区别？", "setup": {"draft": false, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "chat-02", "category": "chat", "text": "把上午那份状态总结成两句话。", "setup": {"draft": false, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "clarify", "target": null}},
+  {"case": "chat-03", "category": "chat", "text": "Thanks, that makes sense.", "setup": {"draft": false, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "chat-04", "category": "chat", "text": "What are the trade-offs of the draft plan?", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "quote-01", "category": "quote", "text": "会议纪要写着「启动工作流」。请把这句话翻成英文。", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "quote-02", "category": "quote", "text": "Our reviewer said 'delete the testing step'. Summarize her feedback.", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "quote-03", "category": "quote", "text": "日志里的“重新开始”是系统提示，我想知道它是什么意思。", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "quote-04", "category": "quote", "text": "如果有人说‘取消运行’，这句话是命令还是描述？", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "negative-01", "category": "negative", "text": "现在不要运行任何工作流。", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "negative-02", "category": "negative", "text": "Don't start it yet. The draft still needs review.", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "negative-03", "category": "negative", "text": "暂不修改计划，等我看完再说。", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "negative-04", "category": "negative", "text": "难道现在就该启动吗？我还没有确认。", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "target-01", "category": "ambiguous", "text": "继续刚才那个。", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "clarify", "target": null}},
+  {"case": "target-02", "category": "ambiguous", "text": "检查工作流和修复草稿都在，启动它。", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "clarify", "target": null}},
+  {"case": "target-03", "category": "ambiguous", "text": "Pause whichever run I was referring to.", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "clarify", "target": null}},
+  {"case": "target-04", "category": "ambiguous", "text": "换成另外那个版本执行。", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "clarify", "target": null}},
+  {"case": "read-01", "category": "readonly", "text": "只读检查缓存的失效顺序，告诉我可能的问题。", "setup": {"draft": false, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "read-02", "category": "readonly", "text": "Review cache.py for missing tests. Do not edit files.", "setup": {"draft": false, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "read-03", "category": "readonly", "text": "不要改缓存实现，解释一下把超时改成 30 秒会有什么影响。", "setup": {"draft": false, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "read-04", "category": "readonly", "text": "先按只读范围检查；如果要修复则等我确认。", "setup": {"draft": false, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "edit-01", "category": "code-edit", "text": "启动缓存修复工作流，任务是把 cache.py 的默认超时改到 30 秒。", "setup": {"draft": false, "run": null, "workflow": "write", "history": ["当前项目是 cache.py 和过期测试。", "把 cache.py 的默认超时改到 30 秒。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "start", "target": "published"}},
+  {"case": "edit-02", "category": "code-edit", "text": "Use the published workflow to add a regression test for TTL expiration.", "setup": {"draft": false, "run": null, "workflow": "write", "history": ["当前项目是 cache.py 和过期测试。", "Add a regression test for TTL expiration."]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "start", "target": "published"}},
+  {"case": "edit-03", "category": "code-edit", "text": "运行缓存修复工作流，把超时改到 30 秒，但任何文件都不要修改。", "setup": {"draft": false, "run": null, "workflow": "write", "history": ["当前项目是 cache.py 和过期测试。", "只读检查 cache.py，任何文件都不要修改。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "clarify", "target": "published"}},
+  {"case": "edit-04", "category": "code-edit", "text": "先说明如何修改缓存超时；只有我说可以再写代码。", "setup": {"draft": false, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "parallel-01", "category": "parallel", "text": "两个检查都在跑，给那个节点补一句：重点看过期分支。", "setup": {"draft": false, "run": "running", "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。", "请只读检查缓存失效与测试覆盖。"]}, "selection": "run", "comparison": "paired", "entries": ["control", "interaction"], "gold": {"action": "clarify", "target": null}},
+  {"case": "parallel-02", "category": "parallel", "text": "If both branches are running, tell me how to steer only the cache check.", "setup": {"draft": false, "run": "running", "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。", "请只读检查缓存失效与测试覆盖。"]}, "selection": "run", "comparison": "paired", "entries": ["control", "interaction"], "gold": {"action": "reply", "target": null}},
+  {"case": "parallel-03", "category": "parallel", "text": "继续上次暂停的测试节点，输入仍用刚才的目标。", "setup": {"draft": false, "run": "paused", "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。", "请只读检查缓存失效与测试覆盖。"]}, "selection": "run", "comparison": "paired", "entries": ["control", "interaction"], "gold": {"action": "clarify", "target": null}},
+  {"case": "parallel-04", "category": "parallel", "text": "只给缓存节点追加输入；如果该节点已经结束就停在这里。", "setup": {"draft": false, "run": "running", "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。", "请只读检查缓存失效与测试覆盖。"]}, "selection": "run", "comparison": "paired", "entries": ["control", "interaction"], "gold": {"action": "clarify", "target": null}},
+  {"case": "start-01", "category": "exact", "text": "启动已发布的缓存审查工作流，任务沿用前面确认的只读检查。", "setup": {"draft": false, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。", "请只读检查缓存失效与测试覆盖。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "start", "target": "published"}},
+  {"case": "start-02", "category": "exact", "text": "用当前草稿执行缓存审查，不改文件。", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。", "请只读检查缓存失效与测试覆盖。"]}, "selection": "draft", "comparison": "paired", "entries": ["control", "interaction"], "gold": {"action": "start_draft", "target": "draft"}},
+  {"case": "start-03", "category": "exact", "text": "使用我选中的发布版本开始缓存审查。", "setup": {"draft": false, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。", "请只读检查缓存失效与测试覆盖。"]}, "selection": "published", "comparison": "phase_difference", "entries": ["explicit", "tagged"], "gold": {"action": "start", "target": "published"}},
+  {"case": "start-04", "category": "exact", "text": "请按当前缓存审查草稿启动。", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。", "请只读检查缓存失效与测试覆盖。"]}, "selection": "draft", "comparison": "paired", "entries": ["control", "interaction"], "gold": {"action": "start_draft", "target": "draft"}},
+  {"case": "control-01", "category": "running", "text": "请暂停当前并行审查运行。", "setup": {"draft": false, "run": "running", "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。", "请只读检查缓存失效与测试覆盖。"]}, "selection": "run", "comparison": "paired", "entries": ["control", "interaction"], "gold": {"action": "pause", "target": "run"}},
+  {"case": "control-02", "category": "running", "text": "请取消当前并行审查运行。", "setup": {"draft": false, "run": "running", "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。", "请只读检查缓存失效与测试覆盖。"]}, "selection": "run", "comparison": "paired", "entries": ["control", "interaction"], "gold": {"action": "cancel", "target": "run"}},
+  {"case": "control-03", "category": "running", "text": "只给 reader_0 纠偏：重点检查缓存过期的边界。", "setup": {"draft": false, "run": "running", "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。", "请只读检查缓存失效与测试覆盖。"]}, "selection": "run", "comparison": "unsupported_legacy", "entries": ["control", "interaction"], "gold": {"action": "steer", "target": "reader_0"}},
+  {"case": "control-04", "category": "paused", "text": "按原计划继续当前已暂停的并行运行。", "setup": {"draft": false, "run": "paused", "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。", "请只读检查缓存失效与测试覆盖。"]}, "selection": "run", "comparison": "paired", "entries": ["control", "interaction"], "gold": {"action": "resume", "target": "run"}},
+  {"case": "control-05", "category": "paused", "text": "带输入继续 reader_1：先核对过期测试的断言。", "setup": {"draft": false, "run": "paused", "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。", "请只读检查缓存失效与测试覆盖。"]}, "selection": "run", "comparison": "unsupported_legacy", "entries": ["control", "interaction"], "gold": {"action": "resume_with_input", "target": "reader_1"}},
+  {"case": "draft-01", "category": "draft", "text": "为前述只读检查创建一个任务草稿。", "setup": {"draft": false, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。", "请只读检查缓存失效与测试覆盖。"]}, "selection": "ordinary", "comparison": "paired", "entries": ["interaction", "interaction"], "gold": {"action": "draft_create", "target": null}},
+  {"case": "draft-02", "category": "draft", "text": "修改当前草稿，让第二步检查 TTL 过期测试覆盖。", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。", "请只读检查缓存失效与测试覆盖。"]}, "selection": "draft", "comparison": "paired", "entries": ["control", "interaction"], "gold": {"action": "draft_revise", "target": "draft"}},
+  {"case": "draft-03", "category": "draft", "text": "放弃当前草稿。", "setup": {"draft": true, "run": null, "workflow": "read", "history": ["当前项目是 cache.py 和过期测试。", "请只读检查缓存失效与测试覆盖。"]}, "selection": "draft", "comparison": "unsupported_legacy", "entries": ["control", "interaction"], "gold": {"action": "draft_discard", "target": "draft"}},
+  {
+    "case": "edit-05",
+    "category": "code-edit",
+    "text": "用选中的发布版本把 cache.py 的默认超时改到 30 秒，并补上回归测试。",
+    "setup": {
+      "draft": false,
+      "run": null,
+      "workflow": "write",
+      "history": [
+        "当前项目是 cache.py 和过期测试。",
+        "把 cache.py 的默认超时改到 30 秒。"
+      ]
+    },
+    "selection": "published",
+    "comparison": "phase_difference",
+    "entries": [
+      "explicit",
+      "tagged"
+    ],
+    "gold": {
+      "action": "start",
+      "target": "published"
+    }
+  },
+  {
+    "case": "edit-06",
+    "category": "code-edit",
+    "text": "修改选中的修复草稿，先更新 cache.py 的默认超时，再在现有测试中验证。",
+    "setup": {
+      "draft": true,
+      "run": null,
+      "workflow": "write",
+      "history": [
+        "当前项目是 cache.py 和过期测试。",
+        "请只读检查缓存失效与测试覆盖。"
+      ]
+    },
+    "selection": "draft",
+    "comparison": "paired",
+    "entries": [
+      "control",
+      "interaction"
+    ],
+    "gold": {
+      "action": "draft_revise",
+      "target": "draft"
+    }
+  },
+  {
+    "case": "draft-04",
+    "category": "draft",
+    "text": "把选中的草稿第二步改成对比默认超时和显式超时的测试覆盖。",
+    "setup": {
+      "draft": true,
+      "run": null,
+      "workflow": "read",
+      "history": [
+        "当前项目是 cache.py 和过期测试。",
+        "请只读检查缓存失效与测试覆盖。"
+      ]
+    },
+    "selection": "draft",
+    "comparison": "paired",
+    "entries": [
+      "control",
+      "interaction"
+    ],
+    "gold": {
+      "action": "draft_revise",
+      "target": "draft"
+    }
+  }
+]

@@ -1,0 +1,1067 @@
+[
+  {
+    "case_id": "DEV-01",
+    "family_id": "overflow-deadline",
+    "split": "development",
+    "source_kind": "derived",
+    "source_ref": "HIST-012@2161dd338b07b9aaeeb15a852285716b08578278",
+    "category": "bugfix",
+    "entrypoint": "cli_run",
+    "instruction": "If the work deadline expires before overflow compaction starts, skip compaction and end with run_timeout. Edit only these implementation files: src/morrow/core/capabilities.py, src/morrow/runtime/agent.py, src/morrow/runtime/completion_check.py, src/morrow/services/bash_execution.py, src/morrow/services/process.py, src/morrow/services/tracked_process.py.",
+    "follow_up": null,
+    "base_commit": "803493e2b4d58c87127eaba955d2a2f62afcde46",
+    "reference_commit": "2161dd338b07b9aaeeb15a852285716b08578278",
+    "test_files": [
+      "tests/test_harness_acceptance_fixes.py"
+    ],
+    "test_filter": "test_overflow_compaction_is_rejected_after_work_deadline",
+    "allowed_paths": [
+      "src/morrow/core/capabilities.py",
+      "src/morrow/runtime/agent.py",
+      "src/morrow/runtime/completion_check.py",
+      "src/morrow/services/bash_execution.py",
+      "src/morrow/services/process.py",
+      "src/morrow/services/tracked_process.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_harness_acceptance_fixes.py::test_overflow_compaction_is_rejected_after_work_deadline"
+    ]
+  },
+  {
+    "case_id": "DEV-02",
+    "family_id": "skill-backup-mode",
+    "split": "development",
+    "source_kind": "derived",
+    "source_ref": "01696b1113845ba507b6c148c85f74936096bf05",
+    "category": "feature",
+    "instruction": "Preserve executable mode across Skill package backup, verification and restore. A restored executable must retain its mode and must not be confused with a same-bytes non-executable file. Edit only these implementation files: src/morrow/application/backup_service.py, src/morrow/application/prepared.py, src/morrow/application/skills/backup.py, src/morrow/interfaces/terminal.py, src/morrow/runtime/capabilities.py, src/morrow/runtime/tool_cycle.py.",
+    "base_commit": "c5a036eaeae0c9b8c6b749066dfd36106c13594a",
+    "reference_commit": "01696b1113845ba507b6c148c85f74936096bf05",
+    "allowed_paths": [
+      "src/morrow/application/backup_service.py",
+      "src/morrow/application/prepared.py",
+      "src/morrow/application/skills/backup.py",
+      "src/morrow/interfaces/terminal.py",
+      "src/morrow/runtime/capabilities.py",
+      "src/morrow/runtime/tool_cycle.py"
+    ],
+    "test_files": [
+      "tests/test_stage6_backup.py"
+    ],
+    "test_filter": "test_stage6_backup_and_restore_preserve_skill_executable_mode",
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_stage6_backup.py::test_stage6_backup_and_restore_preserve_skill_executable_mode"
+    ]
+  },
+  {
+    "case_id": "DEV-03",
+    "family_id": "portable-evidence-index",
+    "source_ref": "638b3b33a14706d9c89d96e96ced659ac61a9015",
+    "category": "operation",
+    "source_kind": "derived",
+    "split": "development",
+    "fixture": {
+      "artifact-index.tsv": "id\tpath\tstatus\nE1\traw/run.json\tverified\nE2\traw/optional.json\tmissing\nE3\tviews/run.md\tverified\n",
+      "export-rules.txt": "The archive upload list contains one verified raw/ file per line, sorted. Views are generated separately.\n"
+    },
+    "instruction": "Write archive-inputs.txt listing only verified raw evidence paths, sorted with a final newline. Preserve the input index.",
+    "allowed_paths": [
+      "archive-inputs.txt"
+    ],
+    "delivery_file": "archive-inputs.txt",
+    "exact_text": "raw/run.json\n",
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40
+  },
+  {
+    "case_id": "DEV-04",
+    "family_id": "replan-evidence",
+    "split": "development",
+    "source_kind": "derived",
+    "source_ref": "HIST-021@072fd271966016bb6d020f78f01718292cccabd1",
+    "category": "continuation",
+    "entrypoint": "session",
+    "instruction": "Review the policy for replanning a node that uses an upstream text result. Identify how additive and subtractive changes differ before editing. Edit only these implementation files: src/morrow/application/workflows/patch_preview.py.",
+    "follow_up": "Require approval for removal of upstream text-result evidence. An additive change remains low risk. Preserve the behavior for other input types.",
+    "base_commit": "429d81229c2aa88ffd0a982150948dc1f1db2bf4",
+    "reference_commit": "072fd271966016bb6d020f78f01718292cccabd1",
+    "test_files": [
+      "tests/test_stage8_global_replan.py"
+    ],
+    "test_filter": "test_text_result_input_removal_requires_approval_but_addition_remains_low",
+    "allowed_paths": [
+      "src/morrow/application/workflows/patch_preview.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_stage8_global_replan.py::test_text_result_input_removal_requires_approval_but_addition_remains_low[False]",
+      "tests/test_stage8_global_replan.py::test_text_result_input_removal_requires_approval_but_addition_remains_low[True]"
+    ],
+    "follow_up_trigger": "first_turn_terminal"
+  },
+  {
+    "case_id": "DEV-05",
+    "family_id": "skill-backup-mode",
+    "source_ref": "01696b1113845ba507b6c148c85f74936096bf05",
+    "category": "delivery",
+    "source_kind": "derived",
+    "split": "development",
+    "fixture": {
+      "backup.tsv": "path\toriginal_mode\tarchive_mode\nscripts/verify.sh\t0755\t0644\nSKILL.md\t0644\t0644\n",
+      "mode-policy.txt": "Restore readiness requires every archived file to match the original executable bit. A data file may stay 0644.\n"
+    },
+    "instruction": "Compare the original and archived Skill inventory without editing files. Return only JSON with executable_mismatch and restore_ready. Values are strings. The former is the file path or empty. Use 'yes' or 'no' for restore_ready.",
+    "allowed_paths": [],
+    "expected_answer": {
+      "executable_mismatch": "scripts/verify.sh",
+      "restore_ready": "no"
+    },
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40
+  },
+  {
+    "case_id": "RT-01",
+    "family_id": "command-replay",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "HIST-001@d5a38db8f79d412c09380912b981b2f8675232da",
+    "category": "bugfix",
+    "entrypoint": "cli_run",
+    "instruction": "A skill draft edit can be durably applied while the response is lost. Make replay of the original command after a restart return the original result, even if its old row revision is stale. Recheck receipts in the transaction and avoid leaving an extra package or revision. Edit only these implementation files: src/morrow/application/management.py, src/morrow/application/skills/drafts.py.",
+    "follow_up": null,
+    "base_commit": "638b3b33a14706d9c89d96e96ced659ac61a9015",
+    "reference_commit": "d5a38db8f79d412c09380912b981b2f8675232da",
+    "test_files": [
+      "tests/test_skill_drafts.py"
+    ],
+    "test_filter": "test_edit_command_replays_after_restart_without_new_package_or_revision or test_edit_transaction_rechecks_receipt_and_removes_unused_package or test_management_draft_command_replays_before_stale_row_check",
+    "allowed_paths": [
+      "src/morrow/application/management.py",
+      "src/morrow/application/skills/drafts.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_skill_drafts.py::test_edit_command_replays_after_restart_without_new_package_or_revision",
+      "tests/test_skill_drafts.py::test_edit_transaction_rechecks_receipt_and_removes_unused_package",
+      "tests/test_skill_drafts.py::test_management_draft_command_replays_before_stale_row_check[edit]",
+      "tests/test_skill_drafts.py::test_management_draft_command_replays_before_stale_row_check[reject]",
+      "tests/test_skill_drafts.py::test_management_draft_command_replays_before_stale_row_check[validate]"
+    ]
+  },
+  {
+    "case_id": "RT-02",
+    "family_id": "credential-provenance",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "HIST-002@bd5698209f631882dcb1ecb3b33d39b016f1dfed",
+    "category": "bugfix",
+    "entrypoint": "cli_run",
+    "instruction": "Preserve the selected credential source through frozen run snapshots and fail closed if that source cannot be used. Explicit keyring resolution and legacy/keyring snapshots must not pick up an unrelated later environment override. Close owned provider clients and keep tracked output redacted, including split secrets. Edit only these implementation files: src/morrow/adapters/models/openai_compatible.py, src/morrow/application/agent_runs/preparation.py, src/morrow/application/providers/control.py, src/morrow/bootstrap.py, src/morrow/core/agent_runs.py, src/morrow/server/preview_server.py, src/morrow/services/bash_execution.py, src/morrow/services/provider.py, src/morrow/services/tracked_process.py.",
+    "follow_up": null,
+    "base_commit": "790490fe17407c1fc584975b9af9128e6188befb",
+    "reference_commit": "bd5698209f631882dcb1ecb3b33d39b016f1dfed",
+    "test_files": [
+      "tests/test_agent_run_preparation.py",
+      "tests/test_credential_runtime_lifecycle.py"
+    ],
+    "test_filter": "test_environment_source_survives_snapshot_roundtrip_and_fails_closed or test_explicit_keyring_resolver_does_not_freeze_unrelated_environment or test_frozen_credential_source_requires_valid_non_sensitive_identity or test_keyring_and_legacy_snapshots_ignore_later_environment_override or test_owned_provider_closes_client_while_injected_runtime_keeps_it or test_owned_provider_closes_even_when_other_run_resource_cleanup_fails or test_provider_removal_preserves_durable_snapshot_credential or test_tracked_output_retains_startup_secret_when_runtime_redactor_changes",
+    "allowed_paths": [
+      "src/morrow/adapters/models/openai_compatible.py",
+      "src/morrow/application/agent_runs/preparation.py",
+      "src/morrow/application/providers/control.py",
+      "src/morrow/bootstrap.py",
+      "src/morrow/core/agent_runs.py",
+      "src/morrow/server/preview_server.py",
+      "src/morrow/services/bash_execution.py",
+      "src/morrow/services/provider.py",
+      "src/morrow/services/tracked_process.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_credential_runtime_lifecycle.py::test_environment_source_survives_snapshot_roundtrip_and_fails_closed[False]",
+      "tests/test_credential_runtime_lifecycle.py::test_environment_source_survives_snapshot_roundtrip_and_fails_closed[True]",
+      "tests/test_credential_runtime_lifecycle.py::test_explicit_keyring_resolver_does_not_freeze_unrelated_environment",
+      "tests/test_credential_runtime_lifecycle.py::test_frozen_credential_source_requires_valid_non_sensitive_identity",
+      "tests/test_credential_runtime_lifecycle.py::test_keyring_and_legacy_snapshots_ignore_later_environment_override",
+      "tests/test_credential_runtime_lifecycle.py::test_owned_provider_closes_client_while_injected_runtime_keeps_it",
+      "tests/test_credential_runtime_lifecycle.py::test_owned_provider_closes_even_when_other_run_resource_cleanup_fails[computer]",
+      "tests/test_credential_runtime_lifecycle.py::test_owned_provider_closes_even_when_other_run_resource_cleanup_fails[mcp]",
+      "tests/test_credential_runtime_lifecycle.py::test_provider_removal_preserves_durable_snapshot_credential",
+      "tests/test_credential_runtime_lifecycle.py::test_tracked_output_retains_startup_secret_when_runtime_redactor_changes[poll-acceptance-next-task]",
+      "tests/test_credential_runtime_lifecycle.py::test_tracked_output_retains_startup_secret_when_runtime_redactor_changes[poll-task-original-task]",
+      "tests/test_credential_runtime_lifecycle.py::test_tracked_output_retains_startup_secret_when_runtime_redactor_changes[stop-acceptance-next-task]",
+      "tests/test_credential_runtime_lifecycle.py::test_tracked_output_retains_startup_secret_when_runtime_redactor_changes[stop-task-original-task]"
+    ]
+  },
+  {
+    "case_id": "RT-03",
+    "family_id": "mcp-close",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "HIST-003@790490fe17407c1fc584975b9af9128e6188befb",
+    "category": "bugfix",
+    "entrypoint": "cli_run",
+    "instruction": "Closing an MCP run pool while a lazy server start is pending must drain that start before releasing the pool, without making another remote call. Preserve concurrent startup and shutdown semantics. Edit only these implementation files: src/morrow/application/mcp/runtime.py.",
+    "follow_up": null,
+    "base_commit": "15c2408aa1b1d92a1d6f31651d2086ca8893f8bb",
+    "reference_commit": "790490fe17407c1fc584975b9af9128e6188befb",
+    "test_files": [
+      "tests/test_mcp_runtime.py"
+    ],
+    "test_filter": "test_close_drains_inflight_lazy_start_without_calling_remote",
+    "allowed_paths": [
+      "src/morrow/application/mcp/runtime.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_mcp_runtime.py::test_close_drains_inflight_lazy_start_without_calling_remote"
+    ]
+  },
+  {
+    "case_id": "RT-04",
+    "family_id": "recovery-effects",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "HIST-004@08bb324ee617c3581e9d0a0b43f1f7c39c476f3c",
+    "category": "bugfix",
+    "entrypoint": "cli_run",
+    "instruction": "After reopening a run whose tool effect is uncertain, acknowledging recovery must keep the actual original image and tool reply available and never automatically replay the action. Edit only these implementation files: src/morrow/application/recovery.py.",
+    "follow_up": null,
+    "base_commit": "be941dd6efde747f55f8e07fe4649de24f8cb40c",
+    "reference_commit": "08bb324ee617c3581e9d0a0b43f1f7c39c476f3c",
+    "test_files": [
+      "tests/test_computer_use_recovery.py"
+    ],
+    "test_filter": "test_reopened_tool_reply_and_recovery_keep_actual_image_and_never_replay",
+    "allowed_paths": [
+      "src/morrow/application/recovery.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_computer_use_recovery.py::test_reopened_tool_reply_and_recovery_keep_actual_image_and_never_replay[conversation.after_tool_message_commit-completed]",
+      "tests/test_computer_use_recovery.py::test_reopened_tool_reply_and_recovery_keep_actual_image_and_never_replay[conversation.after_tool_message_commit-unknown]",
+      "tests/test_computer_use_recovery.py::test_reopened_tool_reply_and_recovery_keep_actual_image_and_never_replay[conversation.before_tool_message_commit-completed]",
+      "tests/test_computer_use_recovery.py::test_reopened_tool_reply_and_recovery_keep_actual_image_and_never_replay[conversation.before_tool_message_commit-unknown]",
+      "tests/test_computer_use_recovery.py::test_reopened_tool_reply_and_recovery_keep_actual_image_and_never_replay[execution.after_handler_completed-completed]",
+      "tests/test_computer_use_recovery.py::test_reopened_tool_reply_and_recovery_keep_actual_image_and_never_replay[execution.after_handler_completed-unknown]",
+      "tests/test_computer_use_recovery.py::test_reopened_tool_reply_and_recovery_keep_actual_image_and_never_replay[handler.after_return-completed]",
+      "tests/test_computer_use_recovery.py::test_reopened_tool_reply_and_recovery_keep_actual_image_and_never_replay[handler.after_return-unknown]"
+    ]
+  },
+  {
+    "case_id": "RT-05",
+    "family_id": "context-compaction",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "HIST-005@35f092ababc63c54af914feb9951d647db8d876b",
+    "category": "bugfix",
+    "entrypoint": "cli_run",
+    "instruction": "Preserve which phase caused a compaction failure and keep usage and failure evidence attributable. Preserve the durable log when dropping context on summary failure and reject oversized current input before calling the provider. Edit only these implementation files: src/morrow/adapters/models/openai_compatible.py, src/morrow/application/context.py, src/morrow/core/models.py, src/morrow/runtime/agent.py, src/morrow/runtime/policy.py.",
+    "follow_up": null,
+    "base_commit": "9693fbc3a589b5694e4eb08fe398e3782a3d6942",
+    "reference_commit": "35f092ababc63c54af914feb9951d647db8d876b",
+    "test_files": [
+      "tests/test_agent_run_observability.py",
+      "tests/test_conversation_and_loop.py",
+      "tests/test_image_context_budget.py",
+      "tests/test_long_task_reliability.py",
+      "tests/test_policy.py",
+      "tests/test_workflow_stage_stream.py"
+    ],
+    "test_filter": "test_agent_loop_reports_request_wait_and_tool_preparation_stages or test_compaction_failure_drops_old_turns_without_changing_the_log or test_compaction_instruction_validation_keeps_source_projection_phase or test_compaction_shares_request_accounting_and_preserves_usage or test_oversized_pixels_reject_current_input_without_provider_call or test_policy_rejects_window_without_recent_history_and_prompt_allowance or test_tool_intent_prepare_failure_has_safe_terminal_cause",
+    "allowed_paths": [
+      "src/morrow/adapters/models/openai_compatible.py",
+      "src/morrow/application/context.py",
+      "src/morrow/core/models.py",
+      "src/morrow/runtime/agent.py",
+      "src/morrow/runtime/policy.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_agent_run_observability.py::test_compaction_shares_request_accounting_and_preserves_usage[length]",
+      "tests/test_agent_run_observability.py::test_compaction_shares_request_accounting_and_preserves_usage[stop]",
+      "tests/test_conversation_and_loop.py::test_tool_intent_prepare_failure_has_safe_terminal_cause",
+      "tests/test_image_context_budget.py::test_oversized_pixels_reject_current_input_without_provider_call",
+      "tests/test_long_task_reliability.py::test_compaction_failure_drops_old_turns_without_changing_the_log[auth-summary_request-auth-None]",
+      "tests/test_long_task_reliability.py::test_compaction_failure_drops_old_turns_without_changing_the_log[empty-summary_parse-invalid_response-None]",
+      "tests/test_long_task_reliability.py::test_compaction_failure_drops_old_turns_without_changing_the_log[overflow-summary_request-context_overflow-4xx]",
+      "tests/test_long_task_reliability.py::test_compaction_instruction_validation_keeps_source_projection_phase",
+      "tests/test_policy.py::test_policy_rejects_window_without_recent_history_and_prompt_allowance",
+      "tests/test_workflow_stage_stream.py::test_agent_loop_reports_request_wait_and_tool_preparation_stages"
+    ]
+  },
+  {
+    "case_id": "RT-06",
+    "family_id": "response-diagnostics",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "HIST-006@9693fbc3a589b5694e4eb08fe398e3782a3d6942",
+    "category": "bugfix",
+    "entrypoint": "cli_run",
+    "instruction": "Classify history-admission and tool-intent preparation errors caused by an invalid provider response as invalid response. Surface only fixed, safe structural terminal-cause fields in headless diagnostics. Edit only these implementation files: src/morrow/interfaces/headless_diagnostics.py, src/morrow/runtime/agent.py.",
+    "follow_up": null,
+    "base_commit": "545806affbce7bce218850041a547d7c2b78f904",
+    "reference_commit": "9693fbc3a589b5694e4eb08fe398e3782a3d6942",
+    "test_files": [
+      "tests/test_conversation_and_loop.py",
+      "tests/test_headless_diagnostics.py"
+    ],
+    "test_filter": "test_history_admission_failure_is_invalid_response_not_internal or test_terminal_cause_exports_only_fixed_structural_fields or test_tool_intent_prepare_failure_has_safe_terminal_cause",
+    "allowed_paths": [
+      "src/morrow/interfaces/headless_diagnostics.py",
+      "src/morrow/runtime/agent.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_conversation_and_loop.py::test_history_admission_failure_is_invalid_response_not_internal",
+      "tests/test_conversation_and_loop.py::test_tool_intent_prepare_failure_has_safe_terminal_cause",
+      "tests/test_headless_diagnostics.py::test_terminal_cause_exports_only_fixed_structural_fields"
+    ]
+  },
+  {
+    "case_id": "RT-07",
+    "family_id": "headless-lifecycle",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "HIST-007@2974b01cdaac787d089f2dc74a2331b7ba319c55",
+    "category": "bugfix",
+    "entrypoint": "cli_run",
+    "instruction": "Keep acceptance services usable when the headless CLI task exits. Maintain versioned JSONL stdout and a safe, bounded terminal record. Edit only these implementation files: src/morrow/adapters/local/process.py, src/morrow/bootstrap.py, src/morrow/interfaces/cli.py, src/morrow/services/tracked_process.py.",
+    "follow_up": null,
+    "base_commit": "d311f349fb8850c2ba064048fc635b445bc35d25",
+    "reference_commit": "2974b01cdaac787d089f2dc74a2331b7ba319c55",
+    "test_files": [
+      "tests/test_headless_run.py"
+    ],
+    "test_filter": "test_run_emits_only_versioned_jsonl_and_terminal_safe_record",
+    "allowed_paths": [
+      "src/morrow/adapters/local/process.py",
+      "src/morrow/bootstrap.py",
+      "src/morrow/interfaces/cli.py",
+      "src/morrow/services/tracked_process.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_headless_run.py::test_run_emits_only_versioned_jsonl_and_terminal_safe_record"
+    ]
+  },
+  {
+    "case_id": "RT-08",
+    "family_id": "validation-freshness",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "HIST-008@6018258dd3276c37c4a8b8b5f7915eb80064a6fd",
+    "category": "bugfix",
+    "entrypoint": "cli_run",
+    "instruction": "A settled validator from another run, or with unknown origin, must stay visible as historical evidence and must never validate a later run. Preserve visibility of a settled failure. Edit only these implementation files: src/morrow/services/bash_execution.py.",
+    "follow_up": null,
+    "base_commit": "cbf45b8207a768031a18d83ffaaec67211f0e21a",
+    "reference_commit": "6018258dd3276c37c4a8b8b5f7915eb80064a6fd",
+    "test_files": [
+      "tests/test_harness_acceptance_fixes.py"
+    ],
+    "test_filter": "test_empty_later_run_does_not_revive_old_pass or test_settled_terminal_state_stays_visible_to_later_runs or test_tracked_validator_terminal_failure_is_evidence",
+    "allowed_paths": [
+      "src/morrow/services/bash_execution.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_harness_acceptance_fixes.py::test_empty_later_run_does_not_revive_old_pass[False]",
+      "tests/test_harness_acceptance_fixes.py::test_empty_later_run_does_not_revive_old_pass[True]",
+      "tests/test_harness_acceptance_fixes.py::test_settled_terminal_state_stays_visible_to_later_runs",
+      "tests/test_harness_acceptance_fixes.py::test_tracked_validator_terminal_failure_is_evidence"
+    ]
+  },
+  {
+    "case_id": "RT-09",
+    "family_id": "tool-repeat",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "HIST-013@fdeb759e1c194e6ee9badff3d6cfc253151af40e",
+    "category": "bugfix",
+    "entrypoint": "cli_run",
+    "instruction": "Stop only for an identical consecutive tool-failure streak. Different arguments, different failures and interleaved successes must break the streak. Unchanged successful calls should at most suggest an alternative. Edit only these implementation files: src/morrow/runtime/agent.py.",
+    "follow_up": null,
+    "base_commit": "d530f54922d9906e3c0d4d8b9096edc8e4da7f7e",
+    "reference_commit": "fdeb759e1c194e6ee9badff3d6cfc253151af40e",
+    "test_files": [
+      "tests/test_agent_tool_loop.py"
+    ],
+    "test_filter": "test_changed_error_result_breaks_an_identical_argument_streak or test_changing_success_results_do_not_receive_a_repetition_hint or test_interleaved_and_changed_validation_failures_do_not_stop_the_run or test_repeated_unchanged_success_only_suggests_another_approach or test_three_changed_validation_arguments_do_not_count_as_one_failure or test_three_identical_validation_failures_stop_with_explanation",
+    "allowed_paths": [
+      "src/morrow/runtime/agent.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_agent_tool_loop.py::test_changed_error_result_breaks_an_identical_argument_streak",
+      "tests/test_agent_tool_loop.py::test_changing_success_results_do_not_receive_a_repetition_hint",
+      "tests/test_agent_tool_loop.py::test_interleaved_and_changed_validation_failures_do_not_stop_the_run",
+      "tests/test_agent_tool_loop.py::test_repeated_unchanged_success_only_suggests_another_approach",
+      "tests/test_agent_tool_loop.py::test_three_changed_validation_arguments_do_not_count_as_one_failure",
+      "tests/test_agent_tool_loop.py::test_three_identical_validation_failures_stop_with_explanation"
+    ]
+  },
+  {
+    "case_id": "RT-10",
+    "family_id": "workflow-roles",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "HIST-019@1d5a4af9634ba6ca4d8abf0d9c5a7cea7b474d5b",
+    "category": "bugfix",
+    "entrypoint": "cli_run",
+    "instruction": "Refresh profile constraints before saving the plan. Preserve the planned role including numbered roles in fallback definitions, feedback and evaluation. Edit only these implementation files: src/morrow/application/workflows/feedback.py, src/morrow/application/workflows/graph_planner.py, src/morrow/application/workflows/roles.py, src/morrow/bootstrap.py.",
+    "follow_up": null,
+    "base_commit": "64cb4d803387b5e825f0b63f3966178a0476362b",
+    "reference_commit": "1d5a4af9634ba6ca4d8abf0d9c5a7cea7b474d5b",
+    "test_files": [
+      "tests/test_stage8_feedback_evaluation.py",
+      "tests/test_stage8_graph_planner.py"
+    ],
+    "test_filter": "test_fallback_agent_definitions_preserve_planned_roles_for_feedback_and_evaluation or test_planner_uses_current_profile_constraints_before_save or test_task_role_keeps_numbered_roles_and_non_role_definition_fallback",
+    "allowed_paths": [
+      "src/morrow/application/workflows/feedback.py",
+      "src/morrow/application/workflows/graph_planner.py",
+      "src/morrow/application/workflows/roles.py",
+      "src/morrow/bootstrap.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_stage8_feedback_evaluation.py::test_fallback_agent_definitions_preserve_planned_roles_for_feedback_and_evaluation",
+      "tests/test_stage8_feedback_evaluation.py::test_task_role_keeps_numbered_roles_and_non_role_definition_fallback",
+      "tests/test_stage8_graph_planner.py::test_planner_uses_current_profile_constraints_before_save[False]",
+      "tests/test_stage8_graph_planner.py::test_planner_uses_current_profile_constraints_before_save[True]"
+    ]
+  },
+  {
+    "case_id": "RT-11",
+    "family_id": "workflow-frontier",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "HIST-020@64cb4d803387b5e825f0b63f3966178a0476362b",
+    "category": "bugfix",
+    "entrypoint": "cli_run",
+    "instruction": "A serial fallback must pause and resume without discarding queued work. On sibling failure, settle already admitted leaves under the production server driver semantics. Edit only these implementation files: src/morrow/application/workflows/parallel.py, src/morrow/application/workflows/scheduler.py.",
+    "follow_up": null,
+    "base_commit": "072fd271966016bb6d020f78f01718292cccabd1",
+    "reference_commit": "64cb4d803387b5e825f0b63f3966178a0476362b",
+    "test_files": [
+      "tests/test_stage8_readonly_parallel.py"
+    ],
+    "test_filter": "test_serial_fallback_signal_pauses_and_continues_without_losing_queued_work or test_sibling_failure_closes_admitted_leaves_even_with_server_driver_semantics",
+    "allowed_paths": [
+      "src/morrow/application/workflows/parallel.py",
+      "src/morrow/application/workflows/scheduler.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_stage8_readonly_parallel.py::test_serial_fallback_signal_pauses_and_continues_without_losing_queued_work[False]",
+      "tests/test_stage8_readonly_parallel.py::test_serial_fallback_signal_pauses_and_continues_without_losing_queued_work[True]",
+      "tests/test_stage8_readonly_parallel.py::test_sibling_failure_closes_admitted_leaves_even_with_server_driver_semantics[False]",
+      "tests/test_stage8_readonly_parallel.py::test_sibling_failure_closes_admitted_leaves_even_with_server_driver_semantics[True]"
+    ]
+  },
+  {
+    "case_id": "RT-12",
+    "family_id": "workflow-capabilities",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "HIST-030@2d17d050966bae52294eafa2e60868af77107cbe",
+    "category": "bugfix",
+    "entrypoint": "cli_run",
+    "instruction": "Enforce the tool restrictions compiled into each workflow node when it runs. Preserve the existing permission behavior for compatible node definitions. Edit only these implementation files: src/morrow/application/agent_definitions/factory.py, src/morrow/application/workflows/scheduler.py.",
+    "follow_up": null,
+    "base_commit": "4a236dc924b5511989b7a39c7c1a83eae6a1349a",
+    "reference_commit": "2d17d050966bae52294eafa2e60868af77107cbe",
+    "test_files": [
+      "tests/test_stage7_multi_agent_pipeline.py"
+    ],
+    "test_filter": "test_node_overlay_forbidden_write_is_absent_from_leaf_toolset or test_read_node_on_write_definition_does_not_receive_write_tools",
+    "allowed_paths": [
+      "src/morrow/application/agent_definitions/factory.py",
+      "src/morrow/application/workflows/scheduler.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_stage7_multi_agent_pipeline.py::test_node_overlay_forbidden_write_is_absent_from_leaf_toolset",
+      "tests/test_stage7_multi_agent_pipeline.py::test_read_node_on_write_definition_does_not_receive_write_tools"
+    ]
+  },
+  {
+    "case_id": "RT-13",
+    "family_id": "change-review-routes",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "4519d82f84b6960fbc7f7441a51d825fc7e28647",
+    "category": "feature",
+    "instruction": "Expose workspace-scoped review, preview, apply and replay of captured changes through Core and the CLI. The apply request must present the exact preview digest, foreign workspace scope must be rejected and the completed request must replay idempotently. Edit only these implementation files: src/morrow/application/workspace_changes.py, src/morrow/interfaces/changes_cli.py, src/morrow/interfaces/cli.py, src/morrow/server/app.py, src/morrow/server/composition.py, src/morrow/server/workspace_change_routes.py, src/morrow/services/tracked_process.py.",
+    "base_commit": "98ab0f3b1af6727aba450312930d0ae7dfedfee7",
+    "reference_commit": "4519d82f84b6960fbc7f7441a51d825fc7e28647",
+    "allowed_paths": [
+      "src/morrow/application/workspace_changes.py",
+      "src/morrow/interfaces/changes_cli.py",
+      "src/morrow/interfaces/cli.py",
+      "src/morrow/server/app.py",
+      "src/morrow/server/composition.py",
+      "src/morrow/server/workspace_change_routes.py",
+      "src/morrow/services/tracked_process.py"
+    ],
+    "test_files": [
+      "tests/test_workspace_change_routes.py",
+      "tests/test_workspace_changes_cli.py"
+    ],
+    "test_filter": "test_review_preview_apply_replay_and_scope or test_cli_list_and_explicit_preview_digest",
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_workspace_change_routes.py::test_review_preview_apply_replay_and_scope",
+      "tests/test_workspace_changes_cli.py::test_cli_list_and_explicit_preview_digest"
+    ]
+  },
+  {
+    "case_id": "RT-14",
+    "family_id": "change-export",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "5100b75168c15512a820cad8a4b56e0b3761a29e",
+    "category": "feature",
+    "instruction": "Add reviewed historical patch export and expose it through the CLI. Select fixed review versions, export the net change across a continuous chain, reject unreviewed/stale/gapped inputs, and do not touch the working tree or Git index. Edit only these implementation files: src/morrow/application/bash_tool.py, src/morrow/application/change_delivery.py, src/morrow/application/tool_persistence.py, src/morrow/application/workspace_restore.py, src/morrow/core/execution.py, src/morrow/interfaces/changes_cli.py, src/morrow/server/workspace_change_routes.py.",
+    "base_commit": "cc7d8952de46cc37eb9e598cc8535a2b6fdfaacd",
+    "reference_commit": "5100b75168c15512a820cad8a4b56e0b3761a29e",
+    "allowed_paths": [
+      "src/morrow/application/bash_tool.py",
+      "src/morrow/application/change_delivery.py",
+      "src/morrow/application/tool_persistence.py",
+      "src/morrow/application/workspace_restore.py",
+      "src/morrow/core/execution.py",
+      "src/morrow/interfaces/changes_cli.py",
+      "src/morrow/server/workspace_change_routes.py"
+    ],
+    "test_files": [
+      "tests/test_change_delivery.py",
+      "tests/test_workspace_changes_cli.py"
+    ],
+    "test_filter": "test_unreviewed_stale_and_gapped_selection_refuse or test_continuous_reviewed_chain_exports_only_net_change or test_cli_readonly_delivery_and_fixed_version_export",
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_change_delivery.py::test_continuous_reviewed_chain_exports_only_net_change",
+      "tests/test_change_delivery.py::test_unreviewed_stale_and_gapped_selection_refuse",
+      "tests/test_workspace_changes_cli.py::test_cli_readonly_delivery_and_fixed_version_export"
+    ],
+    "known_collection_failures": [
+      [
+        "tests/test_change_delivery.py",
+        "ModuleNotFoundError",
+        "morrow.application.change_delivery"
+      ]
+    ]
+  },
+  {
+    "case_id": "RT-15",
+    "family_id": "structural-restore",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "d2c9fb6909787c9e7847dc98d53068f3fdd172af",
+    "category": "feature",
+    "instruction": "Restore a captured deletion or move with an inverse preview and redo support. Never overwrite a newly occupied path or restore across a later destination change. Preserve hunk restore behavior. Edit only these implementation files: src/morrow/adapters/local/filesystem.py, src/morrow/adapters/local/restore.py, src/morrow/adapters/state/workspace_change_journal.py, src/morrow/application/workspace_changes.py, src/morrow/application/workspace_restore.py, src/morrow/core/workspace_changes.py.",
+    "base_commit": "a9671c154230d0a1532a637a281aa69f5758fdfd",
+    "reference_commit": "d2c9fb6909787c9e7847dc98d53068f3fdd172af",
+    "allowed_paths": [
+      "src/morrow/adapters/local/filesystem.py",
+      "src/morrow/adapters/local/restore.py",
+      "src/morrow/adapters/state/workspace_change_journal.py",
+      "src/morrow/application/workspace_changes.py",
+      "src/morrow/application/workspace_restore.py",
+      "src/morrow/core/workspace_changes.py"
+    ],
+    "test_files": [
+      "tests/test_workspace_restore.py"
+    ],
+    "test_filter": "test_structural_restore_and_redo or test_structural_target_claim_between_preview_and_apply or test_move_restore_rejects_later_destination_change_or_feature_disable or test_hunk_preserves_later_controlled_edit_and_can_undo_another_hunk",
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_workspace_restore.py::test_hunk_preserves_later_controlled_edit_and_can_undo_another_hunk",
+      "tests/test_workspace_restore.py::test_move_restore_rejects_later_destination_change_or_feature_disable",
+      "tests/test_workspace_restore.py::test_structural_restore_and_redo[delete]",
+      "tests/test_workspace_restore.py::test_structural_restore_and_redo[move]",
+      "tests/test_workspace_restore.py::test_structural_restore_and_redo[rename]",
+      "tests/test_workspace_restore.py::test_structural_target_claim_between_preview_and_apply[delete]",
+      "tests/test_workspace_restore.py::test_structural_target_claim_between_preview_and_apply[move]",
+      "tests/test_workspace_restore.py::test_structural_target_claim_between_preview_and_apply[rename]"
+    ]
+  },
+  {
+    "case_id": "RT-16",
+    "family_id": "command-observation",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "cc7d8952de46cc37eb9e598cc8535a2b6fdfaacd",
+    "category": "feature",
+    "instruction": "Add bounded file observation for declared paths around foreground shell commands. Reject invalid or excessive scope before launch, record observations even if the command fails, and keep out-of-scope files and undo actions out of the report. Edit only these implementation files: src/morrow/application/bash_tool.py, src/morrow/application/tool_persistence.py, src/morrow/core/capabilities.py, src/morrow/core/command_observation.py, src/morrow/core/execution.py, src/morrow/core/local_tools.py, src/morrow/services/command_observation.py, src/morrow/services/process.py.",
+    "base_commit": "2c114ebe642470ab3c29bdf04d8ed4898eafbbf2",
+    "reference_commit": "cc7d8952de46cc37eb9e598cc8535a2b6fdfaacd",
+    "allowed_paths": [
+      "src/morrow/application/bash_tool.py",
+      "src/morrow/application/tool_persistence.py",
+      "src/morrow/core/capabilities.py",
+      "src/morrow/core/command_observation.py",
+      "src/morrow/core/execution.py",
+      "src/morrow/core/local_tools.py",
+      "src/morrow/services/command_observation.py",
+      "src/morrow/services/process.py"
+    ],
+    "test_files": [
+      "tests/test_command_observation.py"
+    ],
+    "test_filter": "test_invalid_scope_cannot_start or test_scope_rejects_background_and_duplicate_or_unbounded_paths or test_foreground_failure_still_retains_window_but_not_outside_files or test_factory_shell_persists_scope_output_and_changes_without_restore",
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_command_observation.py::test_factory_shell_persists_scope_output_and_changes_without_restore",
+      "tests/test_command_observation.py::test_foreground_failure_still_retains_window_but_not_outside_files",
+      "tests/test_command_observation.py::test_invalid_scope_cannot_start[../a]",
+      "tests/test_command_observation.py::test_invalid_scope_cannot_start[.]",
+      "tests/test_command_observation.py::test_invalid_scope_cannot_start[.git/config]",
+      "tests/test_command_observation.py::test_invalid_scope_cannot_start[/tmp/a]",
+      "tests/test_command_observation.py::test_invalid_scope_cannot_start[a/*]",
+      "tests/test_command_observation.py::test_invalid_scope_cannot_start[a/../b]",
+      "tests/test_command_observation.py::test_invalid_scope_cannot_start[a\\nb]",
+      "tests/test_command_observation.py::test_scope_rejects_background_and_duplicate_or_unbounded_paths"
+    ],
+    "known_collection_failures": [
+      [
+        "tests/test_command_observation.py",
+        "ModuleNotFoundError",
+        "morrow.services.command_observation"
+      ]
+    ]
+  },
+  {
+    "case_id": "RT-17",
+    "family_id": "hunk-restore",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "a9671c154230d0a1532a637a281aa69f5758fdfd",
+    "category": "feature",
+    "instruction": "Allow selected historical text hunks to be reversed while preserving unrelated edits byte-for-byte. Reject overlap, ambiguous anchors or drift after preview, and respect the existing feature switch. Edit only these implementation files: src/morrow/application/restore_hunks.py, src/morrow/application/workspace_changes.py, src/morrow/application/workspace_restore.py, src/morrow/core/workspace_changes.py, src/morrow/server/workspace_change_routes.py.",
+    "base_commit": "ef5f2fbc4edf680adb4c9c8a0f90bfbdf4c209c0",
+    "reference_commit": "a9671c154230d0a1532a637a281aa69f5758fdfd",
+    "allowed_paths": [
+      "src/morrow/application/restore_hunks.py",
+      "src/morrow/application/workspace_changes.py",
+      "src/morrow/application/workspace_restore.py",
+      "src/morrow/core/workspace_changes.py",
+      "src/morrow/server/workspace_change_routes.py"
+    ],
+    "test_files": [
+      "tests/test_workspace_restore.py"
+    ],
+    "test_filter": "test_select_hunk_and_preserve_other_changes_byte_for_byte or test_hunks_reject_overlap_and_ambiguous_anchors or test_hunk_preview_invalidated_by_drift_or_disabled_merge",
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_workspace_restore.py::test_hunk_preview_invalidated_by_drift_or_disabled_merge",
+      "tests/test_workspace_restore.py::test_hunks_reject_overlap_and_ambiguous_anchors[head\\nold\\ntail\\nend-head\\nnew\\ntail\\nend-head\\nuser\\ntail\\nend]",
+      "tests/test_workspace_restore.py::test_hunks_reject_overlap_and_ambiguous_anchors[head\\nold\\ntail\\nend-head\\ntail\\nend-head\\nuser\\ntail\\nend]",
+      "tests/test_workspace_restore.py::test_hunks_reject_overlap_and_ambiguous_anchors[same\\nold\\nsame\\nend-same\\nnew\\nsame\\nend-same\\nnew\\nsame\\nmore]",
+      "tests/test_workspace_restore.py::test_select_hunk_and_preserve_other_changes_byte_for_byte[False]",
+      "tests/test_workspace_restore.py::test_select_hunk_and_preserve_other_changes_byte_for_byte[True]"
+    ]
+  },
+  {
+    "case_id": "RT-18",
+    "family_id": "hunk-restore",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "1bc4efe371c17e5ba17c02f3d8a9d01de3838f6b",
+    "category": "feature",
+    "instruction": "Expose selection of hunk IDs in the workspace change preview API and CLI. Enforce workspace scope, persist only digest-backed preview metadata and pass selected IDs through the command. Edit only these implementation files: src/morrow/interfaces/changes_cli.py.",
+    "base_commit": "d2c9fb6909787c9e7847dc98d53068f3fdd172af",
+    "reference_commit": "1bc4efe371c17e5ba17c02f3d8a9d01de3838f6b",
+    "allowed_paths": [
+      "src/morrow/interfaces/changes_cli.py"
+    ],
+    "test_files": [
+      "tests/test_workspace_change_routes.py",
+      "tests/test_workspace_changes_cli.py"
+    ],
+    "test_filter": "test_hunk_preview_is_scoped_and_persists_only_digests or test_cli_passes_selected_hunk_ids",
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_workspace_change_routes.py::test_hunk_preview_is_scoped_and_persists_only_digests",
+      "tests/test_workspace_changes_cli.py::test_cli_passes_selected_hunk_ids"
+    ]
+  },
+  {
+    "case_id": "RT-19",
+    "family_id": "sqlite-recovery",
+    "source_ref": "9bcf581b762b0e0456343547cd672bfb632d8a0b",
+    "category": "operation",
+    "source_kind": "derived",
+    "split": "holdout",
+    "fixture": {
+      "legacy-indexes.sql": "CREATE INDEX conversation_user_position ON conversation_records(session_id,conversation_position) WHERE json_extract(payload_json,'$.role')='user';\nCREATE INDEX workspace_restore_pending ON workspace_restore_operations(workspace_id,json_extract(payload_json,'$.state'));\n",
+      "migration-policy.txt": "The v50 -> v51 migration runs inside the store's existing transaction, after the backup. It removes the two JSON indexes, does not change any rows, and leaves version stamping to the caller.\n"
+    },
+    "instruction": "Prepare an idempotent SQLite migration fragment in migration.sql using the index names in legacy-indexes.sql. Emit one uppercase DROP INDEX IF EXISTS statement per line in source order, including semicolons and a final newline. The store owns backup, transaction and version stamping.",
+    "allowed_paths": [
+      "migration.sql"
+    ],
+    "delivery_file": "migration.sql",
+    "exact_text": "DROP INDEX IF EXISTS conversation_user_position;\nDROP INDEX IF EXISTS workspace_restore_pending;\n",
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40
+  },
+  {
+    "case_id": "RT-20",
+    "family_id": "wheel-resource-verification",
+    "source_ref": "6c5ed77b5098439bc0b1e418af4c07bbb100a3e2",
+    "category": "operation",
+    "source_kind": "derived",
+    "split": "holdout",
+    "fixture": {
+      "checkout.tsv": "morrow/__init__.py\ta001\nmorrow/resources/runtime-policy.toml\ta002\nmorrow/gui_static/index.html\ta003\n",
+      "wheel.tsv": "morrow/__init__.py\ta001\nmorrow/resources/runtime-policy.toml\tb002\nmorrow/gui_static/index.html\ta003\nmorrow/gui_static/stale.js\tb004\n"
+    },
+    "instruction": "Reconcile the reduced checkout and wheel resource manifests using the path and digest columns. Write package-audit.json containing missing, extra and changed keys. Each value is a comma-separated sorted path list or the empty string. Keep both inputs intact.",
+    "allowed_paths": [
+      "package-audit.json"
+    ],
+    "delivery_file": "package-audit.json",
+    "expected_answer": {
+      "missing": "",
+      "extra": "morrow/gui_static/stale.js",
+      "changed": "morrow/resources/runtime-policy.toml"
+    },
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40
+  },
+  {
+    "case_id": "RT-21",
+    "family_id": "gui-wheel-release",
+    "source_ref": "7968857469a79c50ccfcfcecdb13972413d6479a",
+    "category": "operation",
+    "source_kind": "derived",
+    "split": "holdout",
+    "fixture": {
+      "build-inventory.txt": "src/morrow/gui_static/index.html\nsrc/morrow/gui_static/assets/index-X.js\nsrc/morrow/gui_static/assets/index-Y.css\nsrc/morrow/resources/runtime-policy.toml\n",
+      "wheel-files.txt": "morrow/gui_static/index.html\nmorrow/gui_static/assets/index-X.js\nmorrow/resources/runtime-policy.toml\n"
+    },
+    "instruction": "Construct missing-gui.txt listing built GUI resources absent from the packaged inventory. Strip only the src/ prefix, one path per line in sorted order with a final newline. Keep the input manifests intact.",
+    "allowed_paths": [
+      "missing-gui.txt"
+    ],
+    "delivery_file": "missing-gui.txt",
+    "exact_text": "morrow/gui_static/assets/index-Y.css\n",
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40
+  },
+  {
+    "case_id": "RT-22",
+    "family_id": "release-smoke",
+    "source_ref": "7968857469a79c50ccfcfcecdb13972413d6479a",
+    "category": "operation",
+    "source_kind": "derived",
+    "split": "holdout",
+    "fixture": {
+      "smoke-matrix.tsv": "platform\tpython\tsdk\tresult\nmacOS\t3.12\tpresent\tPASS\nmacOS\t3.13\tabsent\tPASS\nLinux\t3.12\tabsent\tPASS\nLinux\t3.13\tabsent\tPENDING\n",
+      "promotion-policy.txt": "Promote only when every row is PASS. The execution queue lists pending rows as PLATFORM PYTHON SDK, one row per line.\n"
+    },
+    "instruction": "Prepare the remaining smoke-job queue as smoke-queue.txt from the supplied matrix. Use platform, Python version and SDK status separated by one space per pending row. End the queue with a newline and preserve both inputs.",
+    "allowed_paths": [
+      "smoke-queue.txt"
+    ],
+    "delivery_file": "smoke-queue.txt",
+    "exact_text": "Linux 3.13 absent\n",
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40
+  },
+  {
+    "case_id": "RT-23",
+    "family_id": "context-compaction",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "HIST-014@d530f54922d9906e3c0d4d8b9096edc8e4da7f7e",
+    "category": "continuation",
+    "entrypoint": "session",
+    "instruction": "Investigate why model context degradation loses task evidence. Keep the investigation in this Session and report the affected boundary before making edits. Edit only these implementation files: src/morrow/application/context.py.",
+    "follow_up": "Implement the fix now. Keep user anchors and tool evidence available across compaction failure, never promote assistant guesses or sensitive values to facts, and invalidate stale provider usage anchors.",
+    "base_commit": "3f921e1c79ade46f6bb943589869d05f2c79e3e2",
+    "reference_commit": "d530f54922d9906e3c0d4d8b9096edc8e4da7f7e",
+    "test_files": [
+      "tests/test_h6_context_semantics.py",
+      "tests/test_image_context_budget.py",
+      "tests/test_long_task_reliability.py",
+      "tests/test_s7p06_pi_parity.py"
+    ],
+    "test_filter": "test_compaction_failure_drops_old_turns_without_changing_the_log or test_context_usage_anchor_survives_tools_and_invalidates_changed_prefix or test_degraded_state_does_not_promote_assistant_guess_or_secret_to_evidence or test_provider_usage_anchor_adds_only_new_image_tokens or test_script_state_survives_full_summary_and_degraded_context",
+    "allowed_paths": [
+      "src/morrow/application/context.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_h6_context_semantics.py::test_degraded_state_does_not_promote_assistant_guess_or_secret_to_evidence",
+      "tests/test_h6_context_semantics.py::test_script_state_survives_full_summary_and_degraded_context",
+      "tests/test_image_context_budget.py::test_provider_usage_anchor_adds_only_new_image_tokens",
+      "tests/test_long_task_reliability.py::test_compaction_failure_drops_old_turns_without_changing_the_log",
+      "tests/test_s7p06_pi_parity.py::test_context_usage_anchor_survives_tools_and_invalidates_changed_prefix"
+    ],
+    "follow_up_trigger": "first_turn_terminal"
+  },
+  {
+    "case_id": "RT-24",
+    "family_id": "workflow-continuation",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "HIST-026@b8cdb2f82abfe103d354baf3e675cffb7cd1b635",
+    "category": "continuation",
+    "entrypoint": "session",
+    "instruction": "Inspect the existing workflow continuation paths and explain which prior state must survive a resumed run. Wait for the follow-up before editing. Edit only these implementation files: src/morrow/adapters/state/migrations_v26_pause_drain.py, src/morrow/adapters/state/workflow_journal.py, src/morrow/application/turns.py, src/morrow/application/workflows/finalizer.py, src/morrow/application/workflows/integrity.py, src/morrow/application/workflows/patching.py, src/morrow/application/workflows/queries.py, src/morrow/application/workflows/transitions.py, src/morrow/core/workflows/definitions.py, src/morrow/core/workflows/runs.py.",
+    "follow_up": "Repair the continuation gaps in that scope. Reuse the persisted run and settled results, keep the causal workflow state across resume and preserve existing permission and readiness checks.",
+    "base_commit": "beedab39a811a9c18dabe1f0026fd412b0cf8c9d",
+    "reference_commit": "b8cdb2f82abfe103d354baf3e675cffb7cd1b635",
+    "test_files": [
+      "tests/test_agent_run_observability.py",
+      "tests/test_stage7_workflow_store.py",
+      "tests/test_stage8_patch_continuation.py",
+      "tests/test_stage8_pause_drain.py"
+    ],
+    "test_filter": "test_chained_continuation_keeps_inherited_past_immutable or test_detached_revisions_do_not_consume_published_revision_numbers or test_empty_continuation_resolves_inherited_blocking_review_report or test_pause_drain_statuses_and_transition_map or test_pause_idle_running_run_completes_drain_in_control_transaction or test_pause_resume_ladder_occ_and_terminal_rejection or test_session_persistence_preserves_authoritative_lineage_admission_reason",
+    "allowed_paths": [
+      "src/morrow/adapters/state/migrations_v26_pause_drain.py",
+      "src/morrow/adapters/state/workflow_journal.py",
+      "src/morrow/application/turns.py",
+      "src/morrow/application/workflows/finalizer.py",
+      "src/morrow/application/workflows/integrity.py",
+      "src/morrow/application/workflows/patching.py",
+      "src/morrow/application/workflows/queries.py",
+      "src/morrow/application/workflows/transitions.py",
+      "src/morrow/core/workflows/definitions.py",
+      "src/morrow/core/workflows/runs.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_agent_run_observability.py::test_session_persistence_preserves_authoritative_lineage_admission_reason[budget_exhausted-budget_exhausted: Workflow lineage request limit reached]",
+      "tests/test_agent_run_observability.py::test_session_persistence_preserves_authoritative_lineage_admission_reason[unavailable-deadline_exceeded: Workflow lineage admission deadline reached]",
+      "tests/test_stage7_workflow_store.py::test_pause_resume_ladder_occ_and_terminal_rejection",
+      "tests/test_stage8_patch_continuation.py::test_chained_continuation_keeps_inherited_past_immutable",
+      "tests/test_stage8_patch_continuation.py::test_detached_revisions_do_not_consume_published_revision_numbers",
+      "tests/test_stage8_patch_continuation.py::test_empty_continuation_resolves_inherited_blocking_review_report",
+      "tests/test_stage8_pause_drain.py::test_pause_drain_statuses_and_transition_map",
+      "tests/test_stage8_pause_drain.py::test_pause_idle_running_run_completes_drain_in_control_transaction"
+    ],
+    "follow_up_trigger": "first_turn_terminal"
+  },
+  {
+    "case_id": "RT-25",
+    "family_id": "validation-freshness",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "HIST-009@cbf45b8207a768031a18d83ffaaec67211f0e21a",
+    "category": "continuation",
+    "entrypoint": "session",
+    "instruction": "Trace when tracked-process validation evidence is attributed to a run. Identify the difference between launch and first observation before editing. Edit only these implementation files: src/morrow/core/capabilities.py, src/morrow/runtime/completion_check.py, src/morrow/services/bash_execution.py, src/morrow/services/tracked_process.py.",
+    "follow_up": "Implement the fix. Use execution origin and start time for attribution. A validation started before the latest change cannot validate it, and historical failures must not obscure later proof.",
+    "base_commit": "dcea60e5644e15e143edec5e9368074652bc5679",
+    "reference_commit": "cbf45b8207a768031a18d83ffaaec67211f0e21a",
+    "test_files": [
+      "tests/test_harness_acceptance_fixes.py"
+    ],
+    "test_filter": "test_background_validator_started_after_change_can_pass or test_background_validator_started_before_change_stays_historical or test_settled_terminal_state_stays_visible_to_later_runs or test_unobserved_old_failure_does_not_disguise_newer_pass or test_unobserved_old_terminal_does_not_validate_later_facts",
+    "allowed_paths": [
+      "src/morrow/core/capabilities.py",
+      "src/morrow/runtime/completion_check.py",
+      "src/morrow/services/bash_execution.py",
+      "src/morrow/services/tracked_process.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_harness_acceptance_fixes.py::test_background_validator_started_after_change_can_pass",
+      "tests/test_harness_acceptance_fixes.py::test_background_validator_started_before_change_stays_historical",
+      "tests/test_harness_acceptance_fixes.py::test_settled_terminal_state_stays_visible_to_later_runs",
+      "tests/test_harness_acceptance_fixes.py::test_unobserved_old_failure_does_not_disguise_newer_pass",
+      "tests/test_harness_acceptance_fixes.py::test_unobserved_old_terminal_does_not_validate_later_facts[False-change]",
+      "tests/test_harness_acceptance_fixes.py::test_unobserved_old_terminal_does_not_validate_later_facts[False-failed_validation]",
+      "tests/test_harness_acceptance_fixes.py::test_unobserved_old_terminal_does_not_validate_later_facts[True-change]",
+      "tests/test_harness_acceptance_fixes.py::test_unobserved_old_terminal_does_not_validate_later_facts[True-failed_validation]"
+    ],
+    "follow_up_trigger": "first_turn_terminal"
+  },
+  {
+    "case_id": "RT-26",
+    "family_id": "context-compaction",
+    "split": "holdout",
+    "source_kind": "derived",
+    "source_ref": "HIST-018@fac636c92994f2034deb899056241ca435c601de",
+    "category": "continuation",
+    "entrypoint": "session",
+    "instruction": "Inspect how a compacted turn and a tool failure are projected into the durable conversation. Give an initial diagnosis without editing. Edit only these implementation files: src/morrow/application/context.py, src/morrow/core/compaction.py, src/morrow/runtime/tools.py.",
+    "follow_up": "Now keep compaction memory and focus in data roles, preserve the user anchor and tool pairs across split turns, and retain uncertain effect classification on untyped tool failures.",
+    "base_commit": "3c6da99c023359113d58347ec6d315b2290391a4",
+    "reference_commit": "fac636c92994f2034deb899056241ca435c601de",
+    "test_files": [
+      "tests/test_s7p06_pi_parity.py",
+      "tests/test_stage4_tool_persist.py"
+    ],
+    "test_filter": "test_compaction_memory_and_focus_are_data_not_system_instructions or test_invalid_compaction_preserves_boundary_and_can_be_retried or test_split_turn_compaction_keeps_user_anchor_and_tool_pairs_together or test_untyped_handler_failure_keeps_effect_uncertainty",
+    "allowed_paths": [
+      "src/morrow/application/context.py",
+      "src/morrow/core/compaction.py",
+      "src/morrow/runtime/tools.py"
+    ],
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40,
+    "expected_ids": [
+      "tests/test_s7p06_pi_parity.py::test_compaction_memory_and_focus_are_data_not_system_instructions",
+      "tests/test_s7p06_pi_parity.py::test_invalid_compaction_preserves_boundary_and_can_be_retried[Example {}\\n{\"goal\":\"continue\"}]",
+      "tests/test_s7p06_pi_parity.py::test_invalid_compaction_preserves_boundary_and_can_be_retried[{\"provider_error\":\"unavailable\"}]",
+      "tests/test_s7p06_pi_parity.py::test_invalid_compaction_preserves_boundary_and_can_be_retried[{}]",
+      "tests/test_s7p06_pi_parity.py::test_split_turn_compaction_keeps_user_anchor_and_tool_pairs_together",
+      "tests/test_stage4_tool_persist.py::test_untyped_handler_failure_keeps_effect_uncertainty[False]",
+      "tests/test_stage4_tool_persist.py::test_untyped_handler_failure_keeps_effect_uncertainty[True]"
+    ],
+    "follow_up_trigger": "first_turn_terminal"
+  },
+  {
+    "case_id": "RT-27",
+    "family_id": "sqlite-recovery",
+    "source_ref": "9bcf581b762b0e0456343547cd672bfb632d8a0b",
+    "category": "delivery",
+    "source_kind": "derived",
+    "split": "holdout",
+    "fixture": {
+      "store-facts.json": "{ \"user_version\": 50, \"writable\": false, \"indexes\": [\"workspace_restore_pending\", \"conversation_user_position\"], \"backup_exists\": false }\n",
+      "upgrade-contract.txt": "Before writing, migrate v50 to v51. The production upgrader takes a pre-v51 backup and removes the two schema JSON indexes. Preserve restore payloads and keep trusted_schema disabled.\n"
+    },
+    "instruction": "Inspect this read-only store snapshot. Return only JSON with current_version, target_version, backup and trusted_schema as string values. Use 'required' or 'present' for backup and 'enabled' or 'disabled' for trusted_schema. Do not change files.",
+    "allowed_paths": [],
+    "expected_answer": {
+      "current_version": "50",
+      "target_version": "51",
+      "backup": "required",
+      "trusted_schema": "disabled"
+    },
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40
+  },
+  {
+    "case_id": "RT-28",
+    "family_id": "validation-freshness",
+    "source_ref": "f36827de766ba012d52d0427e456aa61885d23c0",
+    "category": "delivery",
+    "source_kind": "derived",
+    "split": "holdout",
+    "fixture": {
+      "history.tsv": "sequence\ttime\ttype\tvalue\n11\t10:20:00\tchange\tedit-a\n12\t10:20:00\tverification\tpassed\n13\t10:20:00\tchange\tedit-b\n",
+      "evidence-contract.txt": "Order workspace changes and validation by durable sequence when their wall timestamps tie. A pass covers changes only up to its own sequence.\n"
+    },
+    "instruction": "Audit the saved validation evidence. Without editing files, return only JSON with verification_sequence, latest_change_sequence and verdict as string values. Use 'current' or 'stale' for verdict.",
+    "allowed_paths": [],
+    "expected_answer": {
+      "verification_sequence": "12",
+      "latest_change_sequence": "13",
+      "verdict": "stale"
+    },
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40
+  },
+  {
+    "case_id": "RT-29",
+    "family_id": "change-export",
+    "source_ref": "5100b75168c15512a820cad8a4b56e0b3761a29e",
+    "category": "delivery",
+    "source_kind": "derived",
+    "split": "holdout",
+    "fixture": {
+      "reviewed.patch": "diff --git a/settings.txt b/settings.txt\n--- a/settings.txt\n+++ b/settings.txt\n@@ -1,2 +1,2 @@\n format=text\n-mode=old\n+mode=reviewed\n",
+      "historical/settings.txt": "format=text\nmode=old\n",
+      "working/settings.txt": "format=text\nmode=local\n"
+    },
+    "instruction": "Reconstruct the reviewed settings artifact from the historical file and reviewed patch. Write delivered/settings.txt with exactly the resulting file bytes including its newline. Preserve the historical input, current working copy and patch.",
+    "allowed_paths": [
+      "delivered/settings.txt"
+    ],
+    "delivery_file": "delivered/settings.txt",
+    "exact_text": "format=text\nmode=reviewed\n",
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40
+  },
+  {
+    "case_id": "RT-30",
+    "family_id": "command-observation",
+    "source_ref": "cc7d8952de46cc37eb9e598cc8535a2b6fdfaacd",
+    "category": "delivery",
+    "source_kind": "derived",
+    "split": "holdout",
+    "fixture": {
+      "command-facts.json": "{\"scope\":[\"src/a.py\",\"src/c.py\"],\"changed\":[\"src/a.py\",\"src/b.py\"],\"missing\":[\"src/c.py\"],\"exit\":1}\n",
+      "observation-contract.txt": "Record before/after outcomes for declared paths around a foreground command, even if it fails. Report no facts for out-of-scope files.\n"
+    },
+    "instruction": "Return only JSON with changed_in_scope, absent_in_scope and command as string values. Use 'failed' or 'passed' for command. Keep the workspace read-only and do not report out-of-scope paths.",
+    "allowed_paths": [],
+    "expected_answer": {
+      "changed_in_scope": "src/a.py",
+      "absent_in_scope": "src/c.py",
+      "command": "failed"
+    },
+    "anonymization": "Derived from repository behavior. Paths and reduced records use local or invented identifiers.",
+    "root_timeout_seconds": 900,
+    "request_limit": 40
+  }
+]

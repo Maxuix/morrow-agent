@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "seed": 0,
+  "file_count": 10000,
+  "languages": {
+    "python": {
+      "count": 2500,
+      "suffix": ".py",
+      "template": "def unit_{index}(value: int) -> int:\n    return value + {index}\n"
+    },
+    "javascript": {
+      "count": 2500,
+      "suffix": ".js",
+      "template": "export function unit_{index}(value) { return value + {index}; }\n"
+    },
+    "typescript": {
+      "count": 2500,
+      "suffix": ".ts",
+      "template": "export function unit_{index}(value: number): number { return value + {index}; }\n"
+    },
+    "tsx": {
+      "count": 2500,
+      "suffix": ".tsx",
+      "template": "export function Unit_{index}() { return <span>项目 {index}</span>; }\n"
+    }
+  },
+  "hot_query": {
+    "repetitions": 100,
+    "warmup": 10,
+    "limit": 5,
+    "queries": [
+      {
+        "path": "python/unit_0000.py",
+        "symbol": "unit_0"
+      },
+      {
+        "path": "python/unit_0625.py",
+        "symbol": "unit_625"
+      },
+      {
+        "path": "python/unit_1250.py",
+        "symbol": "unit_1250"
+      },
+      {
+        "path": "python/unit_1875.py",
+        "symbol": "unit_1875"
+      },
+      {
+        "path": "python/unit_2499.py",
+        "symbol": "unit_2499"
+      },
+      {
+        "path": "javascript/unit_0000.js",
+        "symbol": "unit_0"
+      },
+      {
+        "path": "javascript/unit_0625.js",
+        "symbol": "unit_625"
+      },
+      {
+        "path": "javascript/unit_1250.js",
+        "symbol": "unit_1250"
+      },
+      {
+        "path": "javascript/unit_1875.js",
+        "symbol": "unit_1875"
+      },
+      {
+        "path": "javascript/unit_2499.js",
+        "symbol": "unit_2499"
+      },
+      {
+        "path": "typescript/unit_0000.ts",
+        "symbol": "unit_0"
+      },
+      {
+        "path": "typescript/unit_0625.ts",
+        "symbol": "unit_625"
+      },
+      {
+        "path": "typescript/unit_1250.ts",
+        "symbol": "unit_1250"
+      },
+      {
+        "path": "typescript/unit_1875.ts",
+        "symbol": "unit_1875"
+      },
+      {
+        "path": "typescript/unit_2499.ts",
+        "symbol": "unit_2499"
+      },
+      {
+        "path": "tsx/unit_0000.tsx",
+        "symbol": "Unit_0"
+      },
+      {
+        "path": "tsx/unit_0625.tsx",
+        "symbol": "Unit_625"
+      },
+      {
+        "path": "tsx/unit_1250.tsx",
+        "symbol": "Unit_1250"
+      },
+      {
+        "path": "tsx/unit_1875.tsx",
+        "symbol": "Unit_1875"
+      },
+      {
+        "path": "tsx/unit_2499.tsx",
+        "symbol": "Unit_2499"
+      }
+    ],
+    "p95_ms_less_than": 200
+  },
+  "single_file_update": {
+    "repetitions": 100,
+    "path": "python/unit_1250.py",
+    "old": "value + 1250",
+    "new": "value - 1250",
+    "p95_ms_less_than": 300
+  },
+  "measurement": {
+    "clock": "time.perf_counter_ns",
+    "percentile": "nearest-rank ceil(0.95*n), per-language and aggregate",
+    "memory": "fresh-process ru_maxrss; Darwin bytes; report baseline and delta",
+    "cold_runs": 5,
+    "ordering": "round-robin languages/indices; fixed order; no random seed dependency",
+    "cold_gate": "report only; first ordinary request must not wait for whole-repository indexing",
+    "model_calls": 0
+  }
+}
