@@ -3,8 +3,8 @@
 Thank you for contributing to Morrow. This document is the single source of truth for Git workflow,
 commit conventions, validation gates, and release tagging.
 
-For repository-specific coding agent guardrails, see [AGENTS.md](AGENTS.md). For architecture and
-documentation navigation, see [docs/README.md](docs/README.md).
+For repository-specific coding agent guardrails, see [AGENTS.md](AGENTS.md). Detailed Chinese
+architecture and verification notes live in local-only `docs/` (gitignored, not pushed to `origin`).
 
 ## Pre-release compatibility policy
 
@@ -14,23 +14,21 @@ no legacy aliases, fallback readers, dual writes, or unreleased migrations. See
 
 ## Repository model
 
-Morrow uses a **single unified `main` branch**:
+Morrow uses a **single unified `main` branch** (identical locally and on `origin/main`):
 
-- `main` on `origin` holds the complete source tree, tests, CI workflows, evaluation contracts,
-  documentation, and full Git history.
+- `main` holds the source tree, tests, CI workflows, evaluation contracts, and agent guidance.
+- Detailed documentation under `docs/` is kept local-only (gitignored) and is not tracked on `main`.
 - Slim user-facing distributions (runtime sdist whitelist and wheel with prebuilt GUI) are produced
   by [scripts/build_release.py](scripts/build_release.py) and published via GitHub Releases—never
   by stripping `main` into a divergent tree.
-- Do not rewrite, squash away, or drop historical commits pinned by
+- Historical commits pinned by
   [evals/project_metrics/realtask/cases.json](evals/project_metrics/realtask/cases.json)
-  (`base_commit` / `reference_commit`). CI checks these SHAs with `fetch-depth: 0`.
+  (`base_commit` / `reference_commit`) are archived locally in
+  `archive/legacy-full-main-2026-12-25` (not pushed). CI validates them when present in history and
+  skips cleanly when absent from the unified trunk.
 
-> **Transition note:** An earlier stripped release snapshot (`8fb29463`) still sits on
-> `origin/main` while local `main` holds the full development history. Until the maintainer
-> reconciles `origin/main`, do not rebase onto, merge, or pull `origin/main` blindly.
-
-> **Maintainer note:** Once `main` is unified on `origin`, configure a GitHub Ruleset (or
-> branch protection) on `main` requiring pull requests, green status checks from
+> **Maintainer note:** Configure a GitHub Ruleset (or branch protection) on `main` requiring pull
+> requests, green status checks from
 > [project-offline.yml](.github/workflows/project-offline.yml) and
 > [task-metrics-offline.yml](.github/workflows/task-metrics-offline.yml), linear history, and no
 > force-pushes or branch deletion.
@@ -162,14 +160,8 @@ pnpm --dir gui build
 git diff --check
 ```
 
-When documentation links or published files move, validate links from a clean `git archive` export:
-
-```bash
-export_dir=$(mktemp -d)
-git archive HEAD | tar -x -C "$export_dir"
-uv run python evals/computer_use/verify_public_evidence.py "$export_dir"
-rm -rf "$export_dir"
-```
+If local `docs/` is present, `evals/computer_use/verify_public_evidence.py <dir>` can be run
+locally to check Markdown links and evidence hashes.
 
 Do not claim a check passed unless you ran it. Use fake SDK chunks or scripted Providers for tests;
 do not assert timing with wall-clock sleeps. Live/real-provider checks require explicit

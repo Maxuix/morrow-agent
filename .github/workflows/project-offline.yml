@@ -1,0 +1,190 @@
+name: Project offline gates
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: project-offline-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  project:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check committed whitespace
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -eu
+          if [ "$EVENT" = workflow_dispatch ]; then
+            BASE=$(git rev-parse --verify "$HEAD_SHA^" 2>/dev/null || git hash-object -t tree /dev/null)
+          elif [ "$BASE" = 0000000000000000000000000000000000000000 ]; then
+            BASE=$(git hash-object -t tree /dev/null)
+          elif ! git cat-file -e "$BASE"; then
+            git fetch --no-tags origin "$BASE"
+          fi
+          if [ "$EVENT" = pull_request ]; then
+            BASE=$(git merge-base "$BASE" "$HEAD_SHA")
+          fi
+          git diff --check "$BASE" "$HEAD_SHA"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.12'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.5.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: gui/pnpm-lock.yaml
+      - run: uv sync --frozen
+      - run: pnpm --dir gui install --frozen-lockfile
+      - name: Check pinned RealTask Git history commits (optional)
+        run: |
+          uv run --offline --frozen python -c '
+          import json, subprocess
+          from pathlib import Path
+          cases = json.loads(Path("evals/project_metrics/realtask/cases.json").read_text())
+          rows = cases["cases"] if isinstance(cases, dict) else cases
+          shas = sorted({c[k] for c in rows for k in ("base_commit", "reference_commit") if c.get(k)})
+          missing = [s for s in shas if subprocess.run(["git", "cat-file", "-e", s]).returncode != 0]
+          if missing:
+              print(f"Skipped RealTask SHA check: {len(missing)}/{len(shas)} commits absent in current trunk history")
+          else:
+              print(f"Verified {len(shas)} pinned RealTask commits")
+          '
+      - name: List excluded local-evidence checks
+        run: uv run --offline --frozen pytest --collect-only -q -m local_evidence
+      - name: Public offline backend tests
+        run: uv run --offline --frozen pytest -q -m 'not live and not local_evidence'
+      - name: Ruff lint
+        run: uv run --offline --frozen ruff check .
+      - name: Ruff format
+        run: uv run --offline --frozen ruff format --check .
+      - name: Bytecode compile
+        run: uv run --offline --frozen python -m compileall -q src tests
+      - name: CLI help smoke
+        run: uv run --offline --frozen morrow --help
+      - name: Workflow complexity
+        run: |
+          uv run --offline --frozen ruff check --isolated --select C901 \
+            --config 'lint.mccabe.max-complexity=25' \
+            src/morrow/adapters/state/workflow_{definition,draft,run}_journal.py \
+            src/morrow/application/workflows/{frontier,integrity,leaf,leaf_input,leaf_outputs,node_settlement,plan_editing,plan_generation,plan_view,scheduler,task_planning}.py
+      - name: GUI typecheck
+        run: pnpm --dir gui typecheck
+      - name: GUI tests
+        run: pnpm --dir gui test
+      - name: Build GUI and validate release members
+        run: uv run --frozen python scripts/build_release.py
+      - name: Production GUI restore and theme smoke
+        shell: bash
+        run: |
+          set -eu
+          fixture=$(mktemp -d)
+          uv run --offline --frozen python scripts/gui_restore_review_server.py "$fixture" > "$fixture/server.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          if ! node scripts/gui_restore_review_cdp.mjs "$fixture"; then
+            cat "$fixture/server.log"
+            exit 1
+          fi
+      - name: Stage exact release bundle from manifest
+        shell: bash
+        run: |
+          set -eu
+          uv run --offline --frozen python -c '
+          import json, shutil
+          from pathlib import Path
+          dist = Path("dist")
+          manifest = json.loads((dist / "release-manifest.json").read_text())
+          out = dist / "ci-upload"
+          if out.exists():
+              shutil.rmtree(out)
+          out.mkdir()
+          shutil.copy2(dist / "release-manifest.json", out / "release-manifest.json")
+          for key in ("wheel", "sdist"):
+              src = dist / manifest[key]["path"]
+              dst = out / manifest[key]["path"]
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(src, dst)
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: morrow-distributions
+          path: dist/ci-upload
+          if-no-files-found: error
+
+  linux-compatibility:
+    runs-on: ubuntu-latest
+    container: python:3.12-bookworm
+    needs: project
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: morrow-distributions
+          path: dist
+      - name: Exercise recovery on Debian SQLite
+        run: |
+          python -c 'import sqlite3; print(sqlite3.sqlite_version); assert sqlite3.sqlite_version_info[:2] == (3, 40)'
+          uv sync --frozen --python /usr/local/bin/python3
+          uv run --offline --frozen pytest -q tests/test_workspace_change_upgrade.py tests/test_workspace_restore.py tests/test_workspace_change_routes.py
+      - name: Install and smoke-test wheel and sdist outside checkout
+        run: |
+          set -eu
+          smoke=$(mktemp -d)
+          trap 'rm -rf "$smoke"' EXIT
+          uv export --offline --frozen --no-dev --no-emit-project --no-hashes --output-file "$smoke/runtime.txt"
+          uv run --offline --frozen python -c '
+          import json, re, signal, subprocess, time, urllib.error, urllib.request
+          from pathlib import Path
+          dist = Path("dist")
+          manifest = json.loads((dist / "release-manifest.json").read_text())
+          smoke = Path("'"$smoke"'")
+          for kind in ("wheel", "sdist"):
+              artifact = (dist / manifest[kind]["path"]).resolve()
+              env = smoke / f"env-{kind}"
+              subprocess.run(["uv", "venv", "--python", "/usr/local/bin/python3", str(env)], check=True)
+              subprocess.run(["uv", "pip", "install", "--python", str(env / "bin/python"), "-c", str(smoke / "runtime.txt"), str(artifact)], check=True)
+              proj = smoke / f"proj-{kind}"
+              proj.mkdir()
+              subprocess.run([str(env / "bin/morrow"), "--help"], cwd=proj, check=True)
+              subprocess.run([str(env / "bin/python"), "-c", "import morrow; from importlib.resources import files; r = files(\"morrow\"); assert \"site-packages\" in morrow.__file__; assert r.joinpath(\"gui_static/index.html\").is_file(); assert r.joinpath(\"resources/runtime-policy.toml\").is_file()"], cwd=proj, check=True)
+              proc = subprocess.Popen([str(env / "bin/morrow"), "gui", "--no-browser", "--port", "0", "--state-root", str(smoke / f"state-{kind}"), "--dir", str(proj)], cwd=proj, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+              try:
+                  url = None
+                  deadline = time.monotonic() + 20
+                  while time.monotonic() < deadline:
+                      line = proc.stdout.readline()
+                      m = re.search(r"http://127\.0\.0\.1:\d+", line or "")
+                      if m:
+                          url = m.group(0)
+                          break
+                  assert url, f"{kind} server did not print ready URL"
+                  with urllib.request.urlopen(url + "/") as resp:
+                      html = resp.read().decode()
+                      assert resp.status == 200
+                  for m in re.finditer(r"(?:src|href)=\"\.?(/assets/[^\"]+)\"", html):
+                      for method in ("GET", "HEAD"):
+                          req = urllib.request.Request(url + m.group(1), method=method)
+                          with urllib.request.urlopen(req) as aresp:
+                              assert aresp.status == 200
+                  try:
+                      urllib.request.urlopen(url + "/assets/does-not-exist.js")
+                      raise AssertionError("expected 404")
+                  except urllib.error.HTTPError as err:
+                      assert err.code == 404
+              finally:
+                  proc.send_signal(signal.SIGINT)
+                  assert proc.wait(timeout=10) == 0
+          '

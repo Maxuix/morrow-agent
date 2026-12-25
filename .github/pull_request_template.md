@@ -26,7 +26,6 @@ Check only commands actually run (or note why a check does not apply):
 - [ ] `uv run python -m compileall -q src tests` and `uv run morrow --help`
 - [ ] `pnpm --dir gui typecheck`, `pnpm --dir gui test`, `pnpm --dir gui build` (when `gui/` changes)
 - [ ] `git diff --check`
-- [ ] Public docs link check via `evals/computer_use/verify_public_evidence.py` (when moving/renaming docs)
 
 ## Checklist
 

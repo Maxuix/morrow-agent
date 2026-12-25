@@ -1,0 +1,27 @@
+name: Task metrics offline contracts
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.12'
+      - run: uv sync --frozen
+      - name: Validate without model credentials or network tests
+        run: |
+          uv run --offline --frozen pytest -q -m 'not live' tests/test_realtask_contracts.py tests/test_realtask_qualification.py tests/test_realtask_runner.py tests/test_eval_comparison.py tests/test_eval_regression.py tests/test_live_pilot.py tests/test_cost_estimation.py tests/test_task_accounting.py tests/test_provider.py
+          uv run --offline --frozen ruff check .
+          uv run --offline --frozen ruff format --check .
+          uv run --offline --frozen python -m compileall -q src tests
+          uv run --offline --frozen morrow --help
+          git diff --check

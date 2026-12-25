@@ -1,0 +1,63 @@
+name: Manually authorized RealTask evaluation
+on:
+  workflow_dispatch:
+    inputs:
+      campaign:
+        description: Absolute operator-private prepared live-baseline directory
+        type: string
+        required: true
+      qualification:
+        description: Absolute current qualification.json path on the dedicated runner
+        type: string
+        required: true
+      campaign_sha256:
+        description: Reviewed frozen campaign SHA-256
+        type: string
+        required: true
+      resume:
+        description: Continue the same admitted campaign without rerunning sealed slots
+        type: boolean
+        default: false
+      authorize_paid_run:
+        description: Explicitly authorize the displayed frozen scope and spend limits
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: realtask-paid-operator
+  cancel-in-progress: false
+jobs:
+  evaluate:
+    if: inputs.authorize_paid_run
+    # Private campaigns and credentials never reach a hosted or PR runner.
+    runs-on: [self-hosted, macOS, ARM64, morrow-evals]
+    env:
+      EVAL_CAMPAIGN: ${{ inputs.campaign }}
+      EVAL_QUALIFICATION: ${{ inputs.qualification }}
+      EVAL_EXPECTED_SHA: ${{ inputs.campaign_sha256 }}
+      EVAL_RESUME: ${{ inputs.resume }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check frozen identity before credential access
+        run: |
+          uv run --offline --frozen python - <<'PY'
+          import os
+          from pathlib import Path
+          from evals.project_metrics.campaign import campaign_directory
+          from evals.project_metrics.trial_store import open_campaign
+          frozen = open_campaign(campaign_directory(Path(os.environ['EVAL_CAMPAIGN'])))
+          if frozen.mode != 'live-baseline' or frozen.sha256 != os.environ['EVAL_EXPECTED_SHA']:
+              raise SystemExit('prepared campaign identity differs from the reviewed request')
+          PY
+          uv run --offline --frozen python -m evals.project_metrics.run preflight "$EVAL_CAMPAIGN" --qualification "$EVAL_QUALIFICATION"
+      - name: Execute only the explicitly approved frozen plan
+        run: |
+          action=execute
+          if [ "$EVAL_RESUME" = true ]; then action=resume; fi
+          uv run --offline --frozen python -m evals.project_metrics.run "$action" "$EVAL_CAMPAIGN" --qualification "$EVAL_QUALIFICATION" --authorize-live-baseline
+      - name: Audit preserved evidence
+        if: always()
+        run: uv run --offline --frozen python -m evals.project_metrics.run audit "$EVAL_CAMPAIGN" --require-complete
