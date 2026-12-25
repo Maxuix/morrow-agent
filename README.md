@@ -627,7 +627,7 @@ the runtime source and a prebuilt GUI. To rebuild a wheel from the extracted arc
 run `uv build --wheel`. Rebuilding the frontend or running repository tests requires the checkout.
 
 ```bash
-python3 scripts/build_release.py
+uv run python scripts/build_release.py
 ```
 
 The release script installs frontend dependencies from the lockfile, builds the GUI with its size gate, then runs `uv build`. It checks both archive inventories before copying the new outputs to `dist/`: runtime sources, policy and GUI assets must be present; local state, development dependencies and test/evaluation helpers must be absent. The sdist uses an explicit runtime source whitelist and carries the prebuilt GUI; development tests and frontend sources remain in the repository. Use `--offline` only when all required build dependencies are cached. A bare `uv build` also requires the prebuilt GUI assets in `src/morrow/gui_static/`.
@@ -656,7 +656,9 @@ Not currently delivered: an independent background daemon, scheduled automation,
 
 ## Contributing
 
-For a bug report, include the revision, Python/Node versions, permission mode, minimal reproduction, and expected versus actual behavior. Remove credentials and private project data. Keep changes focused and update both READMEs when public behavior changes.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the Git workflow, Conventional Commits, local validation, and release tagging.
+
+For bug reports or feature requests, use the templates under `.github/ISSUE_TEMPLATE/` and remove credentials or private project data. Open pull requests with the [PR template](.github/pull_request_template.md), keep changes focused, run the relevant checks, and update both READMEs when public behavior changes.
 
 ## License
 

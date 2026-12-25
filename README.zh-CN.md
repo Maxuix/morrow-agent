@@ -602,7 +602,7 @@ git diff --check
 使用打包时的 GUI 资产构建 wheel。重新构建前端或运行仓库测试需要源码检出。
 
 ```bash
-python3 scripts/build_release.py
+uv run python scripts/build_release.py
 ```
 
 脚本按 lockfile 安装前端依赖，构建 GUI 并检查体积门禁，然后执行 `uv build`。通过 sdist/wheel 成员校验后，新产物才写入 `dist/`：必须包含运行源码、策略及 GUI，不能夹带本地状态、开发依赖、测试替身或评测语料。sdist 使用独立运行源码白名单并携带预构建 GUI；开发测试和前端源码保留在仓库。仅在构建依赖缓存齐全时使用 `--offline`。单独运行 `uv build` 也要求 `src/morrow/gui_static/` 中已存在预构建 GUI。
@@ -631,7 +631,10 @@ python3 scripts/build_release.py
 
 ## 参与贡献
 
-反馈缺陷时，请提供代码 revision、Python/Node 版本、权限模式、最小复现步骤、预期行为与实际行为，并移除凭据和私人项目数据。保持改动聚焦，执行相关验证；公共行为变化时同步更新中英文 README。
+Git 工作流、Conventional Commits、本地验证与发布标签详见 [CONTRIBUTING.md](CONTRIBUTING.md)（英文）。
+
+反馈缺陷或提出需求时，请使用 `.github/ISSUE_TEMPLATE/` 下的模板并移除凭据和私人项目数据。
+提交 PR 请填写 [PR 模板](.github/pull_request_template.md)，保持改动聚焦并执行相关验证；公共行为变化时同步更新中英文 README。
 
 ## 许可证
 
